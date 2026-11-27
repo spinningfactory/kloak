@@ -19,6 +19,15 @@
 
 #include "ledger.h"
 
+// What tls_uprobe.c (and vmlinux.h) define before ledger_types.h.
+struct secret_key {
+  char prefix[SECRET_KEY_LEN];
+};
+struct bpf_spin_lock {
+  __u32 val;
+};
+#include "ledger_types.h"
+
 static int tests_run = 0;
 static int tests_passed = 0;
 
@@ -1594,6 +1603,44 @@ static void test_model_lost_track(void) {
   sim_free(s);
 }
 
+// ============================================================================
+// Contract types (ledger_types.h)
+// ============================================================================
+
+// A slot copied while its element was recycled is a mix of two slots' bytes,
+// in any pattern of 8-byte words or bytes: the checksum must refuse every mix
+// that is neither of them.
+static void test_slot_csum_torn(void) {
+  struct ledger_slot a, b, m;
+  for (int t = 0; t < 200; t++) {
+    rnd_bytes((__u8 *)&a, sizeof(a));
+    rnd_bytes((__u8 *)&b, sizeof(b));
+    if (t % 2)
+      memcpy(&b, &a, sizeof(a)), b.write_seq ^= 1u << (t % 32); // one bit apart
+    a.csum = ledger_slot_csum(&a);
+    b.csum = ledger_slot_csum(&b);
+    assert(a.csum != b.csum);
+    // Every cut: a's first c bytes, b's rest, and the other way round.
+    for (__u32 c = 1; c < sizeof(a); c++) {
+      memcpy(&m, &a, c);
+      memcpy((__u8 *)&m + c, (__u8 *)&b + c, sizeof(m) - c);
+      if (memcmp(&m, &a, sizeof(m)) && memcmp(&m, &b, sizeof(m)))
+        assert(ledger_slot_csum(&m) != m.csum);
+      memcpy(&m, &b, c);
+      memcpy((__u8 *)&m + c, (__u8 *)&a + c, sizeof(m) - c);
+      if (memcmp(&m, &a, sizeof(m)) && memcmp(&m, &b, sizeof(m)))
+        assert(ledger_slot_csum(&m) != m.csum);
+    }
+    // Random word mixes (out-of-order copies).
+    for (int k = 0; k < 200; k++) {
+      for (__u32 w = 0; w < sizeof(m) / 8; w++)
+        memcpy((__u8 *)&m + 8 * w, (rnd32() & 1 ? (__u8 *)&a : (__u8 *)&b) + 8 * w, 8);
+      if (memcmp(&m, &a, sizeof(m)) && memcmp(&m, &b, sizeof(m)))
+        assert(ledger_slot_csum(&m) != m.csum);
+    }
+  }
+}
+
 int main(void) {
   printf("ledger_test:\n");
   RUN_TEST(test_seq_before);
@@ -1620,6 +1667,7 @@ int main(void) {
   RUN_TEST(test_model_go_20k);
   RUN_TEST(test_model_full_records_64k);
   RUN_TEST(test_model_lost_track);
+  RUN_TEST(test_slot_csum_torn);
   printf("%d/%d tests passed\n", tests_passed, tests_run);
   return tests_passed == tests_run ? 0 : 1;
 }
