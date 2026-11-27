@@ -3029,6 +3029,8 @@ var debugCounterNames = []string{
 	"vip_dns_rewritten", "vip_dns_unchanged", "vip_connect_redirect", "vip_connect_refused",
 	"vip_dns_unbound", "vip_sock_host_deny", "vip_sock_addr_deny",
 	"xor_shadow_read_fail", "xor_placeholder_cut", "tc_patch_out_of_record",
+	"xor_verify_mismatch", "xor_verify_no_chunk", "xor_verify_gen0", "xor_verify_busy",
+	"xor_prescan_budget", "xor_ref_no_inline",
 }
 
 // DumpDebugCounters reads and logs all debug counters from the BPF map.

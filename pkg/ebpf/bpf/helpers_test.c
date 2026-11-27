@@ -644,6 +644,35 @@ static void test_tc_record_nonce_anchored_no_fit(void) {
   assert(tc_record_nonce(0, 0, 1, &n) == 1 && n == 8); // unknown: TLS 1.2
 }
 
+static void test_placeholder_tail_fill(void) {
+  assert(placeholder_tail_fill(0x5a, 0) == 0x5a); // raw: the whole byte is the placeholder's
+  assert(placeholder_tail_fill(0x50, 3) == 0x57);
+  assert(placeholder_tail_fill(0x57, 3) == 0x57);
+  // Two bytes that differ only in their pad bits fill to the same byte...
+  for (unsigned pad = 0; pad < 8; pad++)
+    for (unsigned a = 0; a < 256; a++)
+      for (unsigned b = 0; b < 256; b++) {
+        int same_code = ((a ^ b) & patch_tail_mask((__u8)pad)) == 0;
+        // ...and only those.
+        assert((placeholder_tail_fill((__u8)a, (__u8)pad) ==
+                placeholder_tail_fill((__u8)b, (__u8)pad)) == same_code);
+      }
+}
+
+static void test_store_chunk_differs(void) {
+  _Alignas(8) __u8 a[SECRET_CHUNK_LEN], b[SECRET_CHUNK_LEN];
+  for (int i = 0; i < SECRET_CHUNK_LEN; i++)
+    a[i] = b[i] = (__u8)(i * 7 + 3);
+  assert(!store_chunk_differs(a, b));
+  for (int i = 0; i < SECRET_CHUNK_LEN; i++)
+    for (int bit = 0; bit < 8; bit++) {
+      b[i] ^= (__u8)(1 << bit);
+      assert(store_chunk_differs(a, b));
+      b[i] ^= (__u8)(1 << bit);
+    }
+  assert(!store_chunk_differs(a, b));
+}
+
 static void test_tc_patch_fits_tls12(void) {
   // 100 bytes of application data, all of the encrypted part.
   assert(tc_patch_fits(0, 100, 100, 8));
@@ -1772,6 +1801,8 @@ int main(void) {
   RUN_TEST(test_tc_record_nonce_matched);
   RUN_TEST(test_tc_record_nonce_memory_bio_no_fit);
   RUN_TEST(test_tc_record_nonce_anchored_no_fit);
+  RUN_TEST(test_placeholder_tail_fill);
+  RUN_TEST(test_store_chunk_differs);
   RUN_TEST(test_tc_patch_fits_tls12);
   RUN_TEST(test_tc_patch_fits_tls13);
   RUN_TEST(test_tc_patch_fits_edges);

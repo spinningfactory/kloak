@@ -30,6 +30,9 @@ typedef int64_t __s64;
 #ifndef CHUNK_STRIDE
 #define CHUNK_STRIDE (MAX_DATA_SIZE - (SECRET_KEY_LEN - 1))
 #endif
+#ifndef SECRET_CHUNK_LEN
+#define SECRET_CHUNK_LEN 256
+#endif
 typedef uint16_t __u16;
 typedef int int32_t;
 // libbpf's, from bpf_helpers.h.
@@ -177,6 +180,29 @@ HELPER_INLINE __u32 prescan_scan_len(__u32 read_len) {
 // byte is the placeholder's.
 HELPER_INLINE __u8 patch_tail_mask(__u8 pad_bits) {
   return (__u8)(0xff << (pad_bits & 7));
+}
+
+// placeholder_tail_fill returns the last wire byte of a placeholder with its
+// pad_bits low bits set: for an HPACK-Huffman entry those bits are the first
+// bits of what follows the placeholder in the same string, and the stored
+// shadow (struct secret_chunk) holds the code's EOS padding, all 1s, there.
+// Filled, the byte compares equal to the stored one exactly when the
+// placeholder's own bits do. A raw entry (pad_bits 0) is unchanged.
+HELPER_INLINE __u8 placeholder_tail_fill(__u8 b, __u8 pad_bits) {
+  return b | (__u8)~patch_tail_mask(pad_bits);
+}
+
+// store_chunk_differs reports whether two SECRET_CHUNK_LEN-byte buffers (the
+// uprobe's copy of a store chunk with a piece of the write read over it, and
+// the chunk's stored shadow) differ: an OR of their words' XORs, without a
+// branch per word, so that the verifier walks it once. Both are 8-byte
+// aligned (map values).
+HELPER_INLINE __u64 store_chunk_differs(const __u8 *a, const __u8 *b) {
+  const __u64 *x = (const __u64 *)a, *y = (const __u64 *)b;
+  __u64 d = 0;
+  for (__u32 i = 0; i < SECRET_CHUNK_LEN / 8; i++)
+    d |= x[i] ^ y[i];
+  return d;
 }
 
 // Turn the len wire bytes of a placeholder, in buf, into the patch's XOR

@@ -75,10 +75,11 @@ func TestPerCPUScratchPerContext(t *testing.T) {
 	// The scratch maps this test is about, so that it cannot pass by
 	// finding no map at all.
 	for m, ctx := range map[string]string{
-		"scratch":       "uprobe",
-		"uprobe_stage":  "uprobe",
-		"kprobe_stage":  "kprobe",
-		"ghash_scratch": "tc",
+		"scratch":        "uprobe",
+		"uprobe_stage":   "uprobe",
+		"verify_scratch": "uprobe",
+		"kprobe_stage":   "kprobe",
+		"ghash_scratch":  "tc",
 	} {
 		if len(users[m][ctx]) == 0 {
 			t.Errorf("no %s program uses %s", ctx, m)

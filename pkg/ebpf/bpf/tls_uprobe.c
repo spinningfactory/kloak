@@ -64,6 +64,10 @@ struct secret_key {
   char prefix[SECRET_KEY_LEN];
 };
 
+// The phase 2 contract types (struct xor_ref, the kprobe's ledger_inbox, the
+// tc ledger's state): notes/ledger-design.md "Contracts".
+#include "ledger_types.h"
+
 struct secret_value {
   __u32 len;                           // placeholder bytes on the wire (raw, or its HPACK-Huffman code)
   __u32 gen;                           // generation of the entry's secret_chunks; never 0 for an entry sync wrote
@@ -144,6 +148,8 @@ _Static_assert(sizeof(struct secret_chunk) == 2 * SECRET_CHUNK_LEN &&
                    offsetof(struct secret_chunk, delta) == SECRET_CHUNK_LEN &&
                    SECRET_CHUNK_LEN % 8 == 0,
                "secret_chunk: shadow and delta back to back, both 8-byte aligned");
+_Static_assert(SECRET_MAX_LEN <= SECRET_CHUNK_LEN,
+               "an inline patch's delta is in the entry's first chunk (bpf_xor_path)");
 
 // max_entries is set at load from the controller's byte budget
 // (--secret-store-bytes, secretStoreEntries in pkg/ebpf/secret_store.go); a
@@ -202,14 +208,22 @@ struct scratch_buf {
   // Multiple secret matches per SSL_write (up to 4).
   // xor_path processes one match per invocation and tail-calls back to itself.
   #define XOR_MAX_MATCHES 4
-  __u32 xor_match_count;   // placeholders the pre-scan confirmed in secret_map
+  __u32 xor_match_count;   // placeholders the pre-scan verified (prescan_step)
   __u32 xor_current_match; // index of the next match to process
-  struct {
-     __u32 pos;                    // byte offset of the placeholder in the write buffer
-     struct secret_key key;        // 8-byte key prefix
-   } xor_matches[XOR_MAX_MATCHES];
-   char data[MAX_DATA_SIZE];
+  struct xor_ref xor_matches[XOR_MAX_MATCHES]; // in write_off order
+  // prescan_step's state: in the map value, not in its bpf_loop ctx (see
+  // struct verify_buf).
+  __u32 scan_resume;    // write offset the next scan step starts at
+  __u32 scan_cand;      // write offset of the candidate the next step verifies
+  __u32 scan_confirmed; // candidates confirmed in secret_map (PRESCAN_MAX_CONFIRMED)
+  __u8  scan_pending;   // 1: the next step verifies scan_cand
+  __u8  _scan_pad[3];
+  struct secret_key scan_key; // scan_cand's key
+  char data[MAX_DATA_SIZE];
 };
+
+_Static_assert(XOR_MAX_REFS == XOR_MAX_MATCHES,
+               "every verified match of a write is one of its references");
 
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -292,7 +306,7 @@ static __always_inline void report_secret_event(const struct secret_key *key,
 enum {
   DBG_XOR_CONN_CHECK = 0,         // entry uprobe checked tls_conn_state
   DBG_XOR_CONN_HIT,           // tls_conn_state found + AES-GCM confirmed
-  DBG_XOR_PRESCAN_MATCH,      // pre-scan confirmed a placeholder in secret_map: it took a match slot
+  DBG_XOR_PRESCAN_MATCH,      // pre-scan verified a placeholder against the store: it took a match slot
   DBG_XOR_PRESCAN_UNCONFIRMED, // pre-scan candidate (kl:: or its Huffman prefix) not in secret_map: skipped
   DBG_XOR_TAILCALL,           // tail-called to xor_path
   DBG_XOR_PATH_ENTERED,       // bpf_xor_path entered
@@ -337,6 +351,12 @@ enum {
   DBG_XOR_SHADOW_READ_FAIL,  // bpf_xor_path could not read a placeholder's bytes: skipped
   DBG_XOR_PLACEHOLDER_CUT,   // a placeholder runs past the end of its write: skipped
   DBG_TC_PATCH_OUT_OF_RECORD, // tc refused a patch not inside its record's application data
+  DBG_XOR_VERIFY_MISMATCH,   // a confirmed placeholder's bytes are not the stored shadow: skipped
+  DBG_XOR_VERIFY_NO_CHUNK,   // a chunk of the entry's generation is missing: skipped
+  DBG_XOR_VERIFY_GEN0,       // the secret_map entry has no generation (gen 0): skipped
+  DBG_XOR_VERIFY_BUSY,       // the verification was overwritten by another task on the CPU: skipped
+  DBG_XOR_PRESCAN_BUDGET,    // a write confirmed PRESCAN_MAX_CONFIRMED candidates: the prescan stopped
+  DBG_XOR_REF_NO_INLINE,     // a verified placeholder is too long for today's inline patch: not patched
   DBG_MAX,
 };
 
@@ -772,6 +792,14 @@ struct xor_pending_val {
   __u16 cipher_type;        // KLOAK_CIPHER_AES_GCM if h_valid=1, else KLOAK_CIPHER_UNKNOWN
   __u8  nonce_len;          // 0=TLS 1.3, 8=TLS 1.2, 0xFF=unknown
   __u8  _pad[5];
+  // The write's verified placeholders, in write_off order, not overlapping:
+  // what the tcp_sendmsg kprobe's pending-write slots carry to the tc ledger
+  // (struct xor_ref, notes/ledger-design.md "Contracts"). patches[] repeats
+  // those of at most SECRET_MAX_LEN bytes with their deltas, for today's tc
+  // path. TODO(kloak#383): patches[] goes with that path.
+  __u32 ref_count;
+  __u32 _ref_pad;
+  struct xor_ref refs[XOR_MAX_REFS];
 };
 
 // Per-process pending XOR patches, keyed by tgid.
@@ -786,8 +814,8 @@ struct {
 } xor_pending SEC(".maps");
 
 // Per-CPU scratch of the uprobe tail-call chain (bpf_xor_path): the write's
-// patches as they accumulate, one match per tail call, until they are
-// committed to xor_pending, and the placeholder being turned into its delta.
+// references and patches as they accumulate, one match per tail call, until
+// they are committed to xor_pending.
 //
 // Each context has its own scratch: this one for the uprobes, kprobe_stage
 // for the tcp_sendmsg kprobe, ghash_scratch for tc. tc runs in softirq,
@@ -806,7 +834,6 @@ struct {
 // fixed-size references).
 struct uprobe_stage_buf {
   struct xor_pending_val pending;
-  __u8 delta[SECRET_MAX_LEN]; // the placeholder's wire bytes, then their XOR delta
 };
 
 struct {
@@ -1463,46 +1490,269 @@ static __always_inline __u32 ssl_read_fd(__u64 ssl_ptr) {
   return fd;
 }
 
+// =============================================================================
+// Whole-placeholder verification (spinningfactory/kloak#383)
+//
+// A placeholder is rewritten only when every one of its bytes in the write is
+// the stored shadow (secret_chunks), not just its 8-byte key: a key followed
+// by other bytes (text that starts like a placeholder, a framing header
+// inside one, a placeholder the app cut and joined again) would otherwise get
+// the delta XORed over bytes that are not the shadow, under a valid tag. The
+// comparison walks the stored entry one chunk per bpf_loop call, so the
+// verifier's cost does not depend on the secret's length.
+// =============================================================================
+
+#define VERIFY_OK 0
+#define VERIFY_MISMATCH 1  // a byte differs from the stored shadow
+#define VERIFY_NO_CHUNK 2  // a chunk of the generation is missing: never use another
+#define VERIFY_READ_FAIL 3 // the write's bytes could not be read (a page not present)
+#define VERIFY_BUSY 4      // another task verified on this CPU meanwhile (see owner)
+
+// One verification's parameters, walk and result, and the buffer a piece of
+// the write is compared in. In a map value, not in the bpf_loop ctx on the
+// caller's stack: before Linux 6.7 the verifier walks a callback once, with
+// the caller's stack as it was at the call, so a constant there hides the
+// callback's branches on it (and the caller's on what the callback wrote).
+//
+// Per CPU, used within one program run. That run can still be preempted (a
+// uprobe program runs migrate-disabled, not preempt-disabled), and another
+// task's uprobe can verify on this CPU meanwhile and overwrite all of it:
+// owner, written before anything else and checked after the walk, catches
+// that, and the verification fails (fail closed) rather than pass on another
+// task's bytes.
+struct verify_buf {
+  __u64 owner;                // bpf_get_current_pid_tgid() of the verifying program
+  __u64 ptr;                  // user address of the first byte to verify
+  struct secret_chunk_key ck; // the entry's key and generation; idx per chunk
+  __u32 pos;                  // entry offset of the next byte to verify
+  __u32 left;                 // bytes still to verify
+  __u32 src;                  // offset from ptr of the byte at pos
+  __u32 len;                  // the entry's length: its last byte is compared under its tail mask
+  __u32 result;               // VERIFY_*
+  __u8 pad_bits;              // the entry's secret_value.pad_bits
+  __u8 _pad[3];
+  // A copy of the stored chunk with the write's piece read over it: room for
+  // a SECRET_CHUNK_LEN-byte read at any offset in the chunk, for the verifier.
+  __u8 buf[2 * SECRET_CHUNK_LEN];
+};
+
+_Static_assert(offsetof(struct verify_buf, buf) % 8 == 0,
+               "verify_buf.buf is compared as words");
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct verify_buf);
+} verify_scratch SEC(".maps");
+
+// bpf_loop callback: verify the piece of the entry that the chunk holding
+// verify_buf.pos holds (ledger_chunk_span). The chunk's shadow is copied
+// into buf and the write's bytes read over it, at the same offset, so that
+// the bytes outside the piece compare equal and the whole chunk is compared
+// as words (store_chunk_differs); the entry's last byte gets its pad bits
+// filled first (placeholder_tail_fill).
+static int verify_piece(__u32 k, void *_unused) {
+  __u32 zero = 0;
+  struct verify_buf *v = bpf_map_lookup_elem(&verify_scratch, &zero);
+  if (!v || v->left == 0)
+    return 1;
+
+  __u32 idx = 0, off = 0;
+  __u32 n = ledger_chunk_span(v->pos, v->left, &idx, &off);
+  struct secret_chunk_key ck = v->ck;
+  ck.idx = idx;
+  struct secret_chunk *c = bpf_map_lookup_elem(&secret_chunks, &ck);
+  if (!c) {
+    v->result = VERIFY_NO_CHUNK;
+    return 1;
+  }
+  __builtin_memcpy(v->buf, c->shadow, SECRET_CHUNK_LEN);
+
+  // n is in [1, SECRET_CHUNK_LEN - off]: masked in 64 bits behind
+  // barrier_var, so that clang neither drops the masks nor checks one copy
+  // of a value and uses another (notes/ledger-design.md, verifier findings).
+  __u64 o = off;
+  __u64 m = (__u64)n - 1;
+  barrier_var(o);
+  barrier_var(m);
+  o &= SECRET_CHUNK_LEN - 1;
+  m &= SECRET_CHUNK_LEN - 1;
+  if (bpf_probe_read_user(v->buf + o, m + 1, (void *)(v->ptr + v->src)) < 0) {
+    v->result = VERIFY_READ_FAIL;
+    return 1;
+  }
+  if ((__u64)v->pos + n == v->len) {
+    __u64 t = o + m;
+    barrier_var(t);
+    t &= 2 * SECRET_CHUNK_LEN - 1;
+    v->buf[t] = placeholder_tail_fill(v->buf[t], v->pad_bits);
+  }
+  if (store_chunk_differs(v->buf, c->shadow)) {
+    v->result = VERIFY_MISMATCH;
+    return 1;
+  }
+  v->pos += n;
+  v->src += n;
+  v->left -= n;
+  return 0;
+}
+
+// placeholder_verify reports (VERIFY_*) whether the n bytes at user address
+// ptr are bytes [doff, doff + n) of the shadow of store entry (key, gen),
+// len bytes long, whose last byte is compared under pad_bits' tail mask.
+static __always_inline __u32 placeholder_verify(__u64 ptr,
+                                                const struct secret_key *key,
+                                                __u32 gen, __u32 len,
+                                                __u8 pad_bits, __u32 doff,
+                                                __u32 n) {
+  __u32 zero = 0;
+  __u64 me = bpf_get_current_pid_tgid();
+  struct verify_buf *v = bpf_map_lookup_elem(&verify_scratch, &zero);
+  if (!v)
+    return VERIFY_BUSY;
+  v->owner = me;
+  v->ptr = ptr;
+  __builtin_memcpy(&v->ck.key, key, sizeof(*key));
+  v->ck.gen = gen;
+  v->ck.idx = 0;
+  v->pos = doff;
+  v->left = n;
+  v->src = 0;
+  v->len = len;
+  v->pad_bits = pad_bits;
+  v->result = VERIFY_OK;
+
+  // One call per chunk the bytes span; a failed bpf_loop (more calls than
+  // it takes) leaves bytes unverified, which fails below.
+  __u64 pieces = n ? ((__u64)doff + n - 1) / SECRET_CHUNK_LEN - doff / SECRET_CHUNK_LEN + 1 : 0;
+  bpf_loop(pieces, verify_piece, NULL, 0);
+
+  v = bpf_map_lookup_elem(&verify_scratch, &zero);
+  if (!v || v->owner != me)
+    return VERIFY_BUSY;
+  if (v->result != VERIFY_OK)
+    return v->result;
+  return v->left == 0 ? VERIFY_OK : VERIFY_BUSY;
+}
+
 // -----------------------------------------------------------------------------
 // Prescan: bpf_loop callback that finds the placeholders in the SSL_write (or
-// Go Write) buffer, one MAX_DATA_SIZE-byte chunk per call. The chunks overlap
-// by SECRET_KEY_LEN-1 bytes and try each start position of the write exactly
-// once, so a placeholder straddling two chunks is found once
-// (prescan_scan_len in helpers.h). Match positions are stored as global byte
-// offsets (relative to the start of the write buffer).
+// Go Write) buffer. Each call is one step: a scan step reads MAX_DATA_SIZE
+// bytes at scan_resume and tries the start positions whose SECRET_KEY_LEN-
+// byte key lies in them (prescan_scan_len in helpers.h), up to the first
+// candidate confirmed in secret_map; the next step verifies that candidate.
+// Scan steps advance by CHUNK_STRIDE, or to the position after a candidate,
+// so each start position is tried once and a placeholder straddling two
+// reads is found once. Positions are global byte offsets in the write.
 //
 // A candidate (kl::, or its HPACK Huffman prefix) takes one of the
-// XOR_MAX_MATCHES slots only once its key is confirmed in secret_map: a stray
-// kl:: in a body, or the Huffman prefix in binary data (1 position in 2^24),
-// would otherwise use up the slots and hide the placeholders after it. A
-// placeholder in secret_map that the writer's pod is not bound to still takes
-// a slot: bpf_xor_path checks the pod binding and reports the refusal.
+// XOR_MAX_MATCHES slots only once its key is confirmed in secret_map and its
+// bytes verified against the store (placeholder_verify): a stray kl:: in a
+// body, the Huffman prefix in binary data (1 position in 2^24), or a key
+// followed by other bytes would otherwise use up the slots and hide the
+// placeholders after it. A placeholder that verifies but that the writer's
+// pod is not bound to still takes a slot: bpf_xor_path checks the pod binding
+// and reports the refusal.
+//
+// The verification is a step of its own rather than a call in the scan loop,
+// whose 249 exits the verifier walks one by one: the scan only records the
+// candidate in the map value, and the loop's exits converge.
 // -----------------------------------------------------------------------------
+
+// Most candidates of a write confirmed in secret_map (each costs a
+// verification). Past them the prescan stops: an app that writes many copies
+// of a key with other bytes after them only delays its own writes.
+#define PRESCAN_MAX_CONFIRMED 16
+
+// The number of prescan steps a write of total_len bytes takes at most: a
+// scan step per chunk, and for each confirmed candidate a verify step and the
+// scan step it cut short.
+#define PRESCAN_STEPS(total_len) \
+  (prescan_num_chunks(total_len) + 2 * PRESCAN_MAX_CONFIRMED)
 
 struct prescan_ctx {
   __u64 user_data_ptr;
   __u32 total_len;
 };
 
-static int prescan_chunk(__u32 chunk_idx, void *ctx) {
-  struct prescan_ctx *pctx = (struct prescan_ctx *)ctx;
-
-  __u32 offset = chunk_idx * CHUNK_STRIDE;
-  if (offset >= pctx->total_len)
-    return 1; // stop
-
+// prescan_verify_cand verifies the candidate the last scan step confirmed
+// (scratch.scan_cand) and, verified, gives it a slot. The scan resumes after
+// the candidate.
+static __always_inline void prescan_verify_cand(struct prescan_ctx *pctx) {
   __u32 zero = 0;
   struct scratch_buf *sd = bpf_map_lookup_elem(&scratch, &zero);
   if (!sd)
-    return 1;
+    return;
+  __u32 pos = sd->scan_cand;
+  struct secret_key key;
+  __builtin_memcpy(&key, &sd->scan_key, sizeof(key));
+  sd->scan_resume = pos + 1;
 
-  if (sd->xor_match_count >= XOR_MAX_MATCHES)
-    return 1; // already found max matches
+  struct secret_value *val = bpf_map_lookup_elem(&secret_map, &key);
+  if (!val || val->len == 0)
+    return; // removed since the scan step
+  __u32 len = val->len, gen = val->gen;
+  __u8 pad_bits = val->pad_bits;
+  if (gen == 0) {
+    dbg_inc(DBG_XOR_VERIFY_GEN0); // no chunks to verify (or patch) against
+    return;
+  }
+  // The placeholder must lie in the write. One cut off at its end (its key
+  // is in the write, the rest in the app's next write) would be patched
+  // past the write's plaintext: over its record's inner content type and
+  // tag, or into another write's record. It goes out as it is.
+  // TODO(kloak#383): continuation across writes (phase 3).
+  if ((__u64)pos + len > pctx->total_len) {
+    dbg_inc(DBG_XOR_PLACEHOLDER_CUT);
+    return;
+  }
 
+  __u32 r = placeholder_verify(pctx->user_data_ptr + pos, &key, gen, len,
+                               pad_bits, 0, len);
+  if (r != VERIFY_OK) {
+    dbg_inc(r == VERIFY_MISMATCH  ? DBG_XOR_VERIFY_MISMATCH :
+            r == VERIFY_NO_CHUNK  ? DBG_XOR_VERIFY_NO_CHUNK :
+            r == VERIFY_READ_FAIL ? DBG_XOR_SHADOW_READ_FAIL :
+                                    DBG_XOR_VERIFY_BUSY);
+    return;
+  }
+
+  sd = bpf_map_lookup_elem(&scratch, &zero);
+  if (!sd)
+    return;
+  __u32 idx = sd->xor_match_count;
+  if (idx >= XOR_MAX_MATCHES)
+    return;
+  struct xor_ref *ref = &sd->xor_matches[idx & (XOR_MAX_MATCHES - 1)];
+  __builtin_memcpy(&ref->key, &key, sizeof(key));
+  ref->gen = gen;
+  ref->write_off = pos;
+  ref->delta_off = 0;
+  ref->len = len;
+  sd->xor_match_count = idx + 1;
+  dbg_inc(DBG_XOR_PRESCAN_MATCH);
+}
+
+static int prescan_step(__u32 step, void *ctx) {
+  struct prescan_ctx *pctx = (struct prescan_ctx *)ctx;
+  __u32 zero = 0;
+  struct scratch_buf *sd = bpf_map_lookup_elem(&scratch, &zero);
+  if (!sd || sd->xor_match_count >= XOR_MAX_MATCHES)
+    return 1; // all slots taken: stop scanning
+
+  if (sd->scan_pending) {
+    sd->scan_pending = 0;
+    prescan_verify_cand(pctx);
+    return 0;
+  }
+
+  __u32 offset = sd->scan_resume;
+  if ((__u64)offset + SECRET_KEY_LEN > pctx->total_len)
+    return 1; // no key fits in the rest of the write
   __u32 read_len = pctx->total_len - offset;
   if (read_len > MAX_DATA_SIZE)
     read_len = MAX_DATA_SIZE;
-
   bpf_probe_read_user(sd->data, read_len,
                       (void *)(pctx->user_data_ptr + offset));
 
@@ -1517,20 +1767,38 @@ static int prescan_chunk(__u32 chunk_idx, void *ctx) {
       dbg_inc(DBG_XOR_PRESCAN_UNCONFIRMED);
       continue;
     }
-
-    __u32 idx = sd->xor_match_count;
-    if (idx >= XOR_MAX_MATCHES)
-      return 1;
-    sd->xor_matches[idx & (XOR_MAX_MATCHES - 1)].pos = offset + i;
-    __builtin_memcpy(sd->xor_matches[idx & (XOR_MAX_MATCHES - 1)].key.prefix,
-                     &sd->data[i], SECRET_KEY_LEN);
-    sd->xor_match_count = idx + 1;
-    dbg_inc(DBG_XOR_PRESCAN_MATCH);
-    if (idx + 1 >= XOR_MAX_MATCHES)
-      return 1; // all slots taken: stop scanning
+    sd->scan_cand = offset + i;
+    __builtin_memcpy(sd->scan_key.prefix, &sd->data[i], SECRET_KEY_LEN);
+    sd->scan_pending = 1;
+    break;
   }
 
+  if (sd->scan_pending) {
+    if (sd->scan_confirmed >= PRESCAN_MAX_CONFIRMED) {
+      dbg_inc(DBG_XOR_PRESCAN_BUDGET);
+      return 1;
+    }
+    sd->scan_confirmed++;
+    return 0;
+  }
+  sd->scan_resume = offset + scan_len;
   return 0;
+}
+
+// prescan_start resets the prescan's state in scratch and runs it over the
+// write at user_data_ptr.
+static __always_inline void prescan_start(struct scratch_buf *sd) {
+  sd->xor_match_count = 0;
+  sd->xor_current_match = 0;
+  sd->scan_resume = 0;
+  sd->scan_cand = 0;
+  sd->scan_confirmed = 0;
+  sd->scan_pending = 0;
+  struct prescan_ctx pctx = {
+      .user_data_ptr = sd->user_data_ptr,
+      .total_len = sd->total_data_len,
+  };
+  bpf_loop(PRESCAN_STEPS(pctx.total_len), prescan_step, &pctx, 0);
 }
 
 // =============================================================================
@@ -1830,86 +2098,60 @@ int bpf_xor_path(void *ctx) {
 
   dbg_inc(DBG_XOR_PATH_ENTERED);
 
-  // Read the current match position + key. Use fixed index via bitmask for verifier.
-  __u32 local_i = sd->xor_matches[mi & (XOR_MAX_MATCHES - 1)].pos;
-  struct secret_key key;
-  __builtin_memcpy(&key,
-    &sd->xor_matches[mi & (XOR_MAX_MATCHES - 1)].key, sizeof(key));
+  // The current match: a placeholder the prescan verified against the
+  // store (prescan_verify_cand). Fixed index via bitmask for the verifier.
+  struct xor_ref ref;
+  __builtin_memcpy(&ref, &sd->xor_matches[mi & (XOR_MAX_MATCHES - 1)], sizeof(ref));
 
   // The host, IP and port restrictions are checked on the socket the record
-  // leaves on, at tcp_sendmsg (socket_filter_patches).
-  struct secret_value *val = bpf_map_lookup_elem(&secret_map, &key);
-  if (!val || val->len == 0 || val->len > SECRET_MAX_LEN)
-    goto next; // Skip this match.
-
-  __u32 val_len = val->len;
-
-  // The placeholder must lie in the write. One cut off at its end (the
-  // prescan found its key, the rest is in the app's next write) would be
-  // patched past the write's plaintext: over its record's inner content type
-  // and tag, or into another write's record. It goes out as it is.
-  // TODO(kloak#383): continuation across writes (phase 3).
-  if ((__u64)local_i + val_len > sd->total_data_len) {
-    dbg_inc(DBG_XOR_PLACEHOLDER_CUT);
+  // leaves on, at tcp_sendmsg (socket_filter_patches). An entry removed
+  // since the prescan is not rewritten.
+  if (!bpf_map_lookup_elem(&secret_map, &ref.key))
     goto next;
-  }
 
   // Pod binding last, so a violation is reported only when it is the sole
-  // reason this placeholder is not rewritten. sd, st and val are re-looked-up
-  // below, so the helper's map accesses don't matter here.
-  if (!secret_binding_allows(&key))
+  // reason this placeholder is not rewritten.
+  if (!secret_binding_allows(&ref.key))
     goto next;
 
   dbg_inc(DBG_XOR_SECRET_FOUND);
 
-  // Compute XOR delta: shadow bytes ^ real bytes, minus the bits after an
-  // HPACK-Huffman placeholder (patch_delta).
-  __u32 delta_len = clamp_write_len(val_len);
-
   struct uprobe_stage_buf *st = bpf_map_lookup_elem(&uprobe_stage, &zero);
   if (!st) return 0;
-  sd = bpf_map_lookup_elem(&scratch, &zero);
-  if (!sd) return 0;
+  __u32 rc = st->pending.ref_count;
+  if (rc >= XOR_MAX_REFS)
+    goto next;
+  __builtin_memcpy(&st->pending.refs[rc & (XOR_MAX_REFS - 1)], &ref, sizeof(ref));
+  st->pending.ref_count = rc + 1;
 
-  // Read the placeholder's delta_len wire bytes directly from user memory:
-  // the prescan's chunk may hold only its start. Nothing past them: they
-  // need not be the write's, nor mapped.
-  //
-  // The rest of the buffer is zeroed first, and real is zero past its length
-  // (sync copies only the secret), so the delta is zero past the placeholder.
-  // Those bytes are never applied (tc stores back only the patch's length,
-  // and the GHASH delta masks the rest: ghash_block_delta), but they would
-  // otherwise carry the previous placeholder's delta, or the app's bytes
-  // after this one, into xor_pending and tc_pending.
-  //
-  // A read can fail though the prescan read the placeholder's start: its
-  // end may be on a page that is not present, which this program cannot
-  // fault in. On failure the helper zeroes the buffer, and the delta would
-  // be real itself: the peer would get shadow XOR real in its place. The
-  // placeholder is skipped instead, and goes out as it is.
-  __builtin_memset(st->delta, 0, SECRET_MAX_LEN);
-  if (bpf_probe_read_user(st->delta, delta_len,
-                          (void *)(sd->user_data_ptr + local_i)) < 0) {
-    dbg_inc(DBG_XOR_SHADOW_READ_FAIL);
+  // Today's tc path patches from deltas carried inline, of at most
+  // SECRET_MAX_LEN bytes: the verified generation's first chunk holds them
+  // (shadow XOR real, 0 over an HPACK placeholder's pad bits and past its
+  // length, as patch_delta made them). A longer placeholder goes out as it
+  // is until the tc ledger patches from the references.
+  // TODO(kloak#383): drop with that path.
+  if (ref.len > SECRET_MAX_LEN || ref.delta_off != 0) {
+    dbg_inc(DBG_XOR_REF_NO_INLINE);
     goto next;
   }
-
-  val = bpf_map_lookup_elem(&secret_map, &key);
-  if (!val) goto next;
-  patch_delta(st->delta, val->real_secret, delta_len, val->pad_bits);
-
-  // Store the patch in the staged xor_pending entry.
+  struct secret_chunk_key ck = {};
+  __builtin_memcpy(&ck.key, &ref.key, sizeof(ref.key));
+  ck.gen = ref.gen;
+  struct secret_chunk *c = bpf_map_lookup_elem(&secret_chunks, &ck);
+  if (!c) {
+    dbg_inc(DBG_XOR_VERIFY_NO_CHUNK);
+    goto next;
+  }
   st = bpf_map_lookup_elem(&uprobe_stage, &zero);
   if (!st) return 0;
-
   __u32 pi = st->pending.patch_count;
   if (pi < XOR_MAX_PATCHES) {
-    st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].secret_offset = local_i;
-    st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].secret_len = val_len;
+    st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].secret_offset = ref.write_off;
+    st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].secret_len = ref.len;
     __builtin_memcpy(st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].xor_delta,
-                     st->delta, SECRET_MAX_LEN);
+                     c->delta, SECRET_MAX_LEN);
     __builtin_memcpy(&st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].key,
-                     &key, sizeof(key));
+                     &ref.key, sizeof(ref.key));
     st->pending.patch_count = pi + 1;
   }
 
@@ -1928,7 +2170,7 @@ next:
   __u32 store_tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
 
   struct uprobe_stage_buf *sf = bpf_map_lookup_elem(&uprobe_stage, &zero);
-  if (!sf || sf->pending.patch_count == 0)
+  if (!sf || sf->pending.ref_count == 0)
     return 0;
 
   // ssl_ptr, tgid, active already set during mi=0 initialization.
@@ -2888,17 +3130,7 @@ int bpf_uprobe_go_tls_write(void *ctx) {
   scratch_data->ssl_ptr = (__u64)conn_ptr; // reuse ssl_ptr field as connection ID
   scratch_data->chain_type = CHAIN_GO_TLS;
   scratch_data->h_fresh = 0;
-  scratch_data->xor_match_count = 0;
-  scratch_data->xor_current_match = 0;
-
-  {
-    struct prescan_ctx pctx = {
-      .user_data_ptr = scratch_data->user_data_ptr,
-      .total_len = scratch_data->total_data_len,
-    };
-    __u32 num_chunks = prescan_num_chunks(pctx.total_len);
-    bpf_loop(num_chunks, prescan_chunk, &pctx, 0);
-  }
+  prescan_start(scratch_data);
 
   // H extraction is deferred to the tcp_sendmsg kprobe (same as OpenSSL).
   bpf_tail_call(ctx, &prog_array, 1);
@@ -2997,21 +3229,11 @@ int bpf_uprobe_ssl_write(void *ctx) {
   scratch_data->ssl_ptr = (__u64)ssl_ptr;
   scratch_data->chain_type = 0; // OpenSSL/BoringSSL
   scratch_data->h_fresh = 0;
-  scratch_data->xor_match_count = 0;
-  scratch_data->xor_current_match = 0;
 
-  // Scan the FULL SSL_write buffer for placeholders using bpf_loop
-  // (prescan_chunk): only those confirmed in secret_map take a match slot.
-  // Match positions are stored as global offsets relative to the SSL_write
-  // buffer start.
-  {
-    struct prescan_ctx pctx = {
-      .user_data_ptr = scratch_data->user_data_ptr,
-      .total_len = scratch_data->total_data_len,
-    };
-    __u32 num_chunks = prescan_num_chunks(pctx.total_len);
-    bpf_loop(num_chunks, prescan_chunk, &pctx, 0);
-  }
+  // Scan the FULL SSL_write buffer for placeholders (prescan_step): only
+  // those verified against the store take a match slot. Match positions are
+  // global offsets relative to the SSL_write buffer start.
+  prescan_start(scratch_data);
 
   // Route by the binary's H-extraction strategy. STRATEGY_LIBCRYPTO_HOOK
   // (set by the controller when EVP_CipherInit_ex hooks attached for this
