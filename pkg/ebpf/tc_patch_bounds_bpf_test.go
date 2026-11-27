@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"testing"
+	"time"
 	"unsafe"
 
 	ciliumebpf "github.com/cilium/ebpf"
@@ -52,7 +53,7 @@ func newXorPathFixture(t *testing.T) *xorPathFixture {
 	}
 	s := secrets.Secret{OwnerID: owner, Key: "value", Real: real, Shadow: shadow}
 	snapshot := []secrets.Secret{s}
-	if _, err := applySecrets(objs.SecretMap, snapshot, testLog()); err != nil {
+	if _, err := newSecretStore(objs.SecretMap, objs.SecretChunks, SecretStoreConfig{}.maxLen(), testLog()).apply(snapshot, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	bindings := map[string]podBinding{"uid": {pod: "ns/client", cgroupIDs: []uint64{cgroupID}, refs: []secrets.Ref{{OwnerID: owner}}}}
