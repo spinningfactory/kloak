@@ -269,8 +269,8 @@ func TestTCGhashLargeRecords(t *testing.T) {
 	}
 }
 
-// TestTCGhashKeyCache checks the per-connection H state: built once per H
-// (its table and powers are H's), and rebuilt when the connection's H
+// TestTCGhashKeyCache checks the cached H state: built once per H (its table
+// and powers are H's), and the connection's new state used when its H
 // changes (a TLS 1.3 KeyUpdate, or an ssl_ptr reused by a new connection).
 func TestTCGhashKeyCache(t *testing.T) {
 	f := loadGhashFixture(t)
@@ -281,10 +281,10 @@ func TestTCGhashKeyCache(t *testing.T) {
 		f.check(t, c, 500, []ghashPatch{{100, 128}}, 1<<16) // from the cache
 
 		var ks tlsuprobeGhashKeyState
-		if err := f.objs.GhashKeyCache.Lookup(&ck, &ks); err != nil {
+		hi, lo := binary.BigEndian.Uint64(c.h[:8]), binary.BigEndian.Uint64(c.h[8:])
+		if err := f.objs.GhashKeyCache.Lookup(&tlsuprobeGf128{Hi: hi, Lo: lo}, &ks); err != nil {
 			t.Fatal(err)
 		}
-		hi, lo := binary.BigEndian.Uint64(c.h[:8]), binary.BigEndian.Uint64(c.h[8:])
 		if ks.H.Hi != hi || ks.H.Lo != lo {
 			t.Fatalf("cached H %016x%016x, want %x", ks.H.Hi, ks.H.Lo, c.h)
 		}
@@ -368,6 +368,7 @@ func BenchmarkTCGhash(b *testing.B) {
 	if err := objs.TlsConnState.Update(&ck, &cs, ciliumebpf.UpdateAny); err != nil {
 		b.Fatal(err)
 	}
+	hk := tlsuprobeGf128{Hi: binary.BigEndian.Uint64(h[:8]), Lo: binary.BigEndian.Uint64(h[8:])}
 	var port [2]byte
 	binary.BigEndian.PutUint16(port[:], 43000)
 	dk := tlsuprobeTcDestKey{DstIp: ghashDst.As16(), SrcPort: binary.NativeEndian.Uint16(port[:]), CgroupId: cgroupID}
@@ -407,7 +408,7 @@ func BenchmarkTCGhash(b *testing.B) {
 						b.Fatal(err)
 					}
 					if !cached {
-						_ = objs.GhashKeyCache.Delete(&ck)
+						_ = objs.GhashKeyCache.Delete(&hk)
 					}
 					_, d, err := objs.TcEgressPatch.Benchmark(frame, 1, nil)
 					if err != nil {

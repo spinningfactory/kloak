@@ -149,8 +149,8 @@ _Static_assert(sizeof(struct secret_chunk) == 2 * SECRET_CHUNK_LEN &&
 // (--secret-store-bytes, secretStoreEntries in pkg/ebpf/secret_store.go); a
 // preallocated hash map, so the budget is reserved kernel memory. This value
 // is for loaders that don't size it: one chunk for every secret_map entry,
-// twice (a rotation keeps two generations for the grace period). No program
-// refers to it yet; it is still created and pinned with the others.
+// twice (a rotation keeps two generations for the grace period). Read by
+// tc_ghash_stage (the tc ledger's GHASH stage).
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(max_entries, 8192);
@@ -230,10 +230,19 @@ struct {
 } prog_array SEC(".maps");
 
 // Tail-call array for tc programs:
-//   index 0 = tc_ghash_update (GHASH tag recomputation in kernel skb)
+//   index 0 = tc_ghash_update (GHASH tag recomputation in kernel skb), until
+//             the switchover to the tc ledger
+//   index 1 = tc_ghash_stage (TC_PROG_GHASH_STAGE: the tc ledger's GHASH stage)
+//   index 2 = the tc ledger's resume stage (TC_PROG_LEDGER_RESUME), which
+//             tc_ghash_stage tail-calls with the job's result
+//   index 3 = spare
+// (notes/ledger-design.md, 1.4; the ledger's ledger_types.h defines the same
+// constants.)
+#define TC_PROG_LEDGER_RESUME 2
+#define TC_PROG_ARRAY_LEN 4
 struct {
   __uint(type, BPF_MAP_TYPE_PROG_ARRAY);
-  __uint(max_entries, 1);
+  __uint(max_entries, TC_PROG_ARRAY_LEN);
   __type(key, __u32);
   __type(value, __u32);
 } tc_prog_array SEC(".maps");
@@ -1188,37 +1197,109 @@ struct {
 } kprobe_stage SEC(".maps");
 
 // The GHASH engine's state for one H (helpers.h, "GHASH engine"): H's 4-bit
-// table and its powers H^(2^i), built once per H and cached per connection
-// in ghash_key_cache. 448 bytes.
+// table and its powers H^(2^i), built once per H and cached in
+// ghash_key_cache. 448 bytes.
 struct ghash_key_state {
   struct gf128 h;                   // the H it was built for
   struct gf128_table ht;            // H's 4-bit table
   struct gf128 pow[GHASH_POW_BITS]; // pow[i] = H^(2^i)
 };
 
-// tc_ghash_update's GHASH engine: what its bpf_loop callbacks work on.
+// The GHASH stage's job (PLAN.md, Contracts, "GHASH stage"): the tc ledger
+// fills it and tail-calls tc_ghash_stage, which writes the result and
+// tail-calls next_prog. A span is the part of one placeholder that one record
+// carries, its delta read from the secret store.
+#define TC_PROG_GHASH_STAGE 1 // tc_prog_array slot of tc_ghash_stage
+#define GHASH_JOB_MAX_SPANS 4 // a piece of at most each of a write's placeholders
+_Static_assert(GHASH_JOB_MAX_SPANS == XOR_MAX_PATCHES &&
+                   (GHASH_JOB_MAX_SPANS & (GHASH_JOB_MAX_SPANS - 1)) == 0,
+               "a record carries at most XOR_MAX_PATCHES spans");
+
+struct ghash_job_span {
+  struct secret_key key; // the placeholder's store entry (secret_chunks key)
+  __u32 gen;             // its generation, from the reference (0: refused)
+  __u32 delta_off;       // offset in the entry's delta of the span's first byte
+  __u32 len;             // bytes, at least 1
+  __u32 ct_off;          // offset of that byte in the record's ciphertext
+};
+
+#define GHASH_JOB_PENDING 0       // not run (the ledger's value before the call)
+#define GHASH_JOB_OK 1
+#define GHASH_JOB_REFUSED_RANGE 2 // bad nspans or ct_len, or a span empty or outside the ciphertext
+#define GHASH_JOB_REFUSED_GEN 3   // a span's gen is 0
+#define GHASH_JOB_REFUSED_CHUNK 4 // a chunk (key, gen, idx) of a span is missing
+
+struct ghash_job {
+  __u8 h[16];          // in: H of the record's write (tls_conn_state.ghash_h form)
+  __u32 ct_len;        // in: the record's ciphertext bytes (TLS 1.2 nonce and tag excluded)
+  __u32 nspans;        // in: 1 .. GHASH_JOB_MAX_SPANS
+  __u32 next_prog;     // in: the tc_prog_array slot tc_ghash_stage tail-calls when done
+  __u32 status;        // in: GHASH_JOB_PENDING; out: GHASH_JOB_*
+  __u32 refused_span;  // out: the span refused, for a refusal
+  __u32 _pad;
+  __u8 tag_delta[16];  // out: XOR into the record's tag, if GHASH_JOB_OK (0 otherwise)
+  struct ghash_job_span spans[GHASH_JOB_MAX_SPANS];
+};
+_Static_assert(sizeof(struct ghash_job_span) == 24 && sizeof(struct ghash_job) == 152,
+               "ghash_job is the PLAN.md contract's layout");
+
+// Where the engine reads a span's delta (ghash_engine.src, ghash_span_block).
+#define GHASH_SRC_INLINE 0 // a staged patch's inline xor_delta, copied to win
+#define GHASH_SRC_STORE 1  // secret_chunks, through a ring of two chunks in win
+
+// The GHASH engine: the state of tc_ghash_update, tc_ghash_stage and their
+// bpf_loop callbacks, in its own per-CPU map (ghash_engine_scratch).
 struct ghash_engine {
-  struct ghash_key_state key;   // the record's connection's H state
+  struct ghash_key_state key;   // H's
   struct gf128_table pow_table; // the table of a power of H (ghash_pow_iter)
   __u64 rem[16];                // the reduction table (gf128_rem4_init)
-  struct gf128 acc;             // the patch being hashed: Horner's accumulator
-  struct gf128 tag_delta;       // the record's: the XOR of its patches'
-  struct ghash_span span;       // the patch's blocks and exponent
-  __u32 sec_off;                // the patch's offset in the ciphertext
+  struct gf128 acc;             // the span being hashed: Horner's accumulator
+  struct gf128 tag_delta;       // the record's: the XOR of its spans'
+  struct ghash_span span;       // the span's blocks and exponent
+  __u32 sec_off;                // the span's offset in the record's ciphertext
   __u32 len;                    // and its length
-  __u32 patches;                // patches hashed into tag_delta
-  __u8 delta[SECRET_MAX_LEN];   // the patch's delta (ghash_span_source)
+  __u32 spans;                  // spans hashed into tag_delta
+  __u32 status;                 // GHASH_JOB_OK, or why the record is refused
+  __u32 refused_span;           // which span was, then
+  // The delta source (ghash_span_block): win is the span's delta window,
+  // byte d of the span at win[(win_off + d) & (GHASH_RING_LEN - 1)]
+  // (ghash_block_delta64): the inline xor_delta from 0 (win_off 0), or the
+  // ring of the two store chunks a block reads (win_off the span's offset in
+  // its entry's delta), ring[h] holding chunk index + 1 in half h, 0 none.
+  __u32 src;
+  __u32 win_off;
+  struct secret_chunk_key chunk_key; // the span's entry and generation (idx: scratch)
+  __u32 ring[2];
+  __u8 win[GHASH_RING_LEN];
   // The multiply in progress (ghash_mul_iter): mul_z = mul_x * the element
   // of table mul_tab (GHASH_TABLE_H or GHASH_TABLE_POW).
   struct gf128 mul_x;
   struct gf128 mul_z;
   __u32 mul_tab;
 };
+_Static_assert(SECRET_MAX_LEN <= GHASH_RING_LEN, "the inline delta fits the window");
+
+// The GHASH engine's per-CPU state. tc only (see uprobe_stage): tc_ghash_update
+// and tc_ghash_stage run in softirq, which does not nest on a CPU.
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct ghash_engine);
+} ghash_engine_scratch SEC(".maps");
+
+// The GHASH stage's job, one per CPU (PLAN.md): written by the tc ledger
+// before its tail call to tc_ghash_stage, for one packet's chain. tc only.
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct ghash_job);
+} ghash_job SEC(".maps");
 
 // tc's per-CPU scratch (tc_egress_patch, tc_ghash_update and their bpf_loop
 // callbacks): the large structs and buffers that would otherwise exceed the
-// 512-byte BPF stack limit, and the GHASH engine's state. tc only: see
-// uprobe_stage.
+// 512-byte BPF stack limit. tc only: see uprobe_stage.
 struct ghash_work {
   // The matched tc_pending entry's patches (only patch_count and patches
   // are used).
@@ -1237,7 +1318,6 @@ struct ghash_work {
   __u32 ghash_payload_off;     // TCP payload offset within skb
   __u8  ghash_active;          // 1 = GHASH update needed
   __u8  _ghash_pad[3];
-  struct ghash_engine engine;  // tc_ghash_update's tag delta computation
   // Connection key + record position for deferred tag patching (multi-segment records).
   struct tc_dest_key ghash_conn_key;
   __u32 ghash_pkt_seq;           // TCP seq of this segment
@@ -1262,20 +1342,20 @@ struct {
   __type(value, struct tls_conn_state);
 } conn_state_scratch SEC(".maps");
 
-// Per-connection GHASH key state, keyed like tls_conn_state: tc_ghash_update
-// builds a connection's H table and powers the first time it patches one of
-// its records (a table and ten squarings, about as much work as hashing a
-// 128-byte patch), and copies them from here after. An entry whose H is not
-// the connection's current one (a TLS 1.3 KeyUpdate, an ssl_ptr reused by a
-// new connection) is rebuilt. LRU like tls_conn_state, with as many entries:
-// 4096 of 464 bytes (key and value), about 2 MB preallocated; a miss only
-// costs the rebuild. Entries outlive their process until evicted, as
-// tls_conn_state's do: should the lifecycle sweep ever prune tls_conn_state
-// by tgid, it should prune this map with it. tc only.
+// The GHASH key state of every H in use, keyed by H itself: the engine
+// builds an H's table and powers the first time it hashes a record under it
+// (a table and ten squarings, about as much work as hashing a 128-byte
+// patch), and copies them from here after (ghash_load_key). Keyed by H, as
+// the state is a function of H alone: it can't be stale for a connection
+// whose H changed (a TLS 1.3 KeyUpdate, an ssl_ptr reused), and tc needs no
+// connection identity for it (the tc ledger keys connections by socket). An
+// H no longer used ages out. LRU, as many entries as tls_conn_state: 4096 of
+// 464 bytes (key and value), about 2 MB preallocated; a miss only costs the
+// rebuild. tc only.
 struct {
   __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __uint(max_entries, 4096);
-  __type(key, struct tls_conn_key);
+  __type(key, struct gf128);
   __type(value, struct ghash_key_state);
 } ghash_key_cache SEC(".maps");
 
@@ -1957,41 +2037,85 @@ next:
 }
 
 // =============================================================================
-// GHASH engine: tc_ghash_update's tag delta (helpers.h, "GHASH engine").
+// GHASH engine: a record's tag delta (helpers.h, "GHASH engine"), for
+// tc_ghash_update (the staged patches of tc_egress_patch) and tc_ghash_stage
+// (the tc ledger's jobs).
 //
-// A record's tag delta is the XOR of its patches'. Per patch, a bpf_loop over
+// A record's tag delta is the XOR of its spans'. Per span, a bpf_loop over
 // the blocks it changes (ghash_horner_iter: one table multiply each), then
 // one over the bits of the exponent of H that the blocks after it add
 // (ghash_pow_iter: one multiply per set bit). The verifier walks each
-// callback once whatever the patch length, so its cost does not grow with
+// callback once whatever the span length, so its cost does not grow with
 // it; the runtime is one multiply per block plus at most GHASH_POW_BITS per
-// patch. Each multiply is two iterations of ghash_mul_iter, 16 table steps
-// each. tc_ghash_update takes the connection's H table and powers from
-// ghash_key_cache, or builds them once per H (ghash_square_iter).
+// span. Each multiply is two iterations of ghash_mul_iter, 16 table steps
+// each. ghash_load_key takes H's table and powers from ghash_key_cache, or
+// builds them once per H (ghash_square_iter).
 //
-// The state is in ghash_scratch (struct ghash_engine), looked up again in
-// every callback.
+// The state is in ghash_engine_scratch (struct ghash_engine), looked up
+// again in every callback.
 // =============================================================================
 
-// The delta source: where the engine reads what a patch changes the
-// ciphertext by. ghash_span_source loads patch p's delta into the engine (its
-// inline xor_delta, which holds all of it), and ghash_span_block reads block
-// b's bytes from there. The engine reads deltas only through these two.
-// TODO(kloak#383): phase 1 references the secret store instead of carrying
-// the delta: ghash_span_source records the patch's (key, gen, delta offset),
-// and ghash_span_block reads secret_chunks through a ring of two chunks in
-// the engine (ghash_block_delta64 with win_mask 511), loading the next chunk
-// when a block reaches it.
-static __always_inline void ghash_span_source(struct ghash_work *w, __u32 p) {
-  __builtin_memcpy(w->engine.delta,
-                   w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].xor_delta,
-                   SECRET_MAX_LEN);
+// The delta source: the engine reads a span's delta only through
+// ghash_span_block, from the window e->win, which one of these fills:
+// - ghash_span_inline: a staged patch's inline xor_delta, which holds all of
+//   it (tc_ghash_update).
+//   TODO(kloak#383): goes with tc_egress_patch at the switchover to the tc
+//   ledger, which passes store references (tc_ghash_stage).
+// - ghash_span_store: the span's bytes of its secret store entry, read
+//   through a ring of the two chunks a block reads (ghash_block_chunks),
+//   each loaded when a block first needs it. A missing chunk refuses the
+//   record (GHASH_JOB_REFUSED_CHUNK): a generation's chunks are whole or
+//   gone, and never mixed with another's (PLAN.md, secret store).
+static __always_inline void ghash_span_inline(struct ghash_engine *e,
+                                              const __u8 xor_delta[SECRET_MAX_LEN]) {
+  e->src = GHASH_SRC_INLINE;
+  e->win_off = 0;
+  __builtin_memcpy(e->win, xor_delta, SECRET_MAX_LEN);
 }
 
-static __always_inline void ghash_span_block(const struct ghash_work *w,
-                                             __u32 b, struct gf128 *out) {
-  ghash_block_delta64(w->engine.delta, SECRET_MAX_LEN - 1, 0, b,
-                      w->engine.sec_off, w->engine.len, out);
+static __always_inline void ghash_span_store(struct ghash_engine *e,
+                                             const struct ghash_job_span *s) {
+  e->src = GHASH_SRC_STORE;
+  e->win_off = s->delta_off;
+  e->chunk_key.key = s->key;
+  e->chunk_key.gen = s->gen;
+  e->chunk_key.idx = 0;
+  e->ring[0] = 0;
+  e->ring[1] = 0;
+}
+
+// ghash_ring_ensure loads chunk c of the span's entry into its half of the
+// ring (c & 1), unless that half holds it already. Returns 0 when the store
+// has no such chunk. The half is widened to 64 bits once, as the callback
+// indexes are (ghash_square_iter).
+static __always_inline int ghash_ring_ensure(struct ghash_engine *e, __u32 c) {
+  __u64 half = c & 1;
+  barrier_var(half);
+  if (e->ring[half] == c + 1)
+    return 1;
+  struct secret_chunk_key k = e->chunk_key;
+  k.idx = c;
+  struct secret_chunk *ch = bpf_map_lookup_elem(&secret_chunks, &k);
+  if (!ch)
+    return 0;
+  __builtin_memcpy(e->win + half * SECRET_CHUNK_LEN, ch->delta, SECRET_CHUNK_LEN);
+  e->ring[half] = c + 1;
+  return 1;
+}
+
+// ghash_span_block writes to out what block b of the record changes by
+// under the span. Returns 0 when a store chunk it needs is missing.
+static __always_inline int ghash_span_block(struct ghash_engine *e, __u32 b,
+                                            struct gf128 *out) {
+  if (e->src == GHASH_SRC_STORE) {
+    __u32 lo, hi;
+    if (ghash_block_chunks(e->sec_off, e->len, e->win_off, b, &lo, &hi) &&
+        (!ghash_ring_ensure(e, lo) || !ghash_ring_ensure(e, hi)))
+      return 0;
+  }
+  ghash_block_delta64(e->win, GHASH_RING_LEN - 1, e->win_off, b, e->sec_off,
+                      e->len, out);
+  return 1;
 }
 
 // The tables a multiply reads (ghash_engine.mul_tab).
@@ -2006,31 +2130,30 @@ static __always_inline void ghash_span_block(const struct ghash_work *w,
 // more on 6.1 and 6.6 (7760 -> 8907, 7154 -> 7869) and 5-12% more run time.
 static int ghash_mul_iter(__u32 i, void *_unused) {
   __u32 zero = 0;
-  struct ghash_work *w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
     return 1;
-  __u64 word = i == 0 ? w->engine.mul_x.lo : w->engine.mul_x.hi;
-  if (w->engine.mul_tab == GHASH_TABLE_POW)
-    gf128_table_mul_word(&w->engine.mul_z, word, &w->engine.pow_table, w->engine.rem);
+  __u64 word = i == 0 ? e->mul_x.lo : e->mul_x.hi;
+  if (e->mul_tab == GHASH_TABLE_POW)
+    gf128_table_mul_word(&e->mul_z, word, &e->pow_table, e->rem);
   else
-    gf128_table_mul_word(&w->engine.mul_z, word, &w->engine.key.ht, w->engine.rem);
+    gf128_table_mul_word(&e->mul_z, word, &e->key.ht, e->rem);
   return 0;
 }
 
 // ghash_mul sets up mul_z = x * table tab's element, runs it, and returns the
-// scratch again (the bpf_loop invalidates w), or NULL. The product is in
-// mul_z.
-static __always_inline struct ghash_work *ghash_mul(struct ghash_work *w,
-                                                    __u64 xhi, __u64 xlo,
-                                                    __u32 tab) {
+// engine again, or NULL. The product is in mul_z.
+static __always_inline struct ghash_engine *ghash_mul(struct ghash_engine *e,
+                                                      __u64 xhi, __u64 xlo,
+                                                      __u32 tab) {
   __u32 zero = 0;
-  w->engine.mul_x.hi = xhi;
-  w->engine.mul_x.lo = xlo;
-  w->engine.mul_z.hi = 0;
-  w->engine.mul_z.lo = 0;
-  w->engine.mul_tab = tab;
+  e->mul_x.hi = xhi;
+  e->mul_x.lo = xlo;
+  e->mul_z.hi = 0;
+  e->mul_z.lo = 0;
+  e->mul_tab = tab;
   bpf_loop(2, ghash_mul_iter, NULL, 0);
-  return bpf_map_lookup_elem(&ghash_scratch, &zero);
+  return bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
 }
 
 // bpf_loop callback: pow[i + 1] = pow[i]^2, for the H state being built.
@@ -2045,34 +2168,72 @@ static int ghash_square_iter(__u32 idx, void *_unused) {
   if (i >= GHASH_POW_BITS - 1)
     return 1;
   __u32 zero = 0;
-  struct ghash_work *w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
     return 1;
-  gf128_table_init(&w->engine.pow_table, &w->engine.key.pow[i]);
-  w = ghash_mul(w, w->engine.key.pow[i].hi, w->engine.key.pow[i].lo, GHASH_TABLE_POW);
-  if (!w)
+  gf128_table_init(&e->pow_table, &e->key.pow[i]);
+  e = ghash_mul(e, e->key.pow[i].hi, e->key.pow[i].lo, GHASH_TABLE_POW);
+  if (!e)
     return 1;
-  w->engine.key.pow[i + 1] = w->engine.mul_z;
+  e->key.pow[i + 1] = e->mul_z;
   return 0;
 }
 
-// bpf_loop callback: block span.first + i of the patch being hashed, one
-// Horner step: acc = (acc ^ D) * H.
+// ghash_load_key puts the H state of h in the engine: the cached one, or
+// built and cached. It also sets up the reduction table. Returns the engine
+// again, or NULL.
+static __always_inline struct ghash_engine *ghash_load_key(struct ghash_engine *e,
+                                                           const struct gf128 *h) {
+  __u32 zero = 0;
+  struct gf128 hk = *h;
+  gf128_rem4_init(e->rem);
+  int cached = 0;
+  struct ghash_key_state *ks = bpf_map_lookup_elem(&ghash_key_cache, &hk);
+  if (ks && ks->h.hi == hk.hi && ks->h.lo == hk.lo) {
+    __builtin_memcpy(&e->key, ks, sizeof(e->key));
+    // Another CPU adding a key may recycle this LRU element meanwhile: the
+    // H is checked again after the copy, which catches a recycle that wrote
+    // the element's H before then. One that races the copy byte for byte is
+    // not excluded; its torn table gives a wrong tag, which the peer
+    // rejects: the connection fails, it does not carry wrong data. The
+    // compiler barrier keeps the re-check a reload after the copy.
+    asm volatile("" ::: "memory");
+    cached = ks->h.hi == hk.hi && ks->h.lo == hk.lo;
+  }
+  if (cached)
+    return e;
+  e->key.h = hk;
+  gf128_table_init(&e->key.ht, &hk);
+  e->key.pow[0] = hk;
+  bpf_loop(GHASH_POW_BITS - 1, ghash_square_iter, NULL, 0);
+  e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
+    return NULL;
+  bpf_map_update_elem(&ghash_key_cache, &hk, &e->key, BPF_ANY);
+  return e;
+}
+
+// bpf_loop callback: block span.first + i of the span being hashed, one
+// Horner step: acc = (acc ^ D) * H. Stops, the record refused, when the
+// block's store chunk is missing.
 static int ghash_horner_iter(__u32 i, void *_unused) {
   __u32 zero = 0;
-  struct ghash_work *w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
     return 1;
   struct gf128 d;
-  ghash_span_block(w, w->engine.span.first + i, &d);
-  w = ghash_mul(w, w->engine.acc.hi ^ d.hi, w->engine.acc.lo ^ d.lo, GHASH_TABLE_H);
-  if (!w)
+  if (!ghash_span_block(e, e->span.first + i, &d)) {
+    e->status = GHASH_JOB_REFUSED_CHUNK;
     return 1;
-  w->engine.acc = w->engine.mul_z;
+  }
+  e = ghash_mul(e, e->acc.hi ^ d.hi, e->acc.lo ^ d.lo, GHASH_TABLE_H);
+  if (!e)
+    return 1;
+  e->acc = e->mul_z;
   return 0;
 }
 
-// bpf_loop callback: bit `bit` of the patch's exponent: acc = acc * H^(2^bit)
+// bpf_loop callback: bit `bit` of the span's exponent: acc = acc * H^(2^bit)
 // when it is set (the table of H^(2^bit) is built for it). Stops after the
 // exponent's top bit. The index is widened as in ghash_square_iter.
 static int ghash_pow_iter(__u32 idx, void *_unused) {
@@ -2081,25 +2242,48 @@ static int ghash_pow_iter(__u32 idx, void *_unused) {
   if (bit >= GHASH_POW_BITS)
     return 1;
   __u32 zero = 0;
-  struct ghash_work *w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
     return 1;
-  __u32 exp = w->engine.span.exp;
+  __u32 exp = e->span.exp;
   if ((exp >> bit) & 1) {
-    gf128_table_init(&w->engine.pow_table, &w->engine.key.pow[bit]);
-    w = ghash_mul(w, w->engine.acc.hi, w->engine.acc.lo, GHASH_TABLE_POW);
-    if (!w)
+    gf128_table_init(&e->pow_table, &e->key.pow[bit]);
+    e = ghash_mul(e, e->acc.hi, e->acc.lo, GHASH_TABLE_POW);
+    if (!e)
       return 1;
-    w->engine.acc = w->engine.mul_z;
+    e->acc = e->mul_z;
   }
   return (exp >> bit) <= 1;
 }
 
-// bpf_loop callback: patch p's tag delta, XORed into the record's.
+// ghash_hash_span XORs the tag delta of the span set up in the engine
+// (span, sec_off, len, delta source) into tag_delta. Returns the engine
+// again, or NULL; e->status says whether the span was refused.
+static __always_inline struct ghash_engine *ghash_hash_span(struct ghash_engine *e) {
+  __u32 zero = 0;
+  e->acc.hi = 0;
+  e->acc.lo = 0;
+  bpf_loop(e->span.count, ghash_horner_iter, NULL, 0);
+  e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e || e->status != GHASH_JOB_OK)
+    return e;
+  bpf_loop(GHASH_POW_BITS, ghash_pow_iter, NULL, 0);
+  e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
+    return NULL;
+  e->tag_delta.hi ^= e->acc.hi;
+  e->tag_delta.lo ^= e->acc.lo;
+  e->spans++;
+  return e;
+}
+
+// bpf_loop callback: tc_ghash_update's patch p, hashed into the record's tag
+// delta.
 static int ghash_patch_iter(__u32 p, void *_unused) {
   __u32 zero = 0;
   struct ghash_work *w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!w || !e)
     return 1;
 
   // Skip patches that tc_egress_patch could not stage (secret_len zeroed).
@@ -2110,27 +2294,47 @@ static int ghash_patch_iter(__u32 p, void *_unused) {
   // TODO(kloak#383): the clamp goes with the inline delta (phase 1): the
   // engine itself takes any span inside the record.
   __u32 sec_len = clamp_write_len(raw_len);
-  if (!ghash_span_plan(sec_off, sec_len, w->ghash_ct_len, &w->engine.span)) {
+  if (!ghash_span_plan(sec_off, sec_len, w->ghash_ct_len, &e->span)) {
     // Not inside the record's ciphertext: its tag delta can't be computed,
     // so it is not written either (tc_ghash_update skips zeroed patches).
     w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].secret_len = 0;
     return 0;
   }
-  w->engine.sec_off = sec_off;
-  w->engine.len = sec_len;
-  ghash_span_source(w, p);
-  w->engine.acc.hi = 0;
-  w->engine.acc.lo = 0;
+  e->sec_off = sec_off;
+  e->len = sec_len;
+  ghash_span_inline(e, w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].xor_delta);
+  ghash_hash_span(e);
+  return 0;
+}
 
-  bpf_loop(w->engine.span.count, ghash_horner_iter, NULL, 0);
-  bpf_loop(GHASH_POW_BITS, ghash_pow_iter, NULL, 0);
-
-  w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
+// bpf_loop callback: tc_ghash_stage's span p, hashed into the record's tag
+// delta. Stops at the first span refused, recording why in the engine.
+static int ghash_job_span_iter(__u32 p, void *_unused) {
+  __u32 zero = 0;
+  struct ghash_job *job = bpf_map_lookup_elem(&ghash_job, &zero);
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!job || !e || e->status != GHASH_JOB_OK)
     return 1;
-  w->engine.tag_delta.hi ^= w->engine.acc.hi;
-  w->engine.tag_delta.lo ^= w->engine.acc.lo;
-  w->engine.patches++;
+  const struct ghash_job_span *s = &job->spans[p & (GHASH_JOB_MAX_SPANS - 1)];
+  __u32 status = GHASH_JOB_OK;
+  if (s->gen == 0)
+    status = GHASH_JOB_REFUSED_GEN;
+  else if (!ghash_span_plan(s->ct_off, s->len, job->ct_len, &e->span))
+    status = GHASH_JOB_REFUSED_RANGE;
+  if (status == GHASH_JOB_OK) {
+    e->sec_off = s->ct_off;
+    e->len = s->len;
+    ghash_span_store(e, s);
+    e = ghash_hash_span(e);
+    if (!e)
+      return 1;
+    status = e->status;
+  }
+  if (status != GHASH_JOB_OK) {
+    e->status = status;
+    e->refused_span = p;
+    return 1;
+  }
   return 0;
 }
 
@@ -3504,40 +3708,19 @@ int tc_ghash_update(struct __sk_buff *skb) {
     return TC_PASS;
   w->ghash_active = 0;
 
-  // The connection's H state: from ghash_key_cache when it was built for the
-  // connection's current H, else built here and cached.
+  // The engine, with the H state of the record's connection.
   struct tls_conn_key ck = {};
   ck.tgid = w->ghash_tgid;
   ck.ssl_ptr = w->ghash_ssl_ptr;
   struct tls_conn_state *conn = bpf_map_lookup_elem(&tls_conn_state, &ck);
-  if (!conn || !is_aes_gcm(conn->cipher_type))
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!conn || !is_aes_gcm(conn->cipher_type) || !e)
     return TC_PASS;
   struct gf128 h;
   gf128_load(conn->ghash_h, &h);
-  gf128_rem4_init(w->engine.rem);
-  int cached = 0;
-  struct ghash_key_state *ks = bpf_map_lookup_elem(&ghash_key_cache, &ck);
-  if (ks && ks->h.hi == h.hi && ks->h.lo == h.lo) {
-    __builtin_memcpy(&w->engine.key, ks, sizeof(w->engine.key));
-    // Another CPU adding a key may recycle this LRU element meanwhile: the
-    // H is checked again after the copy, which catches a recycle that wrote
-    // the element's H before then. One that races the copy byte for byte is
-    // not excluded; its torn table gives a wrong tag, which the peer
-    // rejects: the connection fails, it does not carry wrong data. The
-    // compiler barrier keeps the re-check a reload after the copy.
-    asm volatile("" ::: "memory");
-    cached = ks->h.hi == h.hi && ks->h.lo == h.lo;
-  }
-  if (!cached) {
-    w->engine.key.h = h;
-    gf128_table_init(&w->engine.key.ht, &h);
-    w->engine.key.pow[0] = h;
-    bpf_loop(GHASH_POW_BITS - 1, ghash_square_iter, NULL, 0);
-    w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-    if (!w)
-      return TC_PASS;
-    bpf_map_update_elem(&ghash_key_cache, &ck, &w->engine.key, BPF_ANY);
-  }
+  e = ghash_load_key(e, &h);
+  if (!e)
+    return TC_PASS;
 
   __u32 ct_len = w->ghash_ct_len;
   __u32 nonce_len = w->ghash_nonce_len;
@@ -3554,18 +3737,20 @@ int tc_ghash_update(struct __sk_buff *skb) {
   // record (ghash_span_plan of each one's range in it) and keeps the tag
   // delta with the record's ciphertext and tag ranges, for every segment
   // (and retransmit) that carries part of them.
-  w->engine.tag_delta.hi = 0;
-  w->engine.tag_delta.lo = 0;
-  w->engine.patches = 0;
+  e->tag_delta.hi = 0;
+  e->tag_delta.lo = 0;
+  e->spans = 0;
+  e->status = GHASH_JOB_OK;
   __u32 pc = w->staged_pending.patch_count;
   if (pc > XOR_MAX_PATCHES) pc = XOR_MAX_PATCHES;
 
   bpf_loop(pc, ghash_patch_iter, NULL, 0);
 
   w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w || w->engine.patches == 0)
+  e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!w || !e || e->spans == 0)
     return TC_PASS;
-  gf128_store(w->tag_delta, &w->engine.tag_delta);
+  gf128_store(w->tag_delta, &e->tag_delta);
 
   // Write the ciphertext tc_egress_patch staged, and the tag when it is in
   // this segment, all or nothing: the skb is first made writable up to the
@@ -3635,6 +3820,65 @@ int tc_ghash_update(struct __sk_buff *skb) {
   }
 
   return TC_PASS;
+}
+
+// =============================================================================
+// tc GHASH stage (PLAN.md, Contracts, "GHASH stage"; spinningfactory/kloak#383
+// phase 2): the tag delta of one record from store-backed spans, for the tc
+// ledger. The ledger fills ghash_job (status GHASH_JOB_PENDING) and
+// tail-calls TC_PROG_GHASH_STAGE; the stage writes the job's status and tag
+// delta, and tail-calls job.next_prog (TC_PROG_LEDGER_RESUME), which patches
+// the record only on GHASH_JOB_OK. If the stage can't hand the result back
+// (that tail call fails), it drops the packet: it may carry bytes of records
+// the ledger decided earlier, which must not leave unpatched, and TCP
+// retransmits it (notes/ledger-design.md, 1.4).
+// =============================================================================
+
+#ifndef TC_ACT_SHOT
+#define TC_ACT_SHOT 2
+#endif
+
+SEC("tc")
+int tc_ghash_stage(struct __sk_buff *skb) {
+  __u32 zero = 0;
+  struct ghash_job *job = bpf_map_lookup_elem(&ghash_job, &zero);
+  if (!job)
+    return TC_ACT_SHOT;
+  __u32 status = GHASH_JOB_REFUSED_RANGE;
+  __builtin_memset(job->tag_delta, 0, sizeof(job->tag_delta));
+  job->refused_span = 0;
+  __u32 n = job->nspans;
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
+    status = GHASH_JOB_PENDING;
+  else if (n >= 1 && n <= GHASH_JOB_MAX_SPANS && job->ct_len >= 1 &&
+           job->ct_len <= GHASH_MAX_CT_BLOCKS * 16) {
+    struct gf128 h;
+    gf128_load(job->h, &h);
+    e = ghash_load_key(e, &h);
+    status = GHASH_JOB_PENDING;
+    if (e) {
+      e->tag_delta.hi = 0;
+      e->tag_delta.lo = 0;
+      e->spans = 0;
+      e->status = GHASH_JOB_OK;
+      e->refused_span = 0;
+      bpf_loop(n, ghash_job_span_iter, NULL, 0);
+      e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+      if (e) {
+        status = e->status;
+        job->refused_span = e->refused_span;
+        // Every span hashed, or the record is not patched.
+        if (status == GHASH_JOB_OK && e->spans != n)
+          status = GHASH_JOB_PENDING;
+        if (status == GHASH_JOB_OK)
+          gf128_store(job->tag_delta, &e->tag_delta);
+      }
+    }
+  }
+  job->status = status;
+  bpf_tail_call(skb, &tc_prog_array, job->next_prog);
+  return TC_ACT_SHOT;
 }
 
 // =============================================================================
