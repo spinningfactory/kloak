@@ -30,6 +30,9 @@ typedef int64_t __s64;
 #ifndef CHUNK_STRIDE
 #define CHUNK_STRIDE (MAX_DATA_SIZE - (SECRET_KEY_LEN - 1))
 #endif
+#ifndef SECRET_CHUNK_LEN
+#define SECRET_CHUNK_LEN 256
+#endif
 typedef uint16_t __u16;
 typedef int int32_t;
 // libbpf's, from bpf_helpers.h.
@@ -467,12 +470,13 @@ HELPER_INLINE int ghash_span_plan(__u32 sec_off, __u32 len, __u32 ct_len,
 // to 248.
 //
 // The delta bytes come from win, a window of win_mask + 1 bytes (a power of
-// two, a constant): patch byte d (pos - sec_off) is win[d & win_mask]. The
-// patch's inline xor_delta is such a window of SECRET_MAX_LEN bytes, which
-// holds all of it; a ring of chunks, chunk c at (c * chunk length) &
-// win_mask, is another that does not need to.
+// two, a constant): patch byte d (pos - sec_off) is win[(win_off + d) &
+// win_mask]. A patch's inline xor_delta is such a window, holding all of it
+// (win_off 0); so is a ring of secret store chunks holding the two a block
+// needs (GHASH_RING_LEN, win_off the span's offset in its entry's delta).
 HELPER_INLINE void ghash_block_delta64(const __u8 *win, __u32 win_mask,
-                                       __u32 block, __u32 sec_off, __u32 len,
+                                       __u32 win_off, __u32 block,
+                                       __u32 sec_off, __u32 len,
                                        struct gf128 *out) {
   __u64 start = (__u64)(block & GHASH_MAX_CT_BLOCKS) * 16 - sec_off;
   __u64 hi = 0, lo = 0;
@@ -481,7 +485,7 @@ HELPER_INLINE void ghash_block_delta64(const __u8 *win, __u32 win_mask,
     __u64 d = start + i;
     barrier_var(d);
     __u64 in = (~d & (d - len)) >> 63;
-    __u64 byte = win[d & win_mask] & -in;
+    __u64 byte = win[(win_off + d) & win_mask] & -in;
     if (i < 8)
       hi |= byte << (56 - 8 * i);
     else
@@ -489,6 +493,41 @@ HELPER_INLINE void ghash_block_delta64(const __u8 *win, __u32 win_mask,
   }
   out->hi = hi;
   out->lo = lo;
+}
+
+// ----------------------------------------------------------------------------
+// Store-backed deltas: a ring of two chunks.
+//
+// A span's delta is bytes [delta_off, delta_off + len) of its secret store
+// entry's delta (delta_off > 0 for a placeholder that an earlier write
+// began, or that an earlier record carried part of), in SECRET_CHUNK_LEN-byte
+// chunks (struct secret_chunk). The engine keeps the chunks it reads in a
+// ring of two: chunk c at (c * SECRET_CHUNK_LEN) & (GHASH_RING_LEN - 1). A
+// block's 16 bytes lie in at most two consecutive chunks, which the ring then
+// holds side by side, and every delta byte is read through the window rule of
+// ghash_block_delta64 with win_off = delta_off: entry byte e is
+// ring[e & (GHASH_RING_LEN - 1)].
+// ----------------------------------------------------------------------------
+
+#define GHASH_RING_LEN (2 * SECRET_CHUNK_LEN)
+_Static_assert((SECRET_CHUNK_LEN & (SECRET_CHUNK_LEN - 1)) == 0 &&
+                   SECRET_CHUNK_LEN >= 16,
+               "a 16-byte block must span at most two chunks");
+
+// ghash_block_chunks reports whether block `block` of a record holds bytes
+// of the span at ciphertext offset ct_off (len bytes, delta from entry offset
+// delta_off), and the chunks of the first and last of them: *lo and *hi,
+// equal or consecutive. The ring must hold both before the block is read.
+HELPER_INLINE int ghash_block_chunks(__u32 ct_off, __u32 len, __u32 delta_off,
+                                     __u32 block, __u32 *lo, __u32 *hi) {
+  __u64 b0 = (__u64)(block & GHASH_MAX_CT_BLOCKS) * 16, b1 = b0 + 16;
+  __u64 s0 = ct_off, s1 = (__u64)ct_off + len;
+  __u64 first = b0 > s0 ? b0 : s0, end = b1 < s1 ? b1 : s1;
+  if (first >= end)
+    return 0;
+  *lo = (__u32)((delta_off + (first - s0)) / SECRET_CHUNK_LEN);
+  *hi = (__u32)((delta_off + (end - 1 - s0)) / SECRET_CHUNK_LEN);
+  return 1;
 }
 
 // Kloak internal cipher type enum (not TLS cipher suite IDs).

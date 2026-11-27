@@ -1990,7 +1990,7 @@ static __always_inline void ghash_span_source(struct ghash_work *w, __u32 p) {
 
 static __always_inline void ghash_span_block(const struct ghash_work *w,
                                              __u32 b, struct gf128 *out) {
-  ghash_block_delta64(w->engine.delta, SECRET_MAX_LEN - 1, b,
+  ghash_block_delta64(w->engine.delta, SECRET_MAX_LEN - 1, 0, b,
                       w->engine.sec_off, w->engine.len, out);
 }
 
