@@ -355,8 +355,9 @@ func readRefusedKeys(t *testing.T, events *ringbuf.Reader, n int) []string {
 }
 
 // prescanModel counts, as the prescan should, the candidates of payload whose
-// key is in secret_map (confirmed, up to four) and those whose key is not
-// (unconfirmed, up to the fourth confirmed one).
+// key is in secret_map (confirmed, up to four: every one of this test's
+// placeholders verifies, and the scan resumes after its end) and those whose
+// key is not (unconfirmed, up to the fourth confirmed one).
 func prescanModel(payload []byte, objs *tlsuprobeObjects) (confirmed, unconfirmed uint64) {
 	for p := 0; p+secrets.ShadowPrefixLen <= len(payload) && confirmed < 4; p++ {
 		w := payload[p:]
@@ -368,6 +369,7 @@ func prescanModel(payload []byte, objs *tlsuprobeObjects) (confirmed, unconfirme
 		var val secretValue
 		if objs.SecretMap.Lookup(&key, &val) == nil {
 			confirmed++
+			p += int(val.Len) - 1
 		} else {
 			unconfirmed++
 		}

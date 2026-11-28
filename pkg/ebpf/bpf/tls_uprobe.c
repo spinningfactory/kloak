@@ -1642,9 +1642,9 @@ static __always_inline __u32 placeholder_verify(__u64 ptr,
 // bytes at scan_resume and tries the start positions whose SECRET_KEY_LEN-
 // byte key lies in them (prescan_scan_len in helpers.h), up to the first
 // candidate confirmed in secret_map; the next step verifies that candidate.
-// Scan steps advance by CHUNK_STRIDE, or to the position after a candidate,
-// so each start position is tried once and a placeholder straddling two
-// reads is found once. Positions are global byte offsets in the write.
+// Scan steps advance by CHUNK_STRIDE, or past a candidate (prescan_verify_cand),
+// so each start position is tried at most once and a placeholder straddling
+// two reads is found once. Positions are global byte offsets in the write.
 //
 // A candidate (kl::, or its HPACK Huffman prefix) takes one of the
 // XOR_MAX_MATCHES slots only once its key is confirmed in secret_map and its
@@ -1678,7 +1678,12 @@ struct prescan_ctx {
 
 // prescan_verify_cand verifies the candidate the last scan step confirmed
 // (scratch.scan_cand) and, verified, gives it a slot. The scan resumes after
-// the candidate.
+// a candidate that does not verify, and after the end of one that does: a
+// key inside a verified placeholder (another secret's, in a shadow minted
+// before the generator avoided them), or straddling its end with the text
+// after it, would take a slot for bytes the first reference already patches,
+// and the references of a write must not overlap (struct ledger_slot). A key
+// inside a placeholder that does not verify is still tried.
 static __always_inline void prescan_verify_cand(struct prescan_ctx *pctx) {
   __u32 zero = 0;
   struct scratch_buf *sd = bpf_map_lookup_elem(&scratch, &zero);
@@ -1731,6 +1736,7 @@ static __always_inline void prescan_verify_cand(struct prescan_ctx *pctx) {
   ref->delta_off = 0;
   ref->len = len;
   sd->xor_match_count = idx + 1;
+  sd->scan_resume = pos + len;
   dbg_inc(DBG_XOR_PRESCAN_MATCH);
 }
 

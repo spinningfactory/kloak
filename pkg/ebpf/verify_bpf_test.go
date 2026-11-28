@@ -35,15 +35,8 @@ type verifyFixture struct {
 
 func newVerifyFixture(t *testing.T, reals ...string) *verifyFixture {
 	t.Helper()
-	objs := loadTestObjects(t)
-	cgroupID := selfCgroupID(t)
-	if err := objs.ProgArray.Put(uint32(1), uint32(objs.BpfXorPath.FD())); err != nil {
-		t.Fatal(err)
-	}
-
 	gen := secrets.NewShadowGenerator(nil, testLog())
 	var snapshot []secrets.Secret
-	var refs []secrets.Ref
 	for i, real := range reals {
 		owner := fmt.Sprintf("ns/verify-%d", i)
 		shadow, err := gen.Generate(len(real), secrets.HuffmanBits(real), owner, 20)
@@ -52,7 +45,22 @@ func newVerifyFixture(t *testing.T, reals ...string) *verifyFixture {
 		}
 		gen.Record(shadow, owner)
 		snapshot = append(snapshot, secrets.Secret{OwnerID: owner, Key: "value", Real: real, Shadow: shadow})
-		refs = append(refs, secrets.Ref{OwnerID: owner})
+	}
+	return newVerifyFixtureWith(t, snapshot)
+}
+
+// newVerifyFixtureWith is newVerifyFixture with the secrets given, shadows
+// and all.
+func newVerifyFixtureWith(t *testing.T, snapshot []secrets.Secret) *verifyFixture {
+	t.Helper()
+	objs := loadTestObjects(t)
+	cgroupID := selfCgroupID(t)
+	if err := objs.ProgArray.Put(uint32(1), uint32(objs.BpfXorPath.FD())); err != nil {
+		t.Fatal(err)
+	}
+	var refs []secrets.Ref
+	for _, s := range snapshot {
+		refs = append(refs, secrets.Ref{OwnerID: s.OwnerID})
 	}
 	if _, err := newSecretStore(objs.SecretMap, objs.SecretChunks, 64<<10, testLog()).apply(snapshot, time.Now()); err != nil {
 		t.Fatal(err)
@@ -344,4 +352,46 @@ func TestXorPathVerifyRefusesMissingStore(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// TestPrescanSkipsInsideVerifiedPlaceholder checks that the prescan resumes
+// after the end of a placeholder that verified: another secret's placeholder
+// inside it (a shadow minted before the generator avoided nested
+// candidates), or one formed by its tail and the text after it, takes no
+// slot and gets no reference overlapping the first one. Inside a candidate
+// that does not verify, it is still found.
+func TestPrescanSkipsInsideVerifiedPlaceholder(t *testing.T) {
+	gen := secrets.NewShadowGenerator(nil, testLog())
+	inner, err := gen.Generate(20, secrets.HuffmanBits(realOfLen(20)), "ns/inner", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// outer holds inner whole; tail ends with inner's first 4 bytes ("kl::").
+	outer := "kl::outr" + inner + "-padding-"
+	tail := "kl::tail-padding-" + inner[:4]
+	snapshot := []secrets.Secret{
+		{OwnerID: "ns/inner", Key: "value", Real: realOfLen(len(inner)), Shadow: inner},
+		{OwnerID: "ns/outer", Key: "value", Real: realOfLen(len(outer)), Shadow: outer},
+		{OwnerID: "ns/tail", Key: "value", Real: realOfLen(len(tail)), Shadow: tail},
+	}
+	f := newVerifyFixtureWith(t, snapshot)
+
+	for _, c := range []struct {
+		name    string
+		payload []byte
+		want    func() []ref
+	}{
+		{"inner placeholder inside a verified one", []byte("X: " + outer + "\r\n"),
+			func() []ref { return []ref{f.wantRef(t, []byte(outer), 3)} }},
+		{"one straddling a verified one's end", []byte("X: " + tail + inner[4:] + "\r\n"),
+			func() []ref { return []ref{f.wantRef(t, []byte(tail), 3)} }},
+		{"inner placeholder inside one that does not verify", []byte("X: kl::outr" + inner + "-PADDING-\r\n"),
+			func() []ref { return []ref{f.wantRef(t, []byte(inner), 3+8)} }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if refs, _ := f.write(t, c.payload); !slices.Equal(refs, c.want()) {
+				t.Errorf("refs %+v, want %+v", refs, c.want())
+			}
+		})
+	}
 }
