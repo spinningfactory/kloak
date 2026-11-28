@@ -344,6 +344,9 @@ static __always_inline int ledger_decide(struct ledger_pkt *p,
     ldg_inc(LDG_REFUSED_LATE);
     return 0;
   }
+  // TODO(kloak#383): spill decided records into a hash map keyed by
+  // (connection, hdr_seq) for placeholders whose records outrun
+  // LEDGER_MAX_RECS unacknowledged ones (a 1 MiB value is 64 records).
   if (lc->n_recs >= LEDGER_MAX_RECS) {
     ldg_inc(LDG_REFUSED_FULL);
     return 0;
