@@ -59,17 +59,19 @@ def send_and_echo(host, server_name, secret_allowed, secret_blocked):
     with socket.create_connection((host, LISTEN_PORT), timeout=REQUEST_TIMEOUT) as sock:
         with ctx.wrap_socket(sock, server_hostname=server_name) as tls:
             payload = f"ALLOWED={secret_allowed}\nBLOCKED={secret_blocked}\n"
-            tls.sendall(payload.encode())
-            # The whole echo, up to the server's close: a payload larger
-            # than a TLS record (16 KiB) comes back in several records, and
-            # one recv returns one record at most.
-            echo = []
-            while True:
-                data = tls.recv(65536)
-                if not data:
+            data = payload.encode()
+            tls.sendall(data)
+            # The whole echo: as many bytes as were sent (a rewrite keeps
+            # every value's length). A payload larger than a TLS record
+            # (16 KiB) comes back in several records, and one recv returns
+            # one record at most.
+            echo = b""
+            while len(echo) < len(data):
+                chunk = tls.recv(65536)
+                if not chunk:
                     break
-                echo.append(data)
-            return b"".join(echo).decode()
+                echo += chunk
+            return echo.decode()
 
 
 def main():
