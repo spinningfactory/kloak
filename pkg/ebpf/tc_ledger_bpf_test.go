@@ -870,3 +870,73 @@ func TestTCLedgerSecondWrite(t *testing.T) {
 		t.Error("the retried write was not dropped")
 	}
 }
+
+// TestTCLedgerDecisionBudget: one placeholder over 14 tiny records in one
+// skb needs more GHASH jobs than one packet's tail calls allow
+// (LEDGER_MAX_DECISIONS_PER_SKB): the skb is dropped after the first ones
+// are decided, and its retransmission decides the rest.
+func TestTCLedgerDecisionBudget(t *testing.T) {
+	f := newLedgerFixture(t)
+	rng := rand.New(rand.NewPCG(383, 11))
+	sizes := make([]int, 14)
+	for i := range sizes {
+		sizes[i] = 15
+	}
+	s := newLedgerStream(t, rng, false, 17000, nil, sizes, nil, [][3]int{{3, 200, 0}})
+	c := f.conn(t, s)
+	c.publish(t, nil)
+	budget := ledgerCounter(t, f.objs, "ledger_budget_drop")
+	if _, ok := c.send(t, 0, len(s.stream)); ok {
+		t.Fatal("an skb needing more decisions than its tail calls allow passed")
+	}
+	if ledgerCounter(t, f.objs, "ledger_budget_drop") != budget+1 {
+		t.Error("ledger_budget_drop not counted")
+	}
+	c.sendExact(t, 0, len(s.stream))
+	c.done(t)
+}
+
+// TestTCLedgerStall: a header that never comes (its segment lost before
+// tc, here never sent) holds back what follows it, then, after
+// LEDGER_STALL_NS, the ledger gives the write up: the rest leaves as
+// written.
+func TestTCLedgerStall(t *testing.T) {
+	f := newLedgerFixture(t)
+	rng := rand.New(rand.NewPCG(383, 12))
+	s := newLedgerStream(t, rng, false, 19000, nil, []int{500, 500}, nil, [][3]int{{600, 50, 0}})
+	c := f.conn(t, s)
+	c.publish(t, nil)
+	second := s.recs[1].off
+	c.sendExact(t, 0, second) // the first record: no placeholder
+	if _, ok := c.send(t, second+10, len(s.stream)-second-10); ok {
+		t.Fatal("segment past an unseen header passed")
+	}
+	time.Sleep(1100 * time.Millisecond)
+	lost := ledgerCounter(t, f.objs, "ledger_lost_stall")
+	got, ok := c.send(t, second+10, len(s.stream)-second-10)
+	if !ok || !bytes.Equal(got, s.stream[second+10:]) {
+		t.Fatal("after the stall, the rest of the write did not leave as written")
+	}
+	if ledgerCounter(t, f.objs, "ledger_lost_stall") != lost+1 {
+		t.Error("ledger_lost_stall not counted")
+	}
+}
+
+// TestTCLedgerHeaderRetransmit: a record header split over three segments,
+// with a retransmission overlapping the first two between them.
+func TestTCLedgerHeaderRetransmit(t *testing.T) {
+	f := newLedgerFixture(t)
+	rng := rand.New(rand.NewPCG(383, 13))
+	for _, v := range ledgerVersions {
+		s := newLedgerStream(t, rng, v.tls12, 0xFFFFFFF0, []int{100}, []int{300, 400}, nil,
+			[][3]int{{250, 100, 0}})
+		h := s.recs[2].off // the write's second header
+		c := f.conn(t, s)
+		c.publish(t, nil)
+		c.sendExact(t, 0, h+1)
+		c.sendExact(t, h+1, 2)
+		c.sendExact(t, h-40, 42) // retransmission of [h-40, h+2)
+		c.sendExact(t, h+3, len(s.stream)-h-3)
+		c.done(t)
+	}
+}
