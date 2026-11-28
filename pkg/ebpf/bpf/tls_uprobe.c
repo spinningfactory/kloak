@@ -64,6 +64,10 @@ struct secret_key {
   char prefix[SECRET_KEY_LEN];
 };
 
+// The phase 2 contract types (xor_ref, the kprobe's pending-write slots, the
+// tc ledger's state: notes/ledger-design.md, spinningfactory/kloak#383).
+#include "ledger_types.h"
+
 struct secret_value {
   __u32 len;                           // placeholder bytes on the wire (raw, or its HPACK-Huffman code)
   __u32 gen;                           // generation of the entry's secret_chunks; never 0 for an entry sync wrote
@@ -233,8 +237,8 @@ struct {
 //   index 0 = tc_ghash_update (GHASH tag recomputation in kernel skb), until
 //             the switchover to the tc ledger
 //   index 1 = tc_ghash_stage (TC_PROG_GHASH_STAGE: the tc ledger's GHASH stage)
-//   index 2 = the tc ledger's resume stage (TC_PROG_LEDGER_RESUME), which
-//             tc_ghash_stage tail-calls with the job's result
+//   index 2 = tc_ledger, the tc ledger (TC_PROG_LEDGER_RESUME): from
+//             tc_egress_patch, and from tc_ghash_stage with the job's result
 //   index 3 = spare
 // (notes/ledger-design.md, 1.4; the ledger's ledger_types.h defines the same
 // constants.)
@@ -3325,6 +3329,10 @@ int tp_sched_process_exit(struct trace_event_raw_sched_process_template *ctx) {
 // for the one carrying the staged SSL_write.
 #define TC_MAX_SCAN_RECORDS 4
 
+// The tc ledger: records across segments and retransmissions, from the
+// writes the tcp_sendmsg kprobe publishes (spinningfactory/kloak#383).
+#include "tc_ledger.h"
+
 SEC("tc")
 int tc_egress_patch(struct __sk_buff *skb) {
   dbg_inc(DBG_TC_ENTRY);
@@ -3414,6 +3422,7 @@ int tc_egress_patch(struct __sk_buff *skb) {
   // Save header fields to locals before helper calls invalidate direct pointers.
   __u16 sport = tcp->source;
   __u32 pkt_seq = __bpf_ntohl(tcp->seq);
+  __u8 syn = tcp->syn;
 
   // Key: destination IP + source port (per-connection isolation).
   key.src_port = sport;
@@ -3421,6 +3430,15 @@ int tc_egress_patch(struct __sk_buff *skb) {
 
   __u32 payload_off = l3_off + ip_hdr_len + tcp_hdr_len;
   __u32 payload_len = l4_len - tcp_hdr_len;
+
+  // Give the socket its cookie on its SYN: the tcp_sendmsg kprobe keys a
+  // connection's published writes on it (notes/ledger-design.md §1.2).
+  if (syn)
+    bpf_get_socket_cookie(skb);
+  // The tc ledger takes the connections the kprobe published writes for (or
+  // that have ledger state); the others keep the single-record path below.
+  if (!syn && payload_len != 0 && ledger_claims(&key))
+    return ledger_enter(skb, &key, payload_off, pkt_seq, payload_len);
 
   // --- Deferred tag patching for multi-segment TLS records ---
   // When a TLS record spans multiple TCP segments, the ciphertext is patched

@@ -611,6 +611,7 @@ func wirePipeline(objs *tlsuprobeObjects, dispatch *dispatchObjects) error {
 		{objs.ProgArray, 2, objs.BpfH_extract, "bpf_h_extract"}, // GHASH key H extraction
 		{objs.TcProgArray, 0, objs.TcGhashUpdate, "tc_ghash_update"},
 		{objs.TcProgArray, 1, objs.TcGhashStage, "tc_ghash_stage"}, // the tc ledger's GHASH stage (TC_PROG_GHASH_STAGE)
+		{objs.TcProgArray, 2, objs.TcLedger, "tc_ledger"},          // the tc ledger (TC_PROG_LEDGER_RESUME)
 	} {
 		if err := w.m.Update(w.slot, uint32(w.prog.FD()), ebpf.UpdateAny); err != nil {
 			return fmt.Errorf("configuring tail call %s (index %d): %w", w.what, w.slot, err)
@@ -3051,6 +3052,8 @@ func (m *TLSUprobeManager) DumpDebugCounters() {
 			logging.Tracew(m.log, "eBPF debug counter", "name", name, "count", total)
 		}
 	}
+
+	m.dumpLedgerCounters()
 
 	// BoringSSL H-walk diagnostic capture (last walk + offset scan). Only
 	// filled by KLOAK_DEBUG (BPF_DEBUG=1) builds; AEAD stays 0 otherwise.
