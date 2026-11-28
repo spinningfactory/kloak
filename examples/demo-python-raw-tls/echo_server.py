@@ -12,15 +12,19 @@ KEY_PATH = "/app/key.pem"
 LISTEN_PORT = 8443
 
 
-# A stream echo: every chunk received is sent straight back, until the
-# client closes or sends nothing for READ_TIMEOUT seconds. Every client of
-# it gets its echo as soon as its bytes are in, whatever it waits for: one
-# recv of a line it sent (the e2e virtual IP probes), or the whole of a
-# message larger than a TLS record (16 KiB of plaintext), which arrives in
-# several (app.py reads until it has as many bytes as it sent). Each
+# A stream echo: every chunk received is sent straight back, so each client
+# gets its echo as soon as its bytes are in, whatever it waits for: one recv
+# of a line it sent (the e2e virtual IP probes, demo-bun), or every record
+# of a message larger than one (16 KiB of plaintext; app.py reads as many
+# bytes as it sent). The server closes the connection once the client
+# closes, QUIET seconds after data that ends a line if nothing follows (the
+# end of the client's message: clients that read until the server closes,
+# such as demo-boringssl, are answered then, and a message's records come
+# back to back), or READ_TIMEOUT seconds after anything else. Each
 # connection has its own thread, so an idle one holds up no other client.
 MAX_BYTES = 4 << 20
 READ_TIMEOUT = 5
+QUIET = 0.25
 
 
 def serve(ctx, conn):
@@ -35,6 +39,7 @@ def serve(ctx, conn):
                     break
                 tls_conn.sendall(data)
                 total += len(data)
+                tls_conn.settimeout(QUIET if data.endswith(b"\n") else READ_TIMEOUT)
         except socket.timeout:
             pass
         tls_conn.close()
