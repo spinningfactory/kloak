@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -146,6 +147,26 @@ func TestEBPFHttp2HpackOverPadding(t *testing.T) {
 // (TestXorPathPlaceholderAcrossFrames in pkg/ebpf).
 var e2eHTTP2SecretLengths = []int{8, 12, 64, 127, 128, 129, 1024, 4096}
 
+// echoedHeader reports whether one of the echoes demo-go printed (the http
+// echo's JSON, {"headers": {...}}, one per line) has the header with exactly
+// that value. The JSON is decoded, not searched as text: Go's encoder
+// escapes &, < and > (as \u0026, \u003c, \u003e), which a shadow may hold.
+func echoedHeader(logs, name, value string) bool {
+	for _, line := range strings.Split(logs, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var echo struct {
+			Headers map[string]string `json:"headers"`
+		}
+		if json.Unmarshal([]byte(line), &echo) == nil && echo.Headers[name] == value {
+			return true
+		}
+	}
+	return false
+}
+
 // TestEBPFSecretLengthsHTTP2 is TestEBPFSecretLengths over HTTP/2: demo-go
 // (Go crypto/tls) sends the secrets as headers to the in-cluster echo, so
 // the placeholders on the wire are HPACK-Huffman-coded. Each allowed value
@@ -190,19 +211,18 @@ func TestEBPFSecretLengthsHTTP2(t *testing.T) {
 				t.Fatalf("demo-go not ready: %v", err)
 			}
 
-			// The echo is the request's headers as JSON: the whole value,
-			// as the header's JSON member. The shadow has the real value's
-			// Huffman bit length.
-			want := `"X-Secret-Allowed":"` + allowed + `"`
+			// The whole value, as the echoed header's value. The shadow
+			// has the real value's Huffman bit length.
+			want, what := allowed, "real value"
 			tooShort := (secrets.HuffmanBits(allowed)+7)/8 < secrets.ShadowPrefixLen
 			if tooShort {
-				want = `"X-Secret-Allowed":"` + shadow + `"`
+				want, what = shadow, "shadow"
 			}
 			pollCtx, pollCancel := context.WithTimeout(context.Background(), 180*time.Second)
 			defer pollCancel()
 			out := pollDemoLogs(t, pollCtx, "app=demo-go", fmt.Sprintf("http2-length-%d", n),
-				fmt.Sprintf("demo-go's echo never carried the %d-byte case's %s", n, want[:min(len(want), 60)]),
-				func(s string) bool { return strings.Contains(s, want) })
+				fmt.Sprintf("demo-go's echo never carried X-Secret-Allowed as the %d-byte case's %s", n, what),
+				func(s string) bool { return echoedHeader(s, "X-Secret-Allowed", want) })
 			t.Logf("=== demo-go (HTTP/2, %d bytes) logs ===\n%s", n, clipLog(out))
 			if tooShort && strings.Contains(out, allowed) {
 				t.Errorf("the %d-byte secret's Huffman code is shorter than a BPF key, yet it was rewritten", n)
