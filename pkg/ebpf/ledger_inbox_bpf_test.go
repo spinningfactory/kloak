@@ -14,7 +14,6 @@ import (
 	"crypto/sha512"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"hash"
@@ -213,24 +212,6 @@ func slotRefs(in *tlsuprobeLedgerInbox, i int) []ref {
 	return refs
 }
 
-// slotCsum is ledger_slot_csum of in's slot i: FNV-1a over its words
-// before csum.
-func slotCsum(t *testing.T, in *tlsuprobeLedgerInbox, i int) uint64 {
-	t.Helper()
-	var b bytes.Buffer
-	if err := binary.Write(&b, binary.NativeEndian, in.Slot[i]); err != nil {
-		t.Fatal(err)
-	}
-	if b.Len() != 160 {
-		t.Fatalf("ledger_slot is %d bytes, want 160", b.Len())
-	}
-	h := uint64(0xcbf29ce484222325)
-	for i := 0; i < 152; i += 8 {
-		h = (h ^ binary.NativeEndian.Uint64(b.Bytes()[i:])) * 0x100000001b3
-	}
-	return h
-}
-
 // clientH is the GHASH key of c's client application traffic (TLS 1.3,
 // first key: CLIENT_TRAFFIC_SECRET_0): AES_K(0^128), K from the secret.
 func (c *inboxConn) clientH(t *testing.T) [16]byte {
@@ -333,7 +314,7 @@ func TestKprobePublishesWrites(t *testing.T) {
 		if s.CreatedAt < w.t0 || s.CreatedAt > w.t1 {
 			t.Errorf("write %d: created_at %d outside its Write [%d, %d]", i+1, s.CreatedAt, w.t0, w.t1)
 		}
-		if got := slotCsum(t, &in, si); s.Csum != got {
+		if got := slotCsum(t, &in.Slot[si]); s.Csum != got {
 			t.Errorf("write %d: csum %#x, want %#x", i+1, s.Csum, got)
 		}
 	}

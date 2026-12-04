@@ -1118,7 +1118,7 @@ static void test_ghash_block_delta64(void) {
     for (__u32 sec_off = 0; sec_off < 400; sec_off++)
       for (__u32 b = 0; b < 35; b++) {
         struct gf128 want = block_delta_ref(xor_delta, b, sec_off, len), got;
-        ghash_block_delta64(xor_delta, SECRET_MAX_LEN - 1, b, sec_off, len, &got);
+        ghash_block_delta64(xor_delta, SECRET_MAX_LEN - 1, 0, b, sec_off, len, &got);
         assert(gf_eq(&want, &got));
       }
     // And offsets so large that a 32-bit sec_off + len wraps.
@@ -1130,31 +1130,9 @@ static void test_ghash_block_delta64(void) {
     for (unsigned o = 0; o < sizeof(offs) / sizeof(offs[0]); o++)
       for (unsigned k = 0; k < sizeof(blocks) / sizeof(blocks[0]); k++) {
         struct gf128 want = block_delta_ref(xor_delta, blocks[k], offs[o], len), got;
-        ghash_block_delta64(xor_delta, SECRET_MAX_LEN - 1, blocks[k], offs[o], len, &got);
+        ghash_block_delta64(xor_delta, SECRET_MAX_LEN - 1, 0, blocks[k], offs[o], len, &got);
         assert(gf_eq(&want, &got));
       }
-  }
-
-  // A ring of two 256-byte chunks (a delta longer than any window): chunk c
-  // of the patch's delta at (c * 256) & 511. The ring holds the chunk of a
-  // block's first delta byte and the next, which is all of the block's.
-  static __u8 delta[8192];
-  rng_bytes(delta, sizeof(delta));
-  for (int t = 0; t < 4000; t++) {
-    __u32 len = 1 + rng64() % 8000;
-    __u32 sec_off = rng64() % 20000;
-    __u32 first = sec_off / 16, last = (sec_off + len - 1) / 16;
-    __u32 b = first + rng64() % (last - first + 1);
-    __u8 ring[512];
-    memset(ring, 0xEE, sizeof(ring));
-    int64_t d0 = (int64_t)b * 16 - sec_off; // the block's first delta byte
-    __u32 c = d0 < 0 ? 0 : (__u32)d0 / 256;
-    for (__u32 cc = c; cc <= c + 1 && cc * 256 < len; cc++)
-      memcpy(ring + (cc * 256) % 512, delta + cc * 256,
-             len - cc * 256 < 256 ? len - cc * 256 : 256);
-    struct gf128 want = block_delta_ref(delta, b, sec_off, len), got;
-    ghash_block_delta64(ring, 511, b, sec_off, len, &got);
-    assert(gf_eq(&want, &got));
   }
 }
 
@@ -1188,7 +1166,7 @@ static int engine_span_delta(const struct engine_key *k, const __u8 *delta,
   struct gf128 acc = {0, 0};
   for (__u32 i = 0; i < s.count; i++) {
     struct gf128 d;
-    ghash_block_delta64(delta, win_mask, s.first + i, sec_off, len, &d);
+    ghash_block_delta64(delta, win_mask, 0, s.first + i, sec_off, len, &d);
     gf_xor(&acc, &d);
     gf128_table_mul(&acc, &k->ht, rem4);
   }
@@ -1284,7 +1262,7 @@ static void test_ghash_span_vs_naive(void) {
     __u32 sec_off = rng64() % ct_len;
     __u32 len = 1 + rng64() % (ct_len - sec_off);
     if (t % 2)
-      len = 1 + len % 300; // placeholder-sized, more often
+      len = 1 + (len - 1) % 300; // placeholder-sized, more often
     check_span(&k, sec_off, len, ct_len);
   }
 }
@@ -1428,6 +1406,213 @@ static void test_ghash_span_vs_go_gcm(void) {
     assert(engine_span_delta(&k, d, SECRET_MAX_LEN - 1, v[i].off, len, v[i].ct_len, &got));
     assert(gf_eq(&got, &want));
   }
+}
+
+// A secret store entry for the ring tests: its delta (0 past len, as sync
+// writes it), and a chunk the store is missing (-1: none).
+struct test_entry {
+  __u8 delta[32768];
+  __u32 len;
+  int missing;
+};
+
+// The ring of two chunks as tc's engine keeps it (ghash_ring_ensure).
+struct test_ring {
+  __u8 win[GHASH_RING_LEN];
+  __u32 chunk[2]; // chunk index + 1 held in each half, 0: none
+  __u32 loads;
+};
+
+static int ring_ensure(struct test_ring *r, const struct test_entry *e, __u32 c) {
+  __u32 slot = c & 1;
+  if (r->chunk[slot] == c + 1)
+    return 1;
+  if ((int)c == e->missing || (c + 1) * SECRET_CHUNK_LEN > sizeof(e->delta))
+    return 0;
+  memcpy(r->win + slot * SECRET_CHUNK_LEN, e->delta + c * SECRET_CHUNK_LEN,
+         SECRET_CHUNK_LEN);
+  r->chunk[slot] = c + 1;
+  r->loads++;
+  return 1;
+}
+
+// Block b of a store-backed span, as tc's ghash_span_block reads it: the
+// chunks of its first and last span bytes loaded, then the window read.
+static int ring_block(struct test_ring *r, const struct test_entry *e,
+                      __u32 ct_off, __u32 len, __u32 delta_off, __u32 b,
+                      struct gf128 *out) {
+  __u32 lo, hi;
+  if (ghash_block_chunks(ct_off, len, delta_off, b, &lo, &hi) &&
+      (!ring_ensure(r, e, lo) || !ring_ensure(r, e, hi)))
+    return 0;
+  ghash_block_delta64(r->win, GHASH_RING_LEN - 1, delta_off, b, ct_off, len, out);
+  return 1;
+}
+
+static struct test_entry ring_entry;
+
+// Every block of the span, read through a fresh ring, against the entry's
+// bytes; each chunk of [delta_off, delta_off + len) loaded once, no other.
+static void check_ring_span(__u32 ct_off, __u32 len, __u32 delta_off) {
+  struct test_ring r;
+  memset(&r, 0, sizeof(r));
+  memset(r.win, 0xEE, sizeof(r.win));
+  for (__u32 b = ct_off / 16; b <= (ct_off + len - 1) / 16; b++) {
+    struct gf128 got;
+    assert(ring_block(&r, &ring_entry, ct_off, len, delta_off, b, &got));
+    struct gf128 want = block_delta_ref(ring_entry.delta + delta_off, b, ct_off, len);
+    if (!gf_eq(&want, &got))
+      printf("\n    ct_off=%u len=%u delta_off=%u block=%u", ct_off, len, delta_off, b);
+    assert(gf_eq(&want, &got));
+  }
+  __u32 chunks = (delta_off + len - 1) / SECRET_CHUNK_LEN - delta_off / SECRET_CHUNK_LEN + 1;
+  assert(r.loads == chunks);
+}
+
+static void test_ghash_block_chunks(void) {
+  __u32 lo, hi;
+  // A block before, inside, across the end of the span.
+  assert(!ghash_block_chunks(32, 10, 0, 1, &lo, &hi));
+  assert(ghash_block_chunks(32, 10, 0, 2, &lo, &hi) && lo == 0 && hi == 0);
+  assert(!ghash_block_chunks(32, 10, 0, 3, &lo, &hi));
+  // Delta bytes 250 .. 265 straddle chunks 0 and 1.
+  assert(ghash_block_chunks(0, 100, 250, 0, &lo, &hi) && lo == 0 && hi == 1);
+  // The first block of a span starting mid-block, deep in its entry.
+  assert(ghash_block_chunks(7, 20, 1000, 0, &lo, &hi) && lo == 3 && hi == 3);
+  assert(ghash_block_chunks(7, 20, 1010, 1, &lo, &hi) && lo == 3 && hi == 4); // 1019 .. 1029
+  assert(ghash_block_chunks(7, 20, 1016, 1, &lo, &hi) && lo == 4 && hi == 4); // 1025 .. 1035
+  // Blocks past the 11-bit mask wrap like ghash_block_delta64's.
+  assert(ghash_block_chunks(0, 16, 0, GHASH_MAX_CT_BLOCKS + 1, &lo, &hi) && lo == 0);
+}
+
+static void test_ghash_ring_spans(void) {
+  ring_entry.len = sizeof(ring_entry.delta) - SECRET_CHUNK_LEN;
+  ring_entry.missing = -1;
+  rng_bytes(ring_entry.delta, ring_entry.len);
+  memset(ring_entry.delta + ring_entry.len, 0, sizeof(ring_entry.delta) - ring_entry.len);
+
+  // Spans crossing chunk boundaries at every offset: delta_off around
+  // them, every block alignment of ct_off, lengths around chunk sizes.
+  static const __u32 doffs[] = {0, 1, 15, 16, 17, 100, 240, 241, 255, 256, 257, 511, 512, 1000};
+  static const __u32 lens[] = {1, 2, 15, 16, 17, 31, 32, 33, 239, 240, 241,
+                               255, 256, 257, 511, 512, 513, 1000};
+  for (unsigned d = 0; d < sizeof(doffs) / sizeof(doffs[0]); d++)
+    for (unsigned l = 0; l < sizeof(lens) / sizeof(lens[0]); l++)
+      for (__u32 a = 0; a < 16; a++)
+        for (__u32 base = 0; base <= 32; base += 32)
+          check_ring_span(base + a, lens[l], doffs[d]);
+  // Every delta_off in two chunks, for one length that crosses a boundary.
+  for (__u32 doff = 0; doff < 2 * SECRET_CHUNK_LEN; doff++)
+    for (__u32 a = 0; a < 16; a++)
+      check_ring_span(a, 40, doff);
+  // Long spans, up to a whole record.
+  static const __u32 long_lens[] = {4096, 4097, 16384, 16384 + 256};
+  for (unsigned l = 0; l < 4; l++)
+    for (__u32 a = 0; a < 16; a += 5)
+      check_ring_span(a, long_lens[l], 7 + a);
+
+  // The last chunk partial: a span ending at its entry's end (bytes past
+  // the entry's len are 0 in the store, and outside the span anyway).
+  check_ring_span(3, ring_entry.len - 300, 300);
+
+  // A missing chunk inside the span: every block before the one that needs
+  // it reads, that one fails. Outside the span: nothing fails.
+  for (int t = 0; t < 300; t++) {
+    __u32 len = 1 + rng64() % 3000, doff = rng64() % 5000, ct_off = rng64() % 64;
+    __u32 c0 = doff / SECRET_CHUNK_LEN, c1 = (doff + len - 1) / SECRET_CHUNK_LEN;
+    ring_entry.missing = (int)(c0 + rng64() % (c1 - c0 + 1));
+    struct test_ring r;
+    memset(&r, 0, sizeof(r));
+    int failed = 0;
+    for (__u32 b = ct_off / 16; b <= (ct_off + len - 1) / 16 && !failed; b++) {
+      struct gf128 got;
+      __u32 lo, hi;
+      assert(ghash_block_chunks(ct_off, len, doff, b, &lo, &hi));
+      int needs = (int)lo == ring_entry.missing || (int)hi == ring_entry.missing;
+      failed = !ring_block(&r, &ring_entry, ct_off, len, doff, b, &got);
+      assert(failed == needs);
+    }
+    assert(failed);
+    ring_entry.missing = (int)c1 + 1 + (int)(rng64() % 3); // after the span
+    check_ring_span(ct_off, len, doff);
+    if (c0 > 0) {
+      ring_entry.missing = (int)c0 - 1; // before it
+      check_ring_span(ct_off, len, doff);
+    }
+  }
+  ring_entry.missing = -1;
+}
+
+// The tag delta of a store-backed span, as tc_ghash_stage computes it: the
+// engine with the ring as its delta source. Returns 0 when refused (out of
+// the ciphertext, or a chunk missing).
+static int store_span_delta(const struct engine_key *k, const struct test_entry *e,
+                            __u32 ct_off, __u32 len, __u32 delta_off,
+                            __u32 ct_len, struct gf128 *out) {
+  struct ghash_span s;
+  if (!ghash_span_plan(ct_off, len, ct_len, &s))
+    return 0;
+  struct test_ring r;
+  memset(&r, 0, sizeof(r));
+  struct gf128 acc = {0, 0};
+  for (__u32 i = 0; i < s.count; i++) {
+    struct gf128 d;
+    if (!ring_block(&r, e, ct_off, len, delta_off, s.first + i, &d))
+      return 0;
+    gf_xor(&acc, &d);
+    gf128_table_mul(&acc, &k->ht, rem4);
+  }
+  struct gf128_table scratch;
+  for (__u32 bit = 0; bit < GHASH_POW_BITS; bit++)
+    if ((s.exp >> bit) & 1)
+      mul_by(&acc, &k->pow[bit], &scratch);
+  *out = acc;
+  return 1;
+}
+
+static void test_ghash_store_spans_vs_definition(void) {
+  // Up to four spans from different entries (the delta offsets of
+  // placeholders continued from an earlier record or write) in records up
+  // to the largest TLS 1.2 one: the XOR of the spans' tag deltas is
+  // GHASH(A, C') ^ GHASH(A, C).
+  static struct test_entry entries[4];
+  for (int i = 0; i < 4; i++) {
+    entries[i].len = sizeof(entries[i].delta) - SECRET_CHUNK_LEN;
+    entries[i].missing = -1;
+    rng_bytes(entries[i].delta, entries[i].len);
+  }
+  static __u8 ct[TLS_MAX_RECORD_LEN], patched[TLS_MAX_RECORD_LEN];
+  static const __u32 sizes[] = {17, 300, 4096, 16384 + 256, TLS_MAX_RECORD_LEN - 8 - 16};
+  for (unsigned sz = 0; sz < sizeof(sizes) / sizeof(sizes[0]); sz++)
+    for (int t = 0; t < 6; t++) {
+      __u32 ct_len = sizes[sz];
+      struct gf128 h = rng_gf128();
+      struct engine_key k;
+      engine_key_init(&k, &h);
+      __u8 aad[13];
+      rng_bytes(aad, 13);
+      rng_bytes(ct, ct_len);
+      memcpy(patched, ct, ct_len);
+      struct gf128 sum = {0, 0};
+      __u32 at = rng64() % 20;
+      for (int p = 0; p < 4 && at < ct_len; p++) {
+        __u32 len = t < 3 ? 1 + rng64() % 600 : 1 + rng64() % (ct_len - at);
+        if (len > ct_len - at)
+          len = ct_len - at;
+        __u32 doff = rng64() % 3000;
+        const struct test_entry *e = &entries[p];
+        for (__u32 i = 0; i < len; i++)
+          patched[at + i] ^= e->delta[doff + i];
+        struct gf128 one;
+        assert(store_span_delta(&k, e, at, len, doff, ct_len, &one));
+        gf_xor(&sum, &one);
+        at += len + rng64() % 300; // 0: the next span shares a block
+      }
+      struct gf128 before = ref_ghash(&h, aad, 13, ct, ct_len);
+      struct gf128 after = ref_ghash(&h, aad, 13, patched, ct_len);
+      gf_xor(&after, &before);
+      assert(gf_eq(&sum, &after));
+    }
 }
 
 // ============================================================================
@@ -2308,6 +2493,9 @@ int main(void) {
   RUN_TEST(test_ghash_span_vs_naive);
   RUN_TEST(test_ghash_span_vs_definition);
   RUN_TEST(test_ghash_span_vs_go_gcm);
+  RUN_TEST(test_ghash_block_chunks);
+  RUN_TEST(test_ghash_ring_spans);
+  RUN_TEST(test_ghash_store_spans_vs_definition);
 
   printf("tls_parse_sni (SNI check):\n");
   RUN_TEST(test_sni_go);

@@ -121,13 +121,23 @@ HELPER_INLINE __u64 ledger_slot_csum(const struct ledger_slot *s) {
 _Static_assert(_Alignof(struct ledger_slot) == 8, "ledger_slot is read as words");
 
 // ============================================================================
-// The tc ledger (tc only): ledger_conn, in BPF_MAP_TYPE_SK_STORAGE
+// The tc ledger (tc only): ledger_conn, in a BPF_MAP_TYPE_HASH keyed by
+// struct tc_dest_key (BPF_F_NO_PREALLOC: memory follows the connections with
+// writes to patch)
 //
-// Created on the first segment of a socket whose inbox has a slot to adopt
-// (BPF_SK_STORAGE_GET_F_CREATE), freed with the socket. lock guards owner
-// only: the program that sets owner holds the ledger for one packet's chain
-// of tail calls (no bpf_loop or helper call under the lock itself).
+// Created on the first segment of a connection whose inbox has a slot to
+// adopt. Not sk_storage: BPF_PROG_TEST_RUN gives every run a new dummy socket,
+// so the ledger's state would not survive from one test segment to the next
+// (measured on 6.1 and 7.2). cookie guards against a 4-tuple reused by
+// another socket (0: not checked). tc never deletes an entry: an element
+// deleted while another CPU holds a pointer to it can be reused under that
+// CPU; the controller's lifecycle sweep deletes entries idle for over
+// LEDGER_IDLE_SWEEP_NS instead. lock guards owner only: the program that sets
+// owner holds the ledger for one packet's chain of tail calls (no bpf_loop or
+// helper call under the lock itself).
 // ============================================================================
+
+#define LEDGER_IDLE_SWEEP_NS 60000000000ULL // 60 s without a segment: swept
 
 #define LEDGER_MAX_WRITES 4 // adopted writes not yet followed to their end
 #define LEDGER_MAX_RECS 16  // decided records kept until acknowledged or expired
@@ -135,6 +145,10 @@ _Static_assert(_Alignof(struct ledger_slot) == 8, "ledger_slot is read as words"
 #define LEDGER_IDLE 0      // no write being followed
 #define LEDGER_FOLLOWING 1 // the cursor follows writes[w_head]'s records
 #define LEDGER_LOST 2      // lost track: no record of the current write is decided
+#define LEDGER_NEW 3       // (re)set, no write followed yet: follow_end and sent_end
+                           // come from the first write's anchor (none of a write's
+                           // bytes can pass before its slot is published, whatever
+                           // segment, reordered, made the ledger)
 
 // A decided record's change: delta bytes [delta_off, delta_off + len) of the
 // entry (key, gen), XORed into ciphertext [seq, seq + len). Laid out like
@@ -159,10 +173,12 @@ struct ledger_rec {
 };
 _Static_assert(sizeof(struct ledger_rec) == 136, "ledger_rec layout");
 
+#define LEDGER_MEMBIO_SCAN 8 // records looked at from a memory-BIO candidate anchor
+
 struct ledger_write {
   struct ledger_slot slot; // as adopted (checksum verified)
   __u32 refused_refs;      // refs left unpatched: one of their records was refused
-  __u32 _pad;
+  __u32 scanned;           // memory BIO: records looked at for the write's length
 };
 
 struct ledger_conn {
@@ -182,13 +198,15 @@ struct ledger_conn {
   __u64 stall_since;       // first drop waiting for the next header, 0 when not stalled
   __u32 w_count;
   __u32 n_recs;            // entries of recs[] with n_ranges != 0
+  __u64 cookie;            // the socket's cookie, from the inbox (0: not checked)
+  __u64 last_used;         // bpf_ktime_get_ns() of the last segment; 0: not set up yet
   struct ledger_write writes[LEDGER_MAX_WRITES];
   struct ledger_rec recs[LEDGER_MAX_RECS];
 };
 _Static_assert(sizeof(struct ledger_write) == 168, "ledger_write layout");
 _Static_assert(sizeof(struct ledger_conn) ==
-                   80 + 168 * LEDGER_MAX_WRITES + 136 * LEDGER_MAX_RECS,
-               "ledger_conn layout (2928 bytes: well under optmem_max)");
+                   96 + 168 * LEDGER_MAX_WRITES + 136 * LEDGER_MAX_RECS,
+               "ledger_conn layout (2944 bytes)");
 
 #define LEDGER_OWNER_STALE_NS 10000000ULL // 10 ms: a tc chain takes microseconds
 #define LEDGER_STALL_NS 1000000000ULL     // 1 s waiting for a header: LEDGER_LOST
