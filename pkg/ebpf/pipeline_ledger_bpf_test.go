@@ -196,46 +196,44 @@ func (c *inboxConn) clientAppKey(t *testing.T) (cipher.AEAD, []byte) {
 	return aead, expand("iv", 12)
 }
 
-// TestPipelineGoTLSToLedger: three writes on one connection, after the
-// handshake: one record with a short and a 300-byte placeholder, a
-// 3000-byte write whose 2000-byte placeholder spans Go's first records, and
-// a 20 KiB one with a 12 KiB placeholder.
-func TestPipelineGoTLSToLedger(t *testing.T) {
-	reals := []string{realOfLen(40), realOfLen(300), realOfLen(2000), realOfLen(12 << 10)}
+// newPipelineFixture is an inboxFixture with tc's programs in their
+// tail-call slots.
+func newPipelineFixture(t *testing.T, reals ...string) *inboxFixture {
+	t.Helper()
 	f := newInboxFixture(t, shadowSnapshot(t, reals...))
 	for slot, prog := range map[uint32]*ciliumebpf.Program{0: f.objs.TcGhashUpdate, 1: f.objs.TcGhashStage, 2: f.objs.TcLedger} {
 		if err := f.objs.TcProgArray.Put(slot, uint32(prog.FD())); err != nil {
 			t.Fatal(err)
 		}
 	}
-	sh := func(i int) []byte { return []byte(f.secrets[i].Shadow) }
-	cat := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
-	writes := [][]byte{
-		cat([]byte("A: "), sh(0), []byte(" B: "), sh(1), bytes.Repeat([]byte{'.'}, 20)),
-		cat(bytes.Repeat([]byte{'-'}, 500), sh(2), bytes.Repeat([]byte{'-'}, 500)),
-		cat(bytes.Repeat([]byte{'='}, 3000), sh(3), bytes.Repeat([]byte{'='}, 5000)),
-	}
-	var want []byte
-	for _, w := range writes {
-		r := w
-		for i := range reals {
-			r = bytes.ReplaceAll(r, sh(i), []byte(reals[i]))
-		}
-		want = append(want, r...)
-	}
+	return f
+}
 
-	capture := startLoCapture(t)
-	c := f.dial(t, true)
-	before := ledgerCounter(t, f.objs, "ledger_adopted")
-	for _, w := range writes {
-		c.write(t, w)
+// realStream is payloads with the real values of f's secrets in place of
+// their placeholders.
+func (f *inboxFixture) realStream(payloads ...[]byte) []byte {
+	var want []byte
+	for _, w := range payloads {
+		for _, s := range f.secrets {
+			w = bytes.ReplaceAll(w, []byte(s.Shadow), []byte(s.Real))
+		}
+		want = append(want, w...)
 	}
+	return want
+}
+
+// checkPipeline runs the bytes c sent (captured), from its first published
+// write's first header on, through tc, and checks that they decrypt to want,
+// every record's tag valid. writes is the number of writes c published
+// (at most LEDGER_INBOX_SLOTS: tc adopts them only now).
+func (f *inboxFixture) checkPipeline(t *testing.T, c *inboxConn, capture *loCapture, writes int, want []byte) {
+	t.Helper()
 	time.Sleep(100 * time.Millisecond) // the last segments reach the capture
 	capture.close()
 
 	in, ok := f.inbox(t, c)
-	if !ok || in.NextSeq != uint64(len(writes)+1) {
-		t.Fatalf("ledger_inbox: entry %v, next_seq %d, want %d writes published", ok, in.NextSeq, len(writes))
+	if !ok || in.NextSeq != uint64(writes+1) {
+		t.Fatalf("ledger_inbox: entry %v, next_seq %d, want %d writes published", ok, in.NextSeq, writes)
 	}
 	// BPF_PROG_RUN runs tc on a socket of its own, whose cookie is not the
 	// connection's: the ledger checks no cookie of 0.
@@ -252,6 +250,7 @@ func TestPipelineGoTLSToLedger(t *testing.T) {
 	}
 
 	// tc, in segments of at most 1460 bytes from write 1's first header.
+	before := ledgerCounter(t, f.objs, "ledger_adopted")
 	lo := netip.MustParseAddr("127.0.0.1")
 	patched := append([]byte{}, stream...)
 	for off := anchor; off < len(stream); {
@@ -268,8 +267,8 @@ func TestPipelineGoTLSToLedger(t *testing.T) {
 		copy(patched[off:], out[l4Offset(out)+20:])
 		off += n
 	}
-	if d := ledgerCounter(t, f.objs, "ledger_adopted") - before; d != uint64(len(writes)) {
-		t.Errorf("ledger adopted %d writes, want %d", d, len(writes))
+	if d := ledgerCounter(t, f.objs, "ledger_adopted") - before; d != uint64(writes) {
+		t.Errorf("ledger adopted %d writes, want %d", d, writes)
 	}
 
 	// The receiver's view: every application record from write 1's on.
@@ -302,4 +301,52 @@ func TestPipelineGoTLSToLedger(t *testing.T) {
 		}
 		t.Fatalf("receiver got %d bytes, want %d; first difference at %d", len(got), len(want), i)
 	}
+}
+
+// TestPipelineGoTLSToLedger: three writes on one connection, after the
+// handshake: one record with a short and a 300-byte placeholder, a
+// 3000-byte write whose 2000-byte placeholder spans Go's first records, and
+// a 20 KiB one with a 12 KiB placeholder.
+func TestPipelineGoTLSToLedger(t *testing.T) {
+	f := newPipelineFixture(t, realOfLen(40), realOfLen(300), realOfLen(2000), realOfLen(12<<10))
+	sh := func(i int) []byte { return []byte(f.secrets[i].Shadow) }
+	cat := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	writes := [][]byte{
+		cat([]byte("A: "), sh(0), []byte(" B: "), sh(1), bytes.Repeat([]byte{'.'}, 20)),
+		cat(bytes.Repeat([]byte{'-'}, 500), sh(2), bytes.Repeat([]byte{'-'}, 500)),
+		cat(bytes.Repeat([]byte{'='}, 3000), sh(3), bytes.Repeat([]byte{'='}, 5000)),
+	}
+	capture := startLoCapture(t)
+	c := f.dial(t, true)
+	for _, w := range writes {
+		c.write(t, w)
+	}
+	f.checkPipeline(t, c, capture, len(writes), f.realStream(writes...))
+}
+
+// TestPipelineContinuationToLedger: a 4 KiB bufio.Writer cuts a 6000-byte
+// placeholder over three writes (references with delta_off 0, 1096 and
+// 5192), and a 300-byte one after it over the third and fourth.
+func TestPipelineContinuationToLedger(t *testing.T) {
+	f := newPipelineFixture(t, realOfLen(6000), realOfLen(300))
+	payload := bytes.Join([][]byte{bytes.Repeat([]byte{'.'}, 3000), []byte(f.secrets[0].Shadow),
+		bytes.Repeat([]byte{'.'}, 3238), []byte(f.secrets[1].Shadow), bytes.Repeat([]byte{'.'}, 100)}, nil)
+	capture := startLoCapture(t)
+	c := f.dial(t, true)
+	before := debugCounter(t, f.objs, "xor_cont_match")
+	w := bufio.NewWriterSize(c.Conn, 4096)
+	for p := payload; len(p) > 0; {
+		n := min(100, len(p))
+		if _, err := w.Write(p[:n]); err != nil {
+			t.Fatal(err)
+		}
+		p = p[n:]
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if d := debugCounter(t, f.objs, "xor_cont_match") - before; d != 3 {
+		t.Errorf("xor_cont_match +%d, want +3", d)
+	}
+	f.checkPipeline(t, c, capture, 4, f.realStream(payload))
 }
