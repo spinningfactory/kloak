@@ -41,7 +41,8 @@ type sweepResult struct {
 	mapEntries  int // entries of the cgroup-keyed BPF maps for cgroups gone
 	tcRepaired  int // pod netns whose tc patch program was attached again
 	tcReleased  int // pod netns no container is recorded in any more
-	ledgerConns int // tc ledgers of connections idle past ledgerIdleSweep
+	ledgerConns int // tc ledgers of connections idle past ledgerIdleSweep (tests' ledger_conns)
+	ledgerRecs  int // decided records of closed sockets, past ledgerRecSweepGrace
 }
 
 // sweep removes what is left of processes and containers that went without
@@ -77,6 +78,11 @@ func (m *TLSUprobeManager) sweep() sweepResult {
 		if err != nil {
 			m.log.Warnw("lifecycle sweep: cleaning ledger_conns failed", "error", err)
 		}
+		n, err = sweepLedgerRecs(m.objs.LedgerRecs, now)
+		res.ledgerRecs = n
+		if err != nil {
+			m.log.Warnw("lifecycle sweep: cleaning ledger_recs failed", "error", err)
+		}
 	}
 
 	uprobes, links := m.registry.counts()
@@ -87,7 +93,7 @@ func (m *TLSUprobeManager) sweep() sweepResult {
 		"uprobes", uprobes, "uprobeLinks", links, "podNetns", netns,
 		"detachedUprobeLinks", res.uprobeLinks, "removedMapEntries", res.mapEntries,
 		"tcRepaired", res.tcRepaired, "tcReleased", res.tcReleased,
-		"sweptLedgers", res.ledgerConns)
+		"sweptLedgers", res.ledgerConns, "sweptLedgerRecords", res.ledgerRecs)
 	return res
 }
 

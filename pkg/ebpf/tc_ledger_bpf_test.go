@@ -18,7 +18,11 @@ import (
 	"errors"
 	"math/rand/v2"
 	"net/netip"
+	"os"
+	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -36,7 +40,14 @@ const (
 
 	// BPF_PROG_RUN takes at most a page of skb data: keep segments under it.
 	ledgerMaxSeg = 3000
+
+	// ledgerForeign marks, in newLedgerStream's sizes, an application_data
+	// record that is not the write's: -(ledgerForeign + n) for n plaintext
+	// bytes (a TLS 1.3 KeyUpdate: 5).
+	ledgerForeign = 1 << 20
 )
+
+func foreignRec(n int) int { return -(ledgerForeign + n) }
 
 // ledgerRec is one record of a ledgerStream.
 type ledgerRec struct {
@@ -115,8 +126,9 @@ func (s *ledgerStream) seal(buf []byte, r *ledgerRec, pt []byte) {
 
 // newLedgerStream builds the stream: records sizes n > 0 are
 // application_data records of n plaintext bytes, n < 0 handshake records of
-// -n body bytes; refs are {write offset, length, delta offset} of entries of
-// their own.
+// -n body bytes, foreignRec(n) application_data records of n bytes that are
+// not the write's; refs are {write offset, length, delta offset} of entries
+// of their own.
 func newLedgerStream(t *testing.T, rng *rand.Rand, tls12 bool, base uint32,
 	prefix, write, suffix []int, refs [][3]int) *ledgerStream {
 	t.Helper()
@@ -134,7 +146,11 @@ func newLedgerStream(t *testing.T, rng *rand.Rand, tls12 bool, base uint32,
 	off, pt := 0, 0
 	add := func(sizes []int, inWrite bool) {
 		for _, n := range sizes {
-			r := ledgerRec{off: off, app: n > 0, inWrite: inWrite && n > 0, ptStart: pt}
+			foreign := n <= -ledgerForeign
+			if foreign {
+				n = -n - ledgerForeign
+			}
+			r := ledgerRec{off: off, app: n > 0, inWrite: inWrite && n > 0 && !foreign, ptStart: pt}
 			if n > 0 {
 				r.ptLen = n
 				r.recLen = s.nonceLen() + n + 16
@@ -231,7 +247,43 @@ type ledgerFixture struct {
 
 func newLedgerFixture(t *testing.T) *ledgerFixture {
 	t.Helper()
-	objs := loadTestObjects(t)
+	return newLedgerFixtureSized(t, 0, 0)
+}
+
+// newLedgerFixtureTiny lets a write's records be of any size
+// (ledger_min_fragment 1): tests that cut every way, or put many records in
+// a segment, use records far smaller than a TLS library makes.
+func newLedgerFixtureTiny(t *testing.T) *ledgerFixture {
+	t.Helper()
+	return newLedgerFixtureSized(t, 0, 1)
+}
+
+// newLedgerFixtureSized loads the objects with the ledgers in ledger_conns
+// (ledger_storage_hash: BPF_PROG_RUN's sockets do not outlive a run) and,
+// if not 0, room for recs decided records on the node and minFragment as the
+// smallest record of a write but its last.
+func newLedgerFixtureSized(t *testing.T, recs, minFragment uint32) *ledgerFixture {
+	t.Helper()
+	spec, err := loadTlsuprobe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := spec.Variables["ledger_storage_hash"].Set(uint32(1)); err != nil {
+		t.Fatal(err)
+	}
+	if minFragment != 0 {
+		if err := spec.Variables["ledger_min_fragment"].Set(minFragment); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if recs != 0 {
+		spec.Maps[ledgerRecsMap].MaxEntries = recs
+	}
+	objs := &tlsuprobeObjects{}
+	if err := spec.LoadAndAssign(objs, nil); err != nil {
+		skipUnlessRejected(t, err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
 	for _, w := range []struct {
 		slot uint32
 		prog *ciliumebpf.Program
@@ -244,10 +296,15 @@ func newLedgerFixture(t *testing.T) *ledgerFixture {
 		src: netip.MustParseAddr("10.42.0.7"), dst: netip.MustParseAddr("10.43.0.20"), sport: 41000}
 }
 
-func (f *ledgerFixture) key(sport uint16) tlsuprobeTcDestKey {
-	var port [2]byte
-	binary.BigEndian.PutUint16(port[:], sport)
-	return tlsuprobeTcDestKey{DstIp: f.dst.As16(), SrcPort: binary.NativeEndian.Uint16(port[:]), CgroupId: f.cgroupID}
+// netPort is port in network byte order, as the BPF side keeps it.
+func netPort(port uint16) uint16 {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], port)
+	return binary.NativeEndian.Uint16(b[:])
+}
+
+func (f *ledgerFixture) key(sport, dport uint16) tlsuprobeLedgerKey {
+	return tlsuprobeLedgerKey{DstIp: f.dst.As16(), SrcPort: netPort(sport), DstPort: netPort(dport), CgroupId: f.cgroupID}
 }
 
 // slotCsum is ledger_slot_csum: FNV-1a over the slot's 8-byte words but its
@@ -271,18 +328,25 @@ func slotCsum(t *testing.T, sl *tlsuprobeLedgerSlot) uint64 {
 
 // conn is one connection of the fixture (its own source port), carrying s.
 type conn struct {
-	f     *ledgerFixture
-	s     *ledgerStream
-	sport uint16
-	key   tlsuprobeTcDestKey
-	rx    []byte
-	have  []bool
+	f            *ledgerFixture
+	s            *ledgerStream
+	sport, dport uint16
+	key          tlsuprobeLedgerKey
+	inboxCookie  uint64 // the inbox's socket cookie when publish creates it (0: not checked)
+	rx           []byte
+	have         []bool
 }
 
 func (f *ledgerFixture) conn(t *testing.T, s *ledgerStream) *conn {
 	t.Helper()
 	f.sport++
-	c := &conn{f: f, s: s, sport: f.sport, key: f.key(f.sport),
+	return f.connPorts(t, s, f.sport, 443)
+}
+
+// connPorts is a connection from sport to dport.
+func (f *ledgerFixture) connPorts(t *testing.T, s *ledgerStream, sport, dport uint16) *conn {
+	t.Helper()
+	c := &conn{f: f, s: s, sport: sport, dport: dport, key: f.key(sport, dport),
 		rx: make([]byte, len(s.stream)), have: make([]bool, len(s.stream))}
 	for _, rf := range s.refs {
 		rf.e.put(t, f.objs)
@@ -291,9 +355,16 @@ func (f *ledgerFixture) conn(t *testing.T, s *ledgerStream) *conn {
 	return c
 }
 
-// close deletes the connection's inbox and ledger (the tests open more
-// connections than the maps hold at once).
+// close deletes the connection's inbox, ledger and records (the tests open
+// more connections than the maps hold at once, and BPF_PROG_RUN's sockets
+// acknowledge nothing).
 func (c *conn) close() {
+	var lc tlsuprobeLedgerConn
+	if c.f.objs.LedgerConns.Lookup(&c.key, &lc) == nil {
+		for ord := lc.RecFirst; ord != lc.RecNext; ord++ {
+			_ = c.f.objs.LedgerRecs.Delete(&tlsuprobeLedgerRecKey{Id: lc.Id, Ord: ord})
+		}
+	}
 	_ = c.f.objs.LedgerInbox.Delete(&c.key)
 	_ = c.f.objs.LedgerConns.Delete(&c.key)
 }
@@ -305,7 +376,7 @@ func (c *conn) publish(t *testing.T, mutate func(*tlsuprobeLedgerSlot)) {
 	var in tlsuprobeLedgerInbox
 	err := c.f.objs.LedgerInbox.Lookup(&c.key, &in)
 	if errors.Is(err, ciliumebpf.ErrKeyNotExist) {
-		in = tlsuprobeLedgerInbox{Epoch: 0x383, NextSeq: 1} // cookie 0: not checked (test runs get new sockets)
+		in = tlsuprobeLedgerInbox{Epoch: 0x383, NextSeq: 1, Cookie: c.inboxCookie} // 0: not checked (test runs get new sockets)
 	} else if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +405,7 @@ func (c *conn) publish(t *testing.T, mutate func(*tlsuprobeLedgerSlot)) {
 func (c *conn) send(t *testing.T, off, n int) ([]byte, bool) {
 	t.Helper()
 	s := c.s
-	frame := tcpFrame(c.f.src, c.f.dst, c.sport, 443, s.base+uint32(off), s.stream[off:off+n])
+	frame := tcpFrame(c.f.src, c.f.dst, c.sport, c.dport, s.base+uint32(off), s.stream[off:off+n])
 	out := make([]byte, len(frame))
 	ret, err := c.f.objs.TcEgressPatch.Run(&ciliumebpf.RunOptions{Data: frame, DataOut: out})
 	if err != nil {
@@ -355,6 +426,60 @@ func (c *conn) send(t *testing.T, off, n int) ([]byte, bool) {
 		}
 	}
 	return payload, true
+}
+
+// ledger is the connection's ledger, as tc left it.
+func (c *conn) ledger(t *testing.T) tlsuprobeLedgerConn {
+	t.Helper()
+	var lc tlsuprobeLedgerConn
+	if err := c.f.objs.LedgerConns.Lookup(&c.key, &lc); err != nil {
+		t.Fatal(err)
+	}
+	return lc
+}
+
+// sendAll sends the whole stream in segments of seg bytes, each of which
+// must pass (patched or not).
+func (c *conn) sendAll(t *testing.T, seg int) {
+	t.Helper()
+	for off := 0; off < len(c.s.stream); off += seg {
+		if _, ok := c.send(t, off, min(seg, len(c.s.stream)-off)); !ok {
+			t.Fatalf("segment at %d dropped", off)
+		}
+	}
+}
+
+// recordsAs checks that every application_data record the receiver got
+// authenticates, and carries the real values (patched(i)) or what the
+// library wrote.
+func (c *conn) recordsAs(t *testing.T, patched func(i int) bool) {
+	t.Helper()
+	for i := range c.s.recs {
+		r := &c.s.recs[i]
+		if !r.app {
+			continue
+		}
+		hdr := c.rx[r.off : r.off+5]
+		body := c.rx[r.off+5 : r.off+5+r.recLen]
+		if c.s.tls12 {
+			body = body[8:]
+		}
+		pt, err := c.s.aead.Open(nil, r.nonce, body, hdr)
+		if err != nil {
+			t.Errorf("record %d: %v", i, err)
+			continue
+		}
+		if !c.s.tls12 {
+			pt = pt[:len(pt)-1]
+		}
+		want, what := r.pt, "as written"
+		if patched(i) {
+			want, what = r.final, "patched"
+		}
+		if !bytes.Equal(pt, want) {
+			t.Errorf("record %d: not %s", i, what)
+		}
+	}
 }
 
 // sendExact sends a segment that must pass, as expected.
@@ -442,12 +567,25 @@ func ledgerCounter(t *testing.T, objs *tlsuprobeObjects, name string) uint64 {
 	return 0
 }
 
-// TestLedgerCounterNames ties ledgerCounterNames to the LDG_* enum.
+// TestLedgerCounterNames ties ledgerCounterNames to the LDG_* enum of
+// bpf/tc_ledger.h, name by name.
 func TestLedgerCounterNames(t *testing.T) {
-	objs := loadTestObjects(t)
-	if got, want := len(ledgerCounterNames), 36; got != want { // LDG_MAX
-		t.Fatalf("%d names, LDG_MAX is %d", got, want)
+	src, err := os.ReadFile("bpf/tc_ledger.h")
+	if err != nil {
+		t.Fatal(err)
 	}
+	enum := regexp.MustCompile(`(?s)enum \{\n(.*?)\n\s*LDG_MAX,`).FindSubmatch(src)
+	if enum == nil {
+		t.Fatal("no LDG_* enum in bpf/tc_ledger.h")
+	}
+	var want []string
+	for _, m := range regexp.MustCompile(`(?m)^\s*LDG_([A-Z0-9_]+)(?: = 0)?,`).FindAllSubmatch(enum[1], -1) {
+		want = append(want, "ledger_"+strings.ToLower(string(m[1])))
+	}
+	if !slices.Equal(ledgerCounterNames, want) {
+		t.Fatalf("ledgerCounterNames\n%v\nLDG_* enum\n%v", ledgerCounterNames, want)
+	}
+	objs := loadTestObjects(t)
 	if objs.LedgerCounters.MaxEntries() < uint32(len(ledgerCounterNames)) {
 		t.Fatal("ledger_counters too small")
 	}
@@ -485,10 +623,10 @@ func TestTCLedgerSmallEveryCut(t *testing.T) {
 }
 
 // TestTCLedgerTinyEveryCutPair: a placeholder over three records, one of
-// them 1 byte; in TLS 1.2 a handshake record inside the write; cut at every
+// them 1 byte; in TLS 1.2 a handshake record before the write's first; cut at every
 // pair of bytes.
 func TestTCLedgerTinyEveryCutPair(t *testing.T) {
-	f := newLedgerFixture(t)
+	f := newLedgerFixtureTiny(t)
 	for _, c := range []struct {
 		name  string
 		tls12 bool
@@ -496,7 +634,7 @@ func TestTCLedgerTinyEveryCutPair(t *testing.T) {
 		refs  [][3]int
 	}{
 		{"TLS1.3", false, []int{40, 1, 79}, [][3]int{{35, 10, 0}, {100, 20, 0}}},
-		{"TLS1.2", true, []int{40, -12, 60}, [][3]int{{0, 8, 0}, {30, 30, 0}}},
+		{"TLS1.2", true, []int{-12, 40, 60}, [][3]int{{0, 8, 0}, {30, 30, 0}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(383, 2))
@@ -709,28 +847,29 @@ func TestTCLedgerGC(t *testing.T) {
 	c := f.conn(t, s)
 	c.publish(t, nil)
 	c.cuts(t, 1000)
-	var lc tlsuprobeLedgerConn
-	if err := f.objs.LedgerConns.Lookup(&c.key, &lc); err != nil {
+	lc := c.ledger(t)
+	if lc.RecNext-lc.RecFirst != 1 {
+		t.Fatalf("%d records kept, want 1", lc.RecNext-lc.RecFirst)
+	}
+	rk := tlsuprobeLedgerRecKey{Id: lc.Id, Ord: lc.RecFirst}
+	var rec tlsuprobeLedgerRec
+	if err := f.objs.LedgerRecs.Lookup(&rk, &rec); err != nil {
 		t.Fatal(err)
 	}
-	if lc.N_recs != 1 {
-		t.Fatalf("%d records kept, want 1", lc.N_recs)
-	}
-	for i := range lc.Recs {
-		if lc.Recs[i].N_ranges != 0 {
-			lc.Recs[i].ExpiresAt = monotonicNow(t) - 1
-		}
-	}
-	if err := f.objs.LedgerConns.Update(&c.key, &lc, ciliumebpf.UpdateExist); err != nil {
+	rec.ExpiresAt = monotonicNow(t) - 1
+	if err := f.objs.LedgerRecs.Update(&rk, &rec, ciliumebpf.UpdateExist); err != nil {
 		t.Fatal(err)
 	}
 	expired := ledgerCounter(t, f.objs, "ledger_freed_expired")
-	c.send(t, 0, 1000) // GC runs after the apply: this one is still patched
+	// A record past its TTL is no longer applied, and freed.
+	if got, _ := c.send(t, 0, 1000); !bytes.Equal(got, s.stream[:1000]) {
+		t.Error("an expired record's bytes still patched")
+	}
 	if ledgerCounter(t, f.objs, "ledger_freed_expired") != expired+1 {
 		t.Fatal("expired record not freed")
 	}
-	if got, _ := c.send(t, 0, 1000); !bytes.Equal(got, s.stream[:1000]) {
-		t.Error("a freed record's bytes still patched")
+	if err := f.objs.LedgerRecs.Lookup(&rk, &rec); !errors.Is(err, ciliumebpf.ErrKeyNotExist) {
+		t.Errorf("freed record still in ledger_recs: %v", err)
 	}
 
 	// A chunk deleted under a decided record.
@@ -876,7 +1015,7 @@ func TestTCLedgerSecondWrite(t *testing.T) {
 // (LEDGER_MAX_DECISIONS_PER_SKB): the skb is dropped after the first ones
 // are decided, and its retransmission decides the rest.
 func TestTCLedgerDecisionBudget(t *testing.T) {
-	f := newLedgerFixture(t)
+	f := newLedgerFixtureTiny(t)
 	rng := rand.New(rand.NewPCG(383, 11))
 	sizes := make([]int, 14)
 	for i := range sizes {
@@ -901,7 +1040,7 @@ func TestTCLedgerDecisionBudget(t *testing.T) {
 // LEDGER_STALL_NS, the ledger gives the write up: the rest leaves as
 // written.
 func TestTCLedgerStall(t *testing.T) {
-	f := newLedgerFixture(t)
+	f := newLedgerFixtureTiny(t)
 	rng := rand.New(rand.NewPCG(383, 12))
 	s := newLedgerStream(t, rng, false, 19000, nil, []int{500, 500}, nil, [][3]int{{600, 50, 0}})
 	c := f.conn(t, s)
@@ -925,7 +1064,7 @@ func TestTCLedgerStall(t *testing.T) {
 // TestTCLedgerHeaderRetransmit: a record header split over three segments,
 // with a retransmission overlapping the first two between them.
 func TestTCLedgerHeaderRetransmit(t *testing.T) {
-	f := newLedgerFixture(t)
+	f := newLedgerFixtureTiny(t)
 	rng := rand.New(rand.NewPCG(383, 13))
 	for _, v := range ledgerVersions {
 		s := newLedgerStream(t, rng, v.tls12, 0xFFFFFFF0, []int{100}, []int{300, 400}, nil,
@@ -938,5 +1077,173 @@ func TestTCLedgerHeaderRetransmit(t *testing.T) {
 		c.sendExact(t, h-40, 42) // retransmission of [h-40, h+2)
 		c.sendExact(t, h+3, len(s.stream)-h-3)
 		c.done(t)
+	}
+}
+
+// TestTCLedgerManyRecords: a placeholder over 64 and 128 records of 512
+// bytes (OpenSSL's smallest max_send_fragment), all unacknowledged at once,
+// then retransmissions of the oldest records, of a run across many, and of
+// the last.
+func TestTCLedgerManyRecords(t *testing.T) {
+	f := newLedgerFixture(t)
+	for _, v := range ledgerVersions {
+		for _, n := range []int{64, 128} {
+			t.Run(v.name+"/"+strconv.Itoa(n), func(t *testing.T) {
+				rng := rand.New(rand.NewPCG(383, uint64(n)))
+				write := make([]int, n)
+				for i := range write {
+					write[i] = 512
+				}
+				wl := 512 * n
+				s := newLedgerStream(t, rng, v.tls12, 0xFFFF0000, []int{300}, write, []int{200},
+					[][3]int{{7, wl - 20, 0}})
+				c := f.conn(t, s)
+				c.publish(t, nil)
+				var cuts []int
+				for x := 1400; x < len(s.stream); x += 1400 {
+					cuts = append(cuts, x)
+				}
+				c.cuts(t, cuts...)
+				if lc := c.ledger(t); lc.RecNext-lc.RecFirst != uint32(n) {
+					t.Fatalf("%d records kept, want %d", lc.RecNext-lc.RecFirst, n)
+				}
+				for _, r := range [][2]int{{s.writeOff, 1400}, {s.writeOff + 700, 2900},
+					{len(s.stream) / 2, 2999}, {len(s.stream) - 1500, 1500}} {
+					c.sendExact(t, r[0], r[1])
+				}
+			})
+		}
+	}
+}
+
+// TestTCLedgerNodeFull: with room for 8 records on the node, a write of 16
+// records is patched in its first 8; the record that finds ledger_recs full
+// is refused, and so are the placeholder's later records (left as written,
+// under their own tags).
+func TestTCLedgerNodeFull(t *testing.T) {
+	f := newLedgerFixtureSized(t, 8, 0)
+	rng := rand.New(rand.NewPCG(383, 20))
+	write := make([]int, 16)
+	for i := range write {
+		write[i] = 600
+	}
+	s := newLedgerStream(t, rng, false, 5000, nil, write, nil, [][3]int{{10, 600*16 - 20, 0}})
+	c := f.conn(t, s)
+	c.publish(t, nil)
+	full := ledgerCounter(t, f.objs, "ledger_refused_full")
+	c.sendAll(t, 1400)
+	if ledgerCounter(t, f.objs, "ledger_refused_full") != full+1 {
+		t.Error("node limit refusal not counted once")
+	}
+	c.recordsAs(t, func(i int) bool { return i < 8 })
+}
+
+// TestTCLedgerMisfit: a record that cannot be the write's next one (a TLS
+// 1.3 KeyUpdate among the write's records, a TLS 1.2 handshake record after
+// its first byte) refuses the rest of the write; records already decided
+// stay patched. A short last record is the write's.
+func TestTCLedgerMisfit(t *testing.T) {
+	f := newLedgerFixture(t)
+	rng := rand.New(rand.NewPCG(383, 21))
+	for _, c := range []struct {
+		name    string
+		tls12   bool
+		write   []int
+		ref     [3]int
+		patched []bool // per record of the write list
+		misfit  bool
+	}{
+		{"KeyUpdate first", false, []int{foreignRec(5), 1500, 700}, [3]int{100, 2000, 0}, []bool{false, false, false}, true},
+		{"KeyUpdate inside", false, []int{1500, foreignRec(5), 700}, [3]int{100, 2000, 0}, []bool{true, false, false}, true},
+		{"short record inside", false, []int{1500, 300, 700}, [3]int{100, 2300, 0}, []bool{true, false, false}, true},
+		{"handshake inside", true, []int{1500, -40, 700}, [3]int{100, 2000, 0}, []bool{true, false, false}, true},
+		{"short last record", false, []int{1500, 5}, [3]int{1490, 15, 0}, []bool{true, true}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := newLedgerStream(t, rng, c.tls12, 3000, []int{200}, c.write, []int{100}, [][3]int{c.ref})
+			cn := f.conn(t, s)
+			cn.publish(t, nil)
+			misfit := ledgerCounter(t, f.objs, "ledger_lost_misfit")
+			cn.sendAll(t, 1000)
+			if got := ledgerCounter(t, f.objs, "ledger_lost_misfit") - misfit; (got == 1) != c.misfit {
+				t.Errorf("ledger_lost_misfit +%d", got)
+			}
+			// recs: the prefix record, then the write's list.
+			cn.recordsAs(t, func(i int) bool { return i >= 1 && i <= len(c.patched) && c.patched[i-1] })
+		})
+	}
+}
+
+// TestTCLedgerSharedSourcePort: two live connections of a container with one
+// source port and destination address, to two ports (Linux shares an
+// ephemeral port across destinations), are two ledgers: both are patched,
+// their segments interleaved.
+func TestTCLedgerSharedSourcePort(t *testing.T) {
+	f := newLedgerFixture(t)
+	rng := rand.New(rand.NewPCG(383, 22))
+	a := f.connPorts(t, newLedgerStream(t, rng, false, 1000, nil, []int{2000}, nil, [][3]int{{100, 900, 0}}), 42000, 443)
+	sb := newLedgerStream(t, rng, true, 1000, nil, []int{2000}, nil, [][3]int{{500, 900, 0}})
+	sb.refs[0].e.key.Prefix[6] = 99 // its own store entry
+	b := f.connPorts(t, sb, 42000, 8443)
+	a.publish(t, nil)
+	b.publish(t, nil)
+	for off := 0; off < len(a.s.stream) || off < len(b.s.stream); off += 700 {
+		for _, c := range []*conn{a, b} {
+			if off < len(c.s.stream) {
+				c.sendExact(t, off, min(700, len(c.s.stream)-off))
+			}
+		}
+	}
+	a.done(t)
+	b.done(t)
+}
+
+// TestTCLedgerInboxOtherSocket: an inbox published by another socket (its
+// cookie is not the segment's) is not adopted: the write leaves as written.
+func TestTCLedgerInboxOtherSocket(t *testing.T) {
+	f := newLedgerFixture(t)
+	rng := rand.New(rand.NewPCG(383, 23))
+	s := newLedgerStream(t, rng, false, 1000, nil, []int{2000}, nil, [][3]int{{100, 900, 0}})
+	c := f.conn(t, s)
+	c.inboxCookie = 0x383383 // BPF_PROG_RUN's socket has another
+	c.publish(t, nil)
+	adopted := ledgerCounter(t, f.objs, "ledger_adopted")
+	c.sendAll(t, 1000)
+	if !bytes.Equal(c.rx, s.stream) {
+		t.Errorf("another socket's write was applied: %s", firstDiff(c.rx, s.stream))
+	}
+	if ledgerCounter(t, f.objs, "ledger_adopted") != adopted {
+		t.Error("another socket's write was adopted")
+	}
+}
+
+// TestTCLedgerSweep: the lifecycle sweep deletes the records of a ledger
+// that went away once they are LEDGER_REC_SWEEP_GRACE_NS past their expiry,
+// and an idle ledger_conns entry; not before.
+func TestTCLedgerSweep(t *testing.T) {
+	f := newLedgerFixture(t)
+	rng := rand.New(rand.NewPCG(383, 24))
+	s := newLedgerStream(t, rng, false, 1000, nil, goRecordSizes(false, 6000), nil, [][3]int{{100, 5000, 0}})
+	c := f.conn(t, s)
+	c.publish(t, nil)
+	c.cuts(t)
+	lc := c.ledger(t)
+	kept := int(lc.RecNext - lc.RecFirst)
+	if kept < 2 {
+		t.Fatalf("%d records kept", kept)
+	}
+	now := monotonicNow(t)
+	if n, err := sweepLedgerRecs(f.objs.LedgerRecs, now); err != nil || n != 0 {
+		t.Fatalf("swept %d live records: %v", n, err)
+	}
+	later := now + 25_000_000_000 + ledgerRecSweepGrace + 1_000_000_000
+	if n, err := sweepLedgerRecs(f.objs.LedgerRecs, later); err != nil || n != kept {
+		t.Fatalf("swept %d of %d expired records: %v", n, kept, err)
+	}
+	if n, err := sweepLedgerConns(f.objs.LedgerConns, now); err != nil || n != 0 {
+		t.Fatalf("swept %d live ledgers: %v", n, err)
+	}
+	if n, err := sweepLedgerConns(f.objs.LedgerConns, now+ledgerIdleSweep+1_000_000_000); err != nil || n != 1 {
+		t.Fatalf("swept %d idle ledgers, want 1: %v", n, err)
 	}
 }

@@ -387,8 +387,9 @@ func parseBPFLogLevel(s string) ebpf.LogLevel {
 //
 // store sizes the secret store (secret_chunks is created with its budget:
 // pins of another budget are loaded again, not adopted) and bounds the
-// secrets synced.
-func NewTLSUprobeManager(secretSource secrets.Source, cgroupRoot, egressInterface string, hostRes *HostResolutionConfig, store SecretStoreConfig, persist bool, log *zap.SugaredLogger) (*TLSUprobeManager, error) {
+// secrets synced; ledger sizes the tc ledger's decided records (ledger_recs,
+// likewise).
+func NewTLSUprobeManager(secretSource secrets.Source, cgroupRoot, egressInterface string, hostRes *HostResolutionConfig, store SecretStoreConfig, ledger LedgerConfig, persist bool, log *zap.SugaredLogger) (*TLSUprobeManager, error) {
 	if hostRes == nil {
 		return nil, errors.New("no host resolution config")
 	}
@@ -400,11 +401,15 @@ func NewTLSUprobeManager(secretSource secrets.Source, cgroupRoot, egressInterfac
 	if err := store.Validate(); err != nil {
 		return nil, err
 	}
+	if err := ledger.Validate(); err != nil {
+		return nil, err
+	}
 	spec, err := loadTlsuprobe()
 	if err != nil {
 		return nil, fmt.Errorf("loading eBPF collection spec: %w", err)
 	}
 	spec.Maps[secretChunksMap].MaxEntries = store.chunkEntries()
+	spec.Maps[ledgerRecsMap].MaxEntries = ledger.recEntries()
 	if err := prepareVirtualIPPins(spec, hostRes.pinPath(), log); err != nil {
 		return nil, fmt.Errorf("preparing virtual IP map pins: %w", err)
 	}

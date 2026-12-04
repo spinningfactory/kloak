@@ -884,6 +884,82 @@ static void test_go_record_sizes(void) {
   assert(sz[12] == 1186 * 13 && sz[13] == 16384);
 }
 
+// Every chain a library cuts a write into fits (ledger_rec_fits_write); a
+// post-handshake message does not, wherever it falls in the chain.
+static void test_rec_fits_write(void) {
+  // Exhaustive over small writes, with a small minimum fragment.
+  for (__u32 wl = 1; wl <= 40; wl++)
+    for (__u32 done = 0; done <= wl + 2; done++)
+      for (__u32 pt = 0; pt <= 50; pt++) {
+        int want = done < wl && (pt == wl - done || (pt < wl - done && pt >= 8));
+        assert(ledger_rec_fits_write(done, wl, pt, 8) == want);
+      }
+  // Go's dynamic record sizes, both versions, up to 1 MiB.
+  int sz[256];
+  for (int v = 0; v < 2; v++) {
+    __u32 version = v ? TLS_VERSION_1_3 : TLS_VERSION_1_2;
+    for (__u32 wl = 8; wl <= (1u << 20); wl = wl * 3 + 1) {
+      __u32 n = go_record_sizes(version, wl, sz, 256), done = 0;
+      for (__u32 i = 0; i < n; i++) {
+        assert(ledger_rec_fits_write(done, wl, (__u32)sz[i], LEDGER_MIN_FRAGMENT));
+        // A KeyUpdate (5 bytes of plaintext) never fits: placeholders make
+        // writes of 8 bytes at least, so it can only pass for a last record
+        // of 5 bytes, which only follows a full record.
+        if (wl - done != 5)
+          assert(!ledger_rec_fits_write(done, wl, 5, LEDGER_MIN_FRAGMENT));
+        done += (__u32)sz[i];
+      }
+      assert(done == wl);
+    }
+  }
+  // OpenSSL / BoringSSL: max_send_fragment records (512 .. 2^14), the last
+  // one the rest.
+  for (__u32 frag = 512; frag <= TLS_MAX_PLAINTEXT_LEN; frag *= 2)
+    for (__u32 wl = 8; wl <= 70000; wl += 997) {
+      __u32 done = 0;
+      while (done < wl) {
+        __u32 m = wl - done < frag ? wl - done : frag;
+        assert(ledger_rec_fits_write(done, wl, m, LEDGER_MIN_FRAGMENT));
+        assert(!ledger_rec_fits_write(done, wl, wl - done + 1, LEDGER_MIN_FRAGMENT));
+        done += m;
+      }
+      assert(!ledger_rec_fits_write(done, wl, 0, LEDGER_MIN_FRAGMENT));
+    }
+}
+
+// ledger_rec_ends_after orders a window of records whatever its sequence
+// base: a binary search with it finds the first record a segment reaches,
+// across the 2^32 wrap.
+static void test_rec_window_search(void) {
+  enum { N = 300 };
+  __u32 hdr[N], end[N];
+  for (__u32 b = 0; b < N_SEQ_BASES; b++) {
+    __u32 seq = seq_bases[b];
+    for (__u32 i = 0; i < N; i++) {
+      seq += rnd_below(5000); // gaps: records without placeholders
+      hdr[i] = seq;
+      end[i] = 22 + rnd_below(TLS_MAX_PLAINTEXT_LEN);
+      seq += end[i];
+    }
+    for (int t = 0; t < 2000; t++) {
+      __u32 at = hdr[0] - 100 + rnd_below(seq - hdr[0] + 200);
+      __u32 lo = 0, hi = N;
+      for (int step = 0; step < 10 && lo < hi; step++) {
+        __u32 mid = lo + (hi - lo) / 2;
+        if (ledger_rec_ends_after(hdr[mid], end[mid], at))
+          hi = mid;
+        else
+          lo = mid + 1;
+      }
+      assert(lo == hi);
+      __u32 want = 0;
+      while (want < N && !ledger_seq_before(at, hdr[want] + end[want]))
+        want++;
+      assert(lo == want);
+    }
+  }
+}
+
 // ============================================================================
 // Pieces through a chain of records, without the crypto
 // ============================================================================
@@ -1693,6 +1769,8 @@ int main(void) {
   RUN_TEST(test_chunk_span_walk);
   RUN_TEST(test_gcm_known_answers);
   RUN_TEST(test_go_record_sizes);
+  RUN_TEST(test_rec_fits_write);
+  RUN_TEST(test_rec_window_search);
   RUN_TEST(test_pieces_go_records);
   RUN_TEST(test_pieces_full_records_and_other);
   RUN_TEST(test_piece_ghash_alignment);

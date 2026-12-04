@@ -22,7 +22,7 @@
 //
 // The other connections keep the single-record path (tc_pending, filled by
 // today's kprobe) until the producer switches over: a connection is the
-// ledger's when it has a ledger_inbox or ledger_conns entry.
+// ledger's when it has a ledger_inbox entry or a ledger.
 
 #ifndef KLOAK_TC_LEDGER_H
 #define KLOAK_TC_LEDGER_H
@@ -36,9 +36,10 @@ _Static_assert(XOR_MAX_REFS == GHASH_JOB_MAX_SPANS,
 _Static_assert(TC_PROG_GHASH_STAGE < TC_PROG_ARRAY_LEN &&
                    TC_PROG_LEDGER_RESUME < TC_PROG_ARRAY_LEN,
                "tc_prog_array holds the ledger's slots");
+_Static_assert((1u << (LEDGER_REC_SEARCH_STEPS - 1)) >= LEDGER_MAX_RECS_PER_CONN,
+               "the binary search covers a whole window");
 _Static_assert((LEDGER_INBOX_SLOTS & (LEDGER_INBOX_SLOTS - 1)) == 0 &&
                    (LEDGER_MAX_WRITES & (LEDGER_MAX_WRITES - 1)) == 0 &&
-                   (LEDGER_MAX_RECS & (LEDGER_MAX_RECS - 1)) == 0 &&
                    (XOR_MAX_REFS & (XOR_MAX_REFS - 1)) == 0,
                "the ledger's rings are indexed with masks");
 
@@ -56,23 +57,25 @@ enum {
   LDG_SLOT_BAD,        // a slot without references, or with too many
   LDG_WRITE_RETRY,     // a write anchored before what was already followed: a retry, dropped
   LDG_WRITES_FULL,     // adoption deferred: LEDGER_MAX_WRITES writes being followed
-  LDG_CREATE_FAIL,     // no ledger_conns entry could be created: the writes go out unpatched
+  LDG_CREATE_FAIL,     // no ledger could be created (sk_storage: optmem): the writes go out unpatched
   LDG_BUSY_DROP,       // another CPU held the ledger: segment dropped
   LDG_STALE_OWNER,     // an owner older than LEDGER_OWNER_STALE_NS taken over
-  LDG_COOKIE_RESET,    // the ledger was another socket's (4-tuple reused): reset
+  LDG_COOKIE_RESET,    // tests' ledger_conns: the entry was another socket's: reset
   LDG_HDR_WAIT_DROP,   // segment past a header not seen yet: dropped
   LDG_LOST_STALL,      // a header not seen within LEDGER_STALL_NS: rest of the write unpatched
   LDG_LOST_INVALID,    // no valid record header where one was due: rest of the write unpatched
   LDG_LOST_CONFLICT,   // a header byte differs between two copies: rest of the write unpatched
   LDG_VERSION_UNKNOWN, // write of unknown TLS version whose first record is not exactly it: refused
   LDG_WRITE_EXPIRED,   // a write whose first header did not come within LEDGER_SLOT_TTL_NS
-  LDG_WRITE_OVERSHOOT, // a write's records carried more than its length (a foreign record?)
+  LDG_LOST_MISFIT,     // a record in a write's chain that cannot be the write's (TLS 1.3
+                       // post-handshake message, key change): rest of the write unpatched
   LDG_MEMBIO_NO_MATCH, // memory-BIO write: no record of its length near the anchor
   LDG_MEMBIO_TAKEN,    // memory-BIO write already decided on another connection
   LDG_DECIDED,         // record decided: its ranges and tag delta kept
   LDG_REFUSED_LATE,    // record refused: a byte it changes already left
   LDG_REFUSED_GHASH,   // record refused by the GHASH stage (chunk, gen, range)
-  LDG_REFUSED_FULL,    // record refused: LEDGER_MAX_RECS records kept
+  LDG_REFUSED_FULL,    // record refused: ledger_recs full (the node's --ledger-bytes)
+  LDG_REFUSED_WINDOW,  // record refused: LEDGER_MAX_RECS_PER_CONN unacknowledged records
   LDG_REFUSED_TAINT,   // piece skipped: its placeholder was refused in an earlier record
   LDG_BUDGET_DROP,     // more decisions than one skb's tail calls allow: dropped
   LDG_TAILCALL_FAIL,   // a tail call failed (tc_ledger or the GHASH stage not wired)
@@ -84,6 +87,8 @@ enum {
   LDG_SKB_FAIL,        // an skb load or store failed: dropped
   LDG_FREED_ACKED,     // record freed: acknowledged
   LDG_FREED_EXPIRED,   // record freed: past its TTL
+  LDG_REC_GONE,        // a record of the window not in ledger_recs (swept: expired long ago)
+  LDG_APPLY_BUDGET_DROP, // more than LEDGER_APPLY_MAX_RECS decided records in a segment: dropped
   LDG_MAX,
 };
 
@@ -108,18 +113,51 @@ static __always_inline void ldg_inc(__u32 idx) {
 // Pending writes: ledger_inbox, published by the tcp_sendmsg kprobe
 // (tls_uprobe.c, ledger_publish).
 
-// The ledger of each connection with writes to patch (ledger_types.h: why a
-// hash map, why tc never deletes; the lifecycle sweep does).
+// The ledger of each socket with writes to patch (ledger_types.h: why
+// sk_storage), created zeroed.
+struct {
+  __uint(type, BPF_MAP_TYPE_SK_STORAGE);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __type(key, int);
+  __type(value, struct ledger_conn);
+} ledger_sk SEC(".maps");
+
+// Tests only (ledger_storage_hash): the ledgers in a hash map, as
+// BPF_PROG_TEST_RUN's sockets do not outlive one run. tc never deletes an
+// entry (one deleted while another CPU holds a pointer to it can be reused
+// under that pointer); the lifecycle sweep deletes idle ones.
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(map_flags, BPF_F_NO_PREALLOC);
   __uint(max_entries, 4096);
-  __type(key, struct tc_dest_key);
+  __type(key, struct ledger_key);
   __type(value, struct ledger_conn);
 } ledger_conns SEC(".maps");
 
+// Load-time constant: 1 puts the ledgers in ledger_conns (tests), 0 (what the
+// controller loads) in ledger_sk; the verifier prunes the other path.
+volatile const __u32 ledger_storage_hash = 0;
+// Load-time constant: LEDGER_MIN_FRAGMENT, what the controller loads. Tests
+// that cut tiny records every way lower it.
+volatile const __u32 ledger_min_fragment = LEDGER_MIN_FRAGMENT;
+
+// The decided records of every ledger, keyed by (ledger id, ordinal)
+// (ledger_types.h). max_entries is set at load from the controller's
+// --ledger-bytes; a record that finds it full is refused (LDG_REFUSED_FULL).
+// Entries are allocated as records are decided (BPF_F_NO_PREALLOC). A ledger
+// deletes its own records once acknowledged or expired; the lifecycle sweep
+// deletes those of closed sockets, LEDGER_REC_SWEEP_GRACE_NS after they
+// expire.
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __uint(max_entries, 65536);
+  __type(key, struct ledger_rec_key);
+  __type(value, struct ledger_rec);
+} ledger_recs SEC(".maps");
+
 // An all-zero ledger_conn, the value a new ledger_conns entry is created
-// from (a 3 KB memset is not inlined). Never written. Bytes, not a struct
+// from (a memset that large is not inlined). Never written. Bytes, not a struct
 // ledger_conn: a helper may not read a map value across its bpf_spin_lock
 // (the update leaves the new entry's lock alone anyway).
 struct ledger_conn_bytes {
@@ -151,7 +189,7 @@ struct {
 #define LEDGER_PHASE_GHASH 2 // set before the tail call to the GHASH stage
 
 struct ledger_pkt {
-  struct tc_dest_key key;
+  struct ledger_key key;
   __u64 now;
   __u64 cookie;          // bpf_get_socket_cookie
   __u64 rec_write;       // slot.seq of the write the record being decided is from
@@ -202,6 +240,59 @@ static __always_inline void ledger_release(struct ledger_conn *lc, __u32 me) {
   if (lc->owner == me)
     lc->owner = 0;
   bpf_spin_unlock(&lc->lock);
+}
+
+// ============================================================================
+// Decided records (ledger_recs): ordinals [rec_first, rec_next) of a ledger,
+// in sequence order
+// ============================================================================
+
+static __always_inline int ledger_has_recs(const struct ledger_conn *lc) {
+  return lc->rec_next != lc->rec_first;
+}
+
+// ledger_rec_get returns record ord of lc, or NULL when it is gone (swept
+// long after it expired) or its element is being reused for another record.
+static __always_inline struct ledger_rec *ledger_rec_get(const struct ledger_conn *lc,
+                                                         __u32 ord) {
+  struct ledger_rec_key k = {.id = lc->id, .ord = ord};
+  struct ledger_rec *r = bpf_map_lookup_elem(&ledger_recs, &k);
+  if (r && (r->id != k.id || r->ord != ord))
+    return NULL;
+  return r;
+}
+
+struct ledger_search_ctx {
+  const struct ledger_conn *lc;
+  __u32 seq;
+  __u32 lo, hi; // offsets from rec_first
+};
+
+static int ledger_search_step(__u32 i, struct ledger_search_ctx *c) {
+  if (c->lo >= c->hi)
+    return 1;
+  __u32 mid = c->lo + (c->hi - c->lo) / 2;
+  struct ledger_rec *r = ledger_rec_get(c->lc, c->lc->rec_first + mid);
+  // A record gone was swept LEDGER_REC_SWEEP_GRACE_NS after it expired, and
+  // every earlier one expired with it, give or take the slot TTL: search
+  // after it.
+  if (r && ledger_rec_ends_after(r->hdr_seq, r->end_off, c->seq))
+    c->hi = mid;
+  else
+    c->lo = mid + 1;
+  return 0;
+}
+
+// ledger_rec_search returns the ordinal of the first record of lc that ends
+// after seq (rec_next when none does).
+static __always_inline __u32 ledger_rec_search(const struct ledger_conn *lc,
+                                               __u32 seq) {
+  struct ledger_search_ctx c = {.lc = lc, .seq = seq, .lo = 0,
+                                .hi = lc->rec_next - lc->rec_first};
+  if (c.hi > LEDGER_MAX_RECS_PER_CONN)
+    c.hi = LEDGER_MAX_RECS_PER_CONN;
+  bpf_loop(LEDGER_REC_SEARCH_STEPS, ledger_search_step, &c, 0);
+  return lc->rec_first + c.lo;
 }
 
 // ============================================================================
@@ -337,11 +428,8 @@ static __always_inline int ledger_decide(struct ledger_pkt *p,
     ldg_inc(LDG_REFUSED_LATE);
     return 0;
   }
-  // TODO(kloak#383): spill decided records into a hash map keyed by
-  // (connection, hdr_seq) for placeholders whose records outrun
-  // LEDGER_MAX_RECS unacknowledged ones (a 1 MiB value is 64 records).
-  if (lc->n_recs >= LEDGER_MAX_RECS) {
-    ldg_inc(LDG_REFUSED_FULL);
+  if (lc->rec_next - lc->rec_first >= LEDGER_MAX_RECS_PER_CONN) {
+    ldg_inc(LDG_REFUSED_WINDOW);
     return 0;
   }
   // Decided if the stage computes the tag delta: the taint is lifted then.
@@ -418,8 +506,10 @@ static int ledger_follow_step(__u32 i, struct ledger_follow_ctx *c) {
   // A write of unknown version (no TLS-version offset for its library) is
   // patched only when its first record is exactly the write, under one of
   // the two layouts.
-  // TODO(kloak#383): derive the version for BoringSSL / Bun, so their
-  // multi-record writes are patched too.
+  // TODO(kloak#383, producer): set slot.version for BoringSSL and Bun (the
+  // tcp_sendmsg kprobe reads it from tls_conn_state.nonce_len today, which
+  // their offsets leave unknown), so their multi-record writes are patched
+  // too. Nothing to change here: a known version takes the path below.
   if (w->slot.version == 0) {
     __u32 rec_len = 0, nonce = 0;
     if (tls_record_hdr_kind(lc->acc.b, &rec_len) != TLS_REC_APPDATA ||
@@ -445,6 +535,22 @@ static int ledger_follow_step(__u32 i, struct ledger_follow_ctx *c) {
   }
   if (kind == LEDGER_REC_INVALID) {
     ledger_lose(lc, LDG_LOST_INVALID);
+    return 0;
+  }
+  // TLS 1.3 sends every record as application_data: a post-handshake message
+  // (KeyUpdate, NewSessionTicket, post-handshake authentication) among the
+  // write's records would take the write's bytes, and the key changes after a
+  // KeyUpdate. A record that cannot be the write's next one, or a TLS 1.2
+  // handshake or ChangeCipherSpec record once the write's first byte went,
+  // refuses the rest of the write (records already decided stay so: they
+  // are the write's). Before the first byte, other records are handshake
+  // records or the like, which the producer's anchor can precede.
+  if (!membio &&
+      ((kind == LEDGER_REC_APPDATA &&
+        !ledger_rec_fits_write(lc->cur.pt_done, w->slot.write_len, l.pt_len,
+                               ledger_min_fragment)) ||
+       (kind == LEDGER_REC_OTHER && lc->cur.pt_done != 0))) {
+    ledger_lose(lc, LDG_LOST_MISFIT);
     return 0;
   }
 
@@ -477,11 +583,8 @@ static int ledger_follow_step(__u32 i, struct ledger_follow_ctx *c) {
   }
   ledger_cursor_advance(&lc->cur, &l, kind);
   ledger_hdr_acc_reset(&lc->acc);
-  if (ledger_write_done(&lc->cur, w->slot.write_len)) {
-    if (lc->cur.pt_done != w->slot.write_len)
-      ldg_inc(LDG_WRITE_OVERSHOOT);
+  if (ledger_write_done(&lc->cur, w->slot.write_len))
     ledger_pop_write(lc);
-  }
   if (d > 0) {
     c->result = LEDGER_F_GHASH;
     return 1;
@@ -506,20 +609,22 @@ static __always_inline void ledger_commit(struct ledger_pkt *p,
     ldg_inc(LDG_REFUSED_GHASH);
     return;
   }
-  struct ledger_rec *dst = NULL;
-  for (__u32 i = 0; i < LEDGER_MAX_RECS; i++) {
-    if (lc->recs[i].n_ranges == 0) {
-      dst = &lc->recs[i];
-      break;
-    }
+  if (lc->rec_next - lc->rec_first >= LEDGER_MAX_RECS_PER_CONN) {
+    ldg_inc(LDG_REFUSED_WINDOW);
+    return;
   }
-  if (!dst) {
+  struct ledger_rec_key k = {.id = lc->id, .ord = lc->rec_next};
+  p->rec.id = k.id;
+  p->rec.ord = k.ord;
+  p->rec._pad = 0;
+  __builtin_memcpy(p->rec.tag_delta, job->tag_delta, sizeof(p->rec.tag_delta));
+  // The node's records (ledger_recs' max_entries) or memory may be exhausted:
+  // refused, as if never decided (its placeholders stay tainted).
+  if (bpf_map_update_elem(&ledger_recs, &k, &p->rec, BPF_NOEXIST)) {
     ldg_inc(LDG_REFUSED_FULL);
     return;
   }
-  __builtin_memcpy(dst, &p->rec, sizeof(*dst));
-  __builtin_memcpy(dst->tag_delta, job->tag_delta, sizeof(dst->tag_delta));
-  lc->n_recs++;
+  lc->rec_next++;
   ldg_inc(LDG_DECIDED);
   // Lift the taint the decision put on its placeholders, if their write is
   // still the one followed (else it is done: nothing more to taint).
@@ -538,6 +643,9 @@ struct ledger_apply_ctx {
   struct __sk_buff *skb;
   struct ledger_pkt *p;
   struct ledger_conn *lc;
+  __u32 first;  // ordinal of the first record that ends after the segment's start
+  __u32 n;      // records from first to look at: the last one starts in the segment
+  __u32 stopped; // the extent pass reached a record past the segment
   __u32 extent; // end of the last byte to write, from the payload's start
   int failed;
 };
@@ -617,21 +725,42 @@ static __always_inline __u32 ledger_rec_extent(const struct ledger_rec *r,
   return ext;
 }
 
+// ledger_rec_live: record r has something to apply now (a record past its
+// TTL is never used: its generation may be gone, and the sweep may delete it).
+static __always_inline int ledger_rec_live(const struct ledger_rec *r,
+                                           const struct ledger_pkt *p) {
+  return r->n_ranges != 0 && p->now <= r->expires_at;
+}
+
 static int ledger_extent_step(__u32 i, struct ledger_apply_ctx *a) {
-  struct ledger_rec *r = &a->lc->recs[i & (LEDGER_MAX_RECS - 1)];
-  if (r->n_ranges == 0)
-    return 0;
-  __u32 ext = ledger_rec_extent(r, a->p);
-  if (ext > a->extent)
-    a->extent = ext;
+  __u32 ord = a->first + i;
+  if (ord == a->lc->rec_next) {
+    a->stopped = 1;
+    return 1;
+  }
+  struct ledger_rec *r = ledger_rec_get(a->lc, ord);
+  if (r) {
+    if (!ledger_seq_before(r->hdr_seq, a->p->pkt_seq + a->p->pkt_len)) {
+      a->stopped = 1; // it and the later ones start past the segment
+      return 1;
+    }
+    if (ledger_rec_live(r, a->p)) {
+      __u32 ext = ledger_rec_extent(r, a->p);
+      if (ext > a->extent)
+        a->extent = ext;
+    }
+  }
+  a->n = i + 1;
   return 0;
 }
 
 // One (record, range) pair: i = record * XOR_MAX_REFS + range.
 static int ledger_range_step(__u32 i, struct ledger_apply_ctx *a) {
-  struct ledger_rec *r = &a->lc->recs[(i / XOR_MAX_REFS) & (LEDGER_MAX_RECS - 1)];
-  __u32 k = i % XOR_MAX_REFS;
-  if (k >= r->n_ranges)
+  __u32 rec = i / XOR_MAX_REFS, k = i % XOR_MAX_REFS;
+  if (rec >= a->n)
+    return 1;
+  struct ledger_rec *r = ledger_rec_get(a->lc, a->first + rec);
+  if (!r || !ledger_rec_live(r, a->p) || k >= r->n_ranges)
     return 0;
   struct ledger_range *rg = &r->ranges[k];
   struct ledger_overlap o;
@@ -651,7 +780,6 @@ static int ledger_range_step(__u32 i, struct ledger_apply_ctx *a) {
     // made whole. What is left of it leaves unpatched (its tag check fails).
     ldg_inc(LDG_CHUNK_MISSING);
     r->n_ranges = 0;
-    a->lc->n_recs--;
     return 0;
   }
   if (c.failed || c.rem) {
@@ -663,8 +791,10 @@ static int ledger_range_step(__u32 i, struct ledger_apply_ctx *a) {
 }
 
 static int ledger_tag_step(__u32 i, struct ledger_apply_ctx *a) {
-  struct ledger_rec *r = &a->lc->recs[i & (LEDGER_MAX_RECS - 1)];
-  if (r->n_ranges == 0)
+  if (i >= a->n)
+    return 1;
+  struct ledger_rec *r = ledger_rec_get(a->lc, a->first + i);
+  if (!r || !ledger_rec_live(r, a->p))
     return 0;
   struct ledger_overlap o;
   if (!ledger_tag_overlap(r->tag_seq, a->p->pkt_seq, a->p->pkt_len, &o))
@@ -695,19 +825,26 @@ static int ledger_tag_step(__u32 i, struct ledger_apply_ctx *a) {
 static __always_inline int ledger_apply(struct __sk_buff *skb,
                                         struct ledger_pkt *p,
                                         struct ledger_conn *lc) {
-  if (lc->n_recs == 0)
+  if (!ledger_has_recs(lc))
     return 1;
   struct ledger_apply_ctx a = {.skb = skb, .p = p, .lc = lc};
-  bpf_loop(LEDGER_MAX_RECS, ledger_extent_step, &a, 0);
+  a.first = ledger_rec_search(lc, p->pkt_seq);
+  bpf_loop(LEDGER_APPLY_MAX_RECS, ledger_extent_step, &a, 0);
+  if (!a.stopped) {
+    // More decided records reach into this segment than one pass looks at:
+    // its retransmissions are one MSS at most, which they fit in.
+    ldg_inc(LDG_APPLY_BUDGET_DROP);
+    return 0;
+  }
   if (a.extent == 0)
     return 1;
   if (bpf_skb_pull_data(skb, p->payload_off + a.extent) < 0) {
     ldg_inc(LDG_PULL_FAIL);
     return 0;
   }
-  bpf_loop(LEDGER_MAX_RECS * XOR_MAX_REFS, ledger_range_step, &a, 0);
+  bpf_loop(LEDGER_APPLY_MAX_RECS * XOR_MAX_REFS, ledger_range_step, &a, 0);
   if (!a.failed)
-    bpf_loop(LEDGER_MAX_RECS, ledger_tag_step, &a, 0);
+    bpf_loop(LEDGER_APPLY_MAX_RECS, ledger_tag_step, &a, 0);
   if (a.failed) {
     ldg_inc(LDG_SKB_FAIL);
     return 0;
@@ -726,29 +863,36 @@ struct ledger_gc_ctx {
   __u32 snd_una;
 };
 
+// One record at the front of the window: freed when acknowledged or expired
+// (records are acknowledged in ordinal order; expiry is about in that order,
+// a later one at most LEDGER_SLOT_TTL_NS earlier: it waits for the front).
 static int ledger_gc_step(__u32 i, struct ledger_gc_ctx *g) {
-  struct ledger_rec *r = &g->lc->recs[i & (LEDGER_MAX_RECS - 1)];
-  if (r->n_ranges == 0)
-    return 0;
-  if (g->have_una && ledger_range_acked(r->hdr_seq, r->end_off, g->snd_una)) {
-    ldg_inc(LDG_FREED_ACKED);
-  } else if (g->p->now > r->expires_at) {
-    ldg_inc(LDG_FREED_EXPIRED);
+  struct ledger_conn *lc = g->lc;
+  if (!ledger_has_recs(lc))
+    return 1;
+  struct ledger_rec_key k = {.id = lc->id, .ord = lc->rec_first};
+  struct ledger_rec *r = bpf_map_lookup_elem(&ledger_recs, &k);
+  if (r && r->id == k.id && r->ord == k.ord) {
+    if (g->have_una && ledger_range_acked(r->hdr_seq, r->end_off, g->snd_una))
+      ldg_inc(LDG_FREED_ACKED);
+    else if (g->p->now > r->expires_at)
+      ldg_inc(LDG_FREED_EXPIRED);
+    else
+      return 1;
+    bpf_map_delete_elem(&ledger_recs, &k);
   } else {
-    return 0;
+    ldg_inc(LDG_REC_GONE);
   }
-  r->n_ranges = 0;
-  if (g->lc->n_recs)
-    g->lc->n_recs--;
+  lc->rec_first++;
   return 0;
 }
 
 // ledger_gc frees the records the peer acknowledged (snd_una, read from the
 // socket without its lock: an older value only keeps records longer) and the
-// expired ones.
+// expired ones, from the front of the window.
 static __always_inline void ledger_gc(struct __sk_buff *skb, struct ledger_pkt *p,
                                       struct ledger_conn *lc) {
-  if (lc->n_recs == 0)
+  if (!ledger_has_recs(lc))
     return;
   struct ledger_gc_ctx g = {.p = p, .lc = lc};
   struct bpf_sock *sk = skb->sk;
@@ -762,7 +906,7 @@ static __always_inline void ledger_gc(struct __sk_buff *skb, struct ledger_pkt *
       }
     }
   }
-  bpf_loop(LEDGER_MAX_RECS, ledger_gc_step, &g, 0);
+  bpf_loop(LEDGER_GC_STEPS, ledger_gc_step, &g, 0);
 }
 
 // ledger_reset starts a connection's ledger over: a new entry, or the entry
@@ -781,10 +925,12 @@ static __always_inline void ledger_reset(struct ledger_conn *lc,
   lc->w_head = 0;
   lc->stall_since = 0;
   lc->w_count = 0;
-  lc->n_recs = 0;
   lc->cookie = cookie;
-  for (__u32 i = 0; i < LEDGER_MAX_RECS; i++)
-    lc->recs[i].n_ranges = 0;
+  // A new window: the former one's records (a reused tc_dest_key in tests)
+  // are left to expire and be swept.
+  lc->id = ((__u64)bpf_get_prandom_u32() << 32 | bpf_get_prandom_u32()) | 1;
+  lc->rec_first = 0;
+  lc->rec_next = 0;
 }
 
 // ledger_adopt copies the writes the kprobe published since the last
@@ -836,35 +982,69 @@ static __always_inline void ledger_adopt(struct ledger_pkt *p,
 
 #define LEDGER_CONTINUE 1000
 
+// ledger_sock is the segment's socket, as sk_storage needs it.
+static __always_inline struct bpf_sock *ledger_sock(struct __sk_buff *skb) {
+  struct bpf_sock *sk = skb->sk;
+  return sk ? bpf_sk_fullsock(sk) : NULL;
+}
+
+// ledger_get returns the connection's ledger, or NULL when it has none.
+static __always_inline struct ledger_conn *ledger_get(struct __sk_buff *skb,
+                                                      const struct ledger_key *key) {
+  if (ledger_storage_hash)
+    return bpf_map_lookup_elem(&ledger_conns, key);
+  struct bpf_sock *sk = ledger_sock(skb);
+  return sk ? bpf_sk_storage_get(&ledger_sk, sk, NULL, 0) : NULL;
+}
+
+// ledger_create creates the connection's ledger, zeroed (last_used 0: set up
+// by ledger_begin), or returns NULL.
+static __always_inline struct ledger_conn *ledger_create(struct __sk_buff *skb,
+                                                         const struct ledger_key *key) {
+  if (ledger_storage_hash) {
+    __u32 z = 0;
+    struct ledger_conn_bytes *zero = bpf_map_lookup_elem(&ledger_conn_zero, &z);
+    if (!zero)
+      return NULL;
+    bpf_map_update_elem(&ledger_conns, key, zero, BPF_NOEXIST);
+    return bpf_map_lookup_elem(&ledger_conns, key);
+  }
+  // Charged to the socket's optmem (notes/ledger-design.md §2.9): may fail.
+  struct bpf_sock *sk = ledger_sock(skb);
+  return sk ? bpf_sk_storage_get(&ledger_sk, sk, NULL, BPF_SK_STORAGE_GET_F_CREATE)
+            : NULL;
+}
+
 // ledger_begin is a segment's first pass: find or create the connection's
 // ledger, take it, adopt what was published. Returns LEDGER_CONTINUE with
 // *out set, or the verdict.
-static __always_inline int ledger_begin(struct ledger_pkt *p,
+static __always_inline int ledger_begin(struct __sk_buff *skb, struct ledger_pkt *p,
                                         struct ledger_conn **out) {
   struct ledger_inbox *in = bpf_map_lookup_elem(&ledger_inbox, &p->key);
   // An inbox of another socket behind the same key is not this one's.
   if (in && in->cookie && in->cookie != p->cookie)
     in = NULL;
-  struct ledger_conn *lc = bpf_map_lookup_elem(&ledger_conns, &p->key);
+  struct ledger_conn *lc = ledger_get(skb, &p->key);
   if (!lc) {
     if (!in || in->next_seq <= 1)
       return TC_PASS;
-    __u32 z = 0;
-    struct ledger_conn_bytes *zero = bpf_map_lookup_elem(&ledger_conn_zero, &z);
-    if (!zero)
-      return TC_PASS;
-    bpf_map_update_elem(&ledger_conns, &p->key, zero, BPF_NOEXIST);
-    lc = bpf_map_lookup_elem(&ledger_conns, &p->key);
+    lc = ledger_create(skb, &p->key);
     if (!lc) {
       ldg_inc(LDG_CREATE_FAIL);
       return TC_PASS;
     }
   }
+  // ledger_conns (tests): an entry of another socket behind the same key is
+  // started over only by a socket that published a write of its own (then
+  // the key was reused); another one's segments leave it alone.
+  if (ledger_storage_hash && lc->last_used && lc->cookie &&
+      lc->cookie != p->cookie && !(in && in->cookie == p->cookie))
+    return TC_PASS;
   if (!ledger_own(lc, p->me, p->now)) {
     // Another CPU patches this connection now. A segment of a connection
     // with something to patch is held back: it may carry decided bytes,
     // or a header the other CPU has not seen.
-    if (lc->w_count || lc->n_recs) {
+    if (lc->w_count || ledger_has_recs(lc)) {
       ldg_inc(LDG_BUSY_DROP);
       return TC_ACT_SHOT;
     }
@@ -872,9 +1052,9 @@ static __always_inline int ledger_begin(struct ledger_pkt *p,
   }
   if (lc->last_used == 0) {
     ledger_reset(lc, p, in ? in->cookie : 0);
-  } else if (lc->cookie && lc->cookie != p->cookie) {
+  } else if (ledger_storage_hash && lc->cookie && lc->cookie != p->cookie) {
     ldg_inc(LDG_COOKIE_RESET);
-    ledger_reset(lc, p, in ? in->cookie : 0);
+    ledger_reset(lc, p, p->cookie);
   }
   lc->last_used = p->now;
   if (in)
@@ -883,11 +1063,26 @@ static __always_inline int ledger_begin(struct ledger_pkt *p,
   return LEDGER_CONTINUE;
 }
 
+// ledger_key_of is the ledger's key of a tc_pending key and the segment's
+// destination port (network byte order).
+static __always_inline void ledger_key_of(struct ledger_key *k,
+                                          const struct tc_dest_key *key,
+                                          __u16 dst_port) {
+  __builtin_memcpy(k->dst_ip, key->dst_ip, sizeof(k->dst_ip));
+  k->src_port = key->src_port;
+  k->dst_port = dst_port;
+  k->_pad = 0;
+  k->cgroup_id = key->cgroup_id;
+}
+
 // ledger_claims reports whether tc_egress_patch hands this connection's
-// segments to tc_ledger.
-static __always_inline int ledger_claims(const struct tc_dest_key *key) {
-  return bpf_map_lookup_elem(&ledger_conns, key) ||
-         bpf_map_lookup_elem(&ledger_inbox, key);
+// segments to tc_ledger: it has published writes, or a ledger.
+static __always_inline int ledger_claims(struct __sk_buff *skb,
+                                         const struct tc_dest_key *key,
+                                         __u16 dst_port) {
+  struct ledger_key k;
+  ledger_key_of(&k, key, dst_port);
+  return bpf_map_lookup_elem(&ledger_inbox, &k) || ledger_get(skb, &k);
 }
 
 // ledger_enter is tc_egress_patch's tail call into tc_ledger for a segment
@@ -896,8 +1091,8 @@ static __always_inline int ledger_claims(const struct tc_dest_key *key) {
 // rather than let through unpatched.
 static __always_inline int ledger_enter(struct __sk_buff *skb,
                                         const struct tc_dest_key *key,
-                                        __u32 payload_off, __u32 pkt_seq,
-                                        __u32 payload_len) {
+                                        __u16 dst_port, __u32 payload_off,
+                                        __u32 pkt_seq, __u32 payload_len) {
   __u32 z = 0;
   struct ledger_pkt *p = bpf_map_lookup_elem(&ledger_pkt_scratch, &z);
   if (!p)
@@ -909,7 +1104,7 @@ static __always_inline int ledger_enter(struct __sk_buff *skb,
     payload_len = avail;
   if (payload_len == 0)
     return TC_PASS;
-  __builtin_memcpy(&p->key, key, sizeof(p->key));
+  ledger_key_of(&p->key, key, dst_port);
   p->now = bpf_ktime_get_ns();
   p->cookie = bpf_get_socket_cookie(skb);
   p->phase = LEDGER_PHASE_ENTRY;
@@ -922,8 +1117,8 @@ static __always_inline int ledger_enter(struct __sk_buff *skb,
   bpf_tail_call(skb, &tc_prog_array, TC_PROG_LEDGER_RESUME);
   ldg_inc(LDG_TAILCALL_FAIL);
   p->phase = LEDGER_PHASE_NONE;
-  struct ledger_conn *lc = bpf_map_lookup_elem(&ledger_conns, key);
-  return lc && (lc->w_count || lc->n_recs) ? TC_ACT_SHOT : TC_PASS;
+  struct ledger_conn *lc = ledger_get(skb, &p->key);
+  return lc && (lc->w_count || ledger_has_recs(lc)) ? TC_ACT_SHOT : TC_PASS;
 }
 
 SEC("tc")
@@ -936,7 +1131,7 @@ int tc_ledger(struct __sk_buff *skb) {
   p->phase = LEDGER_PHASE_NONE; // a chain that ends here leaves nothing to resume
   struct ledger_conn *lc = NULL;
   if (phase == LEDGER_PHASE_GHASH) {
-    lc = bpf_map_lookup_elem(&ledger_conns, &p->key);
+    lc = ledger_get(skb, &p->key);
     if (!lc || lc->owner != p->me) {
       ldg_inc(LDG_RESUME_LOST);
       return TC_ACT_SHOT;
@@ -944,7 +1139,7 @@ int tc_ledger(struct __sk_buff *skb) {
     ledger_commit(p, lc);
   } else if (phase == LEDGER_PHASE_ENTRY) {
     ldg_inc(LDG_ENTER);
-    int v = ledger_begin(p, &lc);
+    int v = ledger_begin(skb, p, &lc);
     if (v != LEDGER_CONTINUE || !lc)
       return v == LEDGER_CONTINUE ? TC_PASS : v;
   } else {

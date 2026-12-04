@@ -66,6 +66,7 @@ var (
 	daemonSetName       string
 	nodeLockPath        string
 	secretStoreBytes    string
+	ledgerBytes         string
 	maxSecretLength     *string
 )
 
@@ -113,6 +114,11 @@ func init() {
 			`Each secret takes about 1.2 KB per 256 bytes of its value (its placeholder's and its HTTP/2 form's chunks); a changed secret holds two generations for 30 s. `+
 			`A secret that does not fit is not rewritten until there is room (a changed one stops being rewritten with its previous value), and is logged and counted in kloak_secret_store_refused_entries. `+
 			`It is charged to the controller's memory cgroup. A change loads the node's data plane again at the next start, instead of adopting the pinned one.`)
+	controllerCmd.Flags().StringVar(&ledgerBytes, "ledger-bytes", fmt.Sprint(ebpf.DefaultLedgerBytes),
+		fmt.Sprintf(`Kernel memory the node's tc ledger may take for the TLS records it patched and keeps until they are acknowledged, to patch their retransmissions (a Kubernetes quantity: 16Mi), from %d to %d bytes. `, ebpf.MinLedgerBytes, ebpf.MaxLedgerBytes)+
+			`A record takes about 256 bytes while in flight: the default holds 65,536, some 1,000 writes of a 1 MiB secret at once. `+
+			`A record that finds it full is not patched (its placeholders go out unchanged). `+
+			`It is allocated as records are patched, and charged to the controller's memory cgroup. A change loads the node's data plane again at the next start, instead of adopting the pinned one.`)
 	maxSecretLength = maxSecretLengthFlag(controllerCmd)
 }
 
@@ -161,6 +167,18 @@ func runController(cmd *cobra.Command, args []string) {
 	storeCfg := ebpf.SecretStoreConfig{Bytes: storeBytes, MaxSecretLen: maxSecretLen}
 	if err := storeCfg.Validate(); err != nil {
 		setupLog.Errorw("invalid --secret-store-bytes or --max-secret-length", "error", err)
+		_ = setupLog.Sync()
+		os.Exit(1)
+	}
+	ledgerB, err := parseByteQuantity(ledgerBytes)
+	if err != nil {
+		setupLog.Errorw("invalid --ledger-bytes", "error", err)
+		_ = setupLog.Sync()
+		os.Exit(1)
+	}
+	ledgerCfg := ebpf.LedgerConfig{Bytes: ledgerB}
+	if err := ledgerCfg.Validate(); err != nil {
+		setupLog.Errorw("invalid --ledger-bytes", "error", err)
 		_ = setupLog.Sync()
 		os.Exit(1)
 	}
@@ -234,7 +252,7 @@ func runController(cmd *cobra.Command, args []string) {
 				os.Exit(1)
 			}
 		}
-		uprobeMgr, err = ebpf.NewTLSUprobeManager(k8ssecrets.NewSource(mgr.GetClient()).WithLog(setupLog), cgroupPath, egressInterface, &hostRes, storeCfg, persist, setupLog)
+		uprobeMgr, err = ebpf.NewTLSUprobeManager(k8ssecrets.NewSource(mgr.GetClient()).WithLog(setupLog), cgroupPath, egressInterface, &hostRes, storeCfg, ledgerCfg, persist, setupLog)
 		if err != nil {
 			setupLog.Errorw("failed to initialize eBPF uprobe manager", "error", err)
 			_ = setupLog.Sync()

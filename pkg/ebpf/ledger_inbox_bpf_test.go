@@ -117,7 +117,7 @@ type inboxConn struct {
 	*tls.Conn
 	fix    *inboxFixture
 	keyLog bytes.Buffer
-	key    tlsuprobeTcDestKey // its ledger_inbox / tc_pending key
+	key    tlsuprobeLedgerKey // its ledger_inbox key
 	cookie uint64             // 0: none generated
 }
 
@@ -135,6 +135,8 @@ func (f *inboxFixture) dial(t *testing.T, withCookie bool) *inboxConn {
 	local := conn.LocalAddr().(*net.TCPAddr)
 	copy(c.key.DstIp[:], net.IPv4(127, 0, 0, 1).To16()) // v4-mapped
 	c.key.SrcPort = uint16(local.Port>>8) | uint16(local.Port&0xff)<<8
+	remote := conn.RemoteAddr().(*net.TCPAddr)
+	c.key.DstPort = uint16(remote.Port>>8) | uint16(remote.Port&0xff)<<8
 	c.key.CgroupId = f.cgroupID
 	if withCookie {
 		raw, err := conn.NetConn().(*net.TCPConn).SyscallConn()
@@ -184,7 +186,8 @@ func (f *inboxFixture) inbox(t *testing.T, c *inboxConn) (tlsuprobeLedgerInbox, 
 func (f *inboxFixture) tcPending(t *testing.T, c *inboxConn) []uint32 {
 	t.Helper()
 	var v tlsuprobeTcPendingVal
-	err := f.objs.TcPending.Lookup(&c.key, &v)
+	tdk := tlsuprobeTcDestKey{DstIp: c.key.DstIp, SrcPort: c.key.SrcPort, CgroupId: c.key.CgroupId}
+	err := f.objs.TcPending.Lookup(&tdk, &v)
 	if errors.Is(err, ciliumebpf.ErrKeyNotExist) {
 		return nil
 	} else if err != nil {

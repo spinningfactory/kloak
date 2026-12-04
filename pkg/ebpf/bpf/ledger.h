@@ -381,6 +381,27 @@ HELPER_INLINE int ledger_write_done(const struct ledger_cursor *c,
   return c->pt_done >= write_len;
 }
 
+// ledger_rec_fits_write reports whether an application_data record of pt_len
+// plaintext bytes can be the next record of a write of write_len bytes whose
+// earlier records carried pt_done (< write_len) of them: it is the write's last
+// record (exactly the rest), or a record of at least min_fragment bytes that
+// leaves some of the write for the next ones. Anything else is another
+// message between the write's records (ledger_types.h, LEDGER_MIN_FRAGMENT).
+HELPER_INLINE int ledger_rec_fits_write(__u32 pt_done, __u32 write_len,
+                                        __u32 pt_len, __u32 min_fragment) {
+  if (pt_done >= write_len)
+    return 0;
+  __u32 rest = write_len - pt_done;
+  return pt_len == rest || (pt_len < rest && pt_len >= min_fragment);
+}
+
+// ledger_rec_ends_after reports whether a record [hdr_seq, hdr_seq + end_off)
+// ends after seq: ledger_recs' windows are searched with it (records in
+// ordinal order are in sequence order, so their ends are too).
+HELPER_INLINE int ledger_rec_ends_after(__u32 hdr_seq, __u32 end_off, __u32 seq) {
+  return ledger_seq_before(seq, hdr_seq + end_off);
+}
+
 // The part of a write-plaintext range that one record carries, and where it
 // falls in the record's GHASH blocks.
 struct ledger_piece {

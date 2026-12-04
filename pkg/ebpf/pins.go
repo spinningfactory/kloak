@@ -86,6 +86,7 @@ const (
 	vipConfigMap    = "vip_config"
 	secretMapMap    = "secret_map"
 	secretChunksMap = "secret_chunks"
+	ledgerRecsMap   = "ledger_recs"
 )
 
 // buildID returns the identity of the BPF pipeline this binary embeds:

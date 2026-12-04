@@ -1300,7 +1300,7 @@ struct {
 struct {
   __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __uint(max_entries, 4096);
-  __type(key, struct tc_dest_key);
+  __type(key, struct ledger_key);
   __type(value, struct ledger_inbox);
 } ledger_inbox SEC(".maps");
 
@@ -3120,13 +3120,21 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
     return;
   }
 
+  // tc_pending's key plus the destination port (ledger_types.h, struct
+  // ledger_key: two sockets of a container can share a source port).
+  struct ledger_key lk = {};
+  __builtin_memcpy(lk.dst_ip, tdk->dst_ip, sizeof(lk.dst_ip));
+  lk.src_port = tdk->src_port;
+  lk.dst_port = BPF_CORE_READ(sk, __sk_common.skc_dport);
+  lk.cgroup_id = tdk->cgroup_id;
+
   __u32 zero = 0;
   struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
   struct tls_conn_state *conn = bpf_map_lookup_elem(&conn_state_scratch, &zero);
   if (!st || !conn)
     return;
   struct ledger_inbox *in = &st->inbox;
-  struct ledger_inbox *cur = bpf_map_lookup_elem(&ledger_inbox, tdk);
+  struct ledger_inbox *cur = bpf_map_lookup_elem(&ledger_inbox, &lk);
   if (cur && cur->cookie == cookie && cur->next_seq != 0) {
     __builtin_memcpy(in, cur, sizeof(*in));
   } else {
@@ -3186,7 +3194,7 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
   sl->csum = ledger_slot_csum(sl);
   in->next_seq = seq + 1;
 
-  if (bpf_map_update_elem(&ledger_inbox, tdk, in, BPF_ANY)) {
+  if (bpf_map_update_elem(&ledger_inbox, &lk, in, BPF_ANY)) {
     dbg_inc(DBG_LEDGER_PUBLISH_FAIL);
     return;
   }
@@ -3969,6 +3977,7 @@ int tc_egress_patch(struct __sk_buff *skb) {
 
   // Save header fields to locals before helper calls invalidate direct pointers.
   __u16 sport = tcp->source;
+  __u16 dport = tcp->dest;
   __u32 pkt_seq = __bpf_ntohl(tcp->seq);
   __u8 syn = tcp->syn;
 
@@ -3985,8 +3994,8 @@ int tc_egress_patch(struct __sk_buff *skb) {
     bpf_get_socket_cookie(skb);
   // The tc ledger takes the connections the kprobe published writes for (or
   // that have ledger state); the others keep the single-record path below.
-  if (!syn && payload_len != 0 && ledger_claims(&key))
-    return ledger_enter(skb, &key, payload_off, pkt_seq, payload_len);
+  if (!syn && payload_len != 0 && ledger_claims(skb, &key, dport))
+    return ledger_enter(skb, &key, dport, payload_off, pkt_seq, payload_len);
 
   // --- Deferred tag patching for multi-segment TLS records ---
   // When a TLS record spans multiple TCP segments, the ciphertext is patched
