@@ -119,7 +119,7 @@ func huffmanStoreEntry(shadow, realValue string, raw *secretValue) (storeEntry, 
 // prune: while adopting a previous controller's maps, whose entries are for
 // pods not bound again yet). Pruning is what revokes a binding when a pod
 // goes away, a container restarts with a new cgroup, or a secret's
-// placeholder changes. Like applySecrets, it reports failed map operations
+// placeholder changes. Like secretStore.apply, it reports failed map operations
 // once it has done the others.
 func syncSecretACL(aclMap *ebpf.Map, snapshot []secrets.Secret, bindings map[string]podBinding, prune bool, log *zap.SugaredLogger) error {
 	desired := secretACL(snapshot, bindings)
