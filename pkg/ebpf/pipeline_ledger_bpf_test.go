@@ -200,7 +200,9 @@ func (c *inboxConn) clientAppKey(t *testing.T) (cipher.AEAD, []byte) {
 // tail-call slots.
 func newPipelineFixture(t *testing.T, reals ...string) *inboxFixture {
 	t.Helper()
-	f := newInboxFixture(t, shadowSnapshot(t, reals...))
+	// tc runs under BPF_PROG_RUN, whose sockets do not outlive a run: the
+	// ledgers go in ledger_conns (ledger_storage_hash).
+	f := newInboxFixtureObjs(t, loadTestObjectsLedgerHash(t), shadowSnapshot(t, reals...))
 	for slot, prog := range map[uint32]*ciliumebpf.Program{0: f.objs.TcGhashUpdate, 1: f.objs.TcGhashStage, 2: f.objs.TcLedger} {
 		if err := f.objs.TcProgArray.Put(slot, uint32(prog.FD())); err != nil {
 			t.Fatal(err)

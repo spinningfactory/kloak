@@ -30,6 +30,27 @@ func loadTestObjects(t *testing.T) *tlsuprobeObjects {
 	return objs
 }
 
+// loadTestObjectsLedgerHash loads the objects with the tc ledgers in
+// ledger_conns, a hash map, instead of sk_storage (ledger_storage_hash):
+// for tests that run tc under BPF_PROG_RUN, whose sockets do not outlive a
+// run.
+func loadTestObjectsLedgerHash(t *testing.T) *tlsuprobeObjects {
+	t.Helper()
+	spec, err := loadTlsuprobe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := spec.Variables["ledger_storage_hash"].Set(uint32(1)); err != nil {
+		t.Fatal(err)
+	}
+	objs := &tlsuprobeObjects{}
+	if err := spec.LoadAndAssign(objs, nil); err != nil {
+		skipUnlessRejected(t, err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	return objs
+}
+
 // skipUnlessRejected skips the test when the objects can't be loaded here (no
 // root, no BPF), but fails it when the verifier rejected a program: that is a
 // kloak bug on this kernel, and a kernel matrix must not pass by skipping.

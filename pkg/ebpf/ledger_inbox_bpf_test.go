@@ -51,7 +51,13 @@ type inboxFixture struct {
 
 func newInboxFixture(t *testing.T, snapshot []secrets.Secret) *inboxFixture {
 	t.Helper()
-	f := newVerifyFixtureWith(t, snapshot)
+	return newInboxFixtureObjs(t, loadTestObjects(t), snapshot)
+}
+
+// newInboxFixtureObjs is newInboxFixture on objects already loaded.
+func newInboxFixtureObjs(t *testing.T, objs *tlsuprobeObjects, snapshot []secrets.Secret) *inboxFixture {
+	t.Helper()
+	f := newVerifyFixtureObjs(t, objs, snapshot)
 	cgroupID := selfCgroupID(t)
 
 	var st syscall.Stat_t

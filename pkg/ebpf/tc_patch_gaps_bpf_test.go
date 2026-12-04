@@ -452,7 +452,14 @@ func TestXorPathTruncatedPlaceholder(t *testing.T) {
 				}
 				off, n := v.Patches[0].SecretOffset, v.Patches[0].SecretLen
 				if int(off+n) <= len(payload) {
-					t.Fatalf("staged %d bytes at %d, in a %d-byte write: the placeholder is cut there", n, off, len(payload))
+					// The producer's continuation (kloak#383): the bytes in
+					// this write, verified, are patched; the rest is left
+					// for the connection's next write.
+					if want := len(payload) - in; int(off) != want || int(n) != in {
+						t.Fatalf("staged %d bytes at %d, in a %d-byte write: want the placeholder's %d bytes there, at %d", n, off, len(payload), in, want)
+					}
+					t.Logf("the %d bytes in the write staged; the rest continues in the next write", n)
+					return
 				}
 				if phase0Uprobe.landed() {
 					t.Fatalf("%s is in this build, yet %d bytes are staged at offset %d of a %d-byte write, %d past its end",

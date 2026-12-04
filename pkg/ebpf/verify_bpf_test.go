@@ -59,7 +59,12 @@ func shadowSnapshot(t *testing.T, reals ...string) []secrets.Secret {
 // and all.
 func newVerifyFixtureWith(t *testing.T, snapshot []secrets.Secret) *verifyFixture {
 	t.Helper()
-	objs := loadTestObjects(t)
+	return newVerifyFixtureObjs(t, loadTestObjects(t), snapshot)
+}
+
+// newVerifyFixtureObjs is newVerifyFixtureWith on objects already loaded.
+func newVerifyFixtureObjs(t *testing.T, objs *tlsuprobeObjects, snapshot []secrets.Secret) *verifyFixture {
+	t.Helper()
 	cgroupID := selfCgroupID(t)
 	if err := objs.ProgArray.Put(uint32(1), uint32(objs.BpfXorPath.FD())); err != nil {
 		t.Fatal(err)
