@@ -454,6 +454,40 @@ static void test_chunk_span_walk(void) {
 // helpers.h; FIPS-197 / GCM-spec known answers below)
 // ============================================================================
 
+// Bit-serial GF(2^128) multiply in GHASH's convention (NIST SP 800-38D
+// algorithm 1): the tests' own reference, independent of helpers.h's engine.
+static void gf128_mul(const __u8 x[16], const __u8 y[16], __u8 out[16]) {
+  __u8 z[16] = {0}, v[16];
+  memcpy(v, y, 16);
+  for (int i = 0; i < 128; i++) {
+    if ((x[i / 8] >> (7 - i % 8)) & 1)
+      for (int j = 0; j < 16; j++)
+        z[j] ^= v[j];
+    int lsb = v[15] & 1;
+    for (int j = 15; j > 0; j--)
+      v[j] = (__u8)((v[j] >> 1) | (v[j - 1] << 7));
+    v[0] >>= 1;
+    if (lsb)
+      v[0] ^= 0xe1;
+  }
+  memcpy(out, z, 16);
+}
+
+// H^power by square-and-multiply (power >= 1).
+static void gf128_h_power(const __u8 h[16], __u32 power, __u8 out[16]) {
+  __u8 r[16] = {0x80}, b[16], t[16];
+  memcpy(b, h, 16);
+  for (; power; power >>= 1) {
+    if (power & 1) {
+      gf128_mul(r, b, t);
+      memcpy(r, t, 16);
+    }
+    gf128_mul(b, b, t);
+    memcpy(b, t, 16);
+  }
+  memcpy(out, r, 16);
+}
+
 static void aes128_expand(const __u8 key[16], __u8 rk[176]) {
   static const __u8 rcon[10] = {0x01, 0x02, 0x04, 0x08, 0x10,
                                 0x20, 0x40, 0x80, 0x1b, 0x36};
