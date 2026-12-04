@@ -60,7 +60,12 @@ func TestDataplaneEventsMatchEnum(t *testing.T) {
 			}
 		}
 	}
+	seen := map[string]bool{}
 	for _, e := range dataplaneEvents {
+		if seen[e.name] {
+			t.Errorf("event %q twice (debug_counters' and ledger_counters' names must differ)", e.name)
+		}
+		seen[e.name] = true
 		switch e.class {
 		case eventUnrewritten, eventRefused, eventDropped, eventAudit, eventInfo:
 		default:
@@ -75,8 +80,8 @@ func TestDataplaneEventsMatchEnum(t *testing.T) {
 	if m == nil || len(m[1]) == 0 {
 		t.Fatal("no debug_counters max_entries")
 	}
-	if n, _ := strconv.Atoi(string(m[1])); len(dataplaneEvents) > n {
-		t.Errorf("%d counters, debug_counters holds %d", len(dataplaneEvents), n)
+	if n, _ := strconv.Atoi(string(m[1])); len(debugEvents) > n {
+		t.Errorf("%d counters, debug_counters holds %d", len(debugEvents), n)
 	}
 }
 

@@ -490,7 +490,7 @@ func NewTLSUprobeManager(secretSource secrets.Source, cgroupRoot, egressInterfac
 		dnsRewriteFailed: make(map[string]bool),
 	}
 	mgr.store = newSecretStore(objs.SecretMap, objs.SecretChunks, store.maxLen(), log)
-	mgr.counters = debugCounterMap{objs.DebugCounters}
+	mgr.counters = debugCounterMap{m: objs.DebugCounters, ledger: objs.LedgerCounters}
 	dataplaneMetrics.setSource(mgr.counters)
 	if adopted {
 		// The adopted maps hold the secrets of the previous controller,
@@ -3055,18 +3055,16 @@ func (m *TLSUprobeManager) DumpDebugCounters() {
 	if m.objs.DebugCounters == nil {
 		return
 	}
-	totals, err := dataplaneTotals(debugCounterMap{m.objs.DebugCounters})
+	totals, err := dataplaneTotals(debugCounterMap{m: m.objs.DebugCounters, ledger: m.objs.LedgerCounters})
 	if err != nil {
 		logging.Tracew(m.log, "reading the eBPF debug counters", "error", err)
 		return
 	}
-	for _, name := range debugCounterNames {
-		if total := totals[name]; total > 0 {
-			logging.Tracew(m.log, "eBPF debug counter", "name", name, "count", total)
+	for _, e := range dataplaneEvents {
+		if total := totals[e.name]; total > 0 {
+			logging.Tracew(m.log, "eBPF debug counter", "name", e.name, "count", total)
 		}
 	}
-
-	m.dumpLedgerCounters()
 
 	// BoringSSL H-walk diagnostic capture (last walk + offset scan). Only
 	// filled by KLOAK_DEBUG (BPF_DEBUG=1) builds; AEAD stays 0 otherwise.

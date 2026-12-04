@@ -3,7 +3,8 @@ package ebpf
 // The data plane's event counters as Prometheus metrics.
 //
 // The BPF programs count what they do in debug_counters (bpf/tls_uprobe.c,
-// the DBG_* enum), a per-CPU array, always compiled in: the placeholders
+// the DBG_* enum) and the tc ledger in ledger_counters (bpf/tc_ledger.h,
+// the LDG_* enum), per-CPU arrays, always compiled in: the placeholders
 // they rewrite, and every reason one goes out without its real value. The
 // controller exports them, summed over CPUs, as
 //
@@ -23,6 +24,7 @@ package ebpf
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -42,8 +44,10 @@ const (
 	// to a virtual IP refused. Expected for a misbehaving or misconfigured
 	// workload; a sudden rise is worth a look.
 	eventRefused eventClass = "refused"
-	// eventDropped: a packet or segment the data plane dropped. None does
-	// today. TODO(kloak#383): the tc ledger (phase 2) classes its drops so.
+	// eventDropped: a segment the tc ledger dropped rather than let it out
+	// with a record half patched (TCP sends it again). A few are normal
+	// (another CPU held the connection's ledger); a steady rate slows the
+	// connections it hits.
 	eventDropped eventClass = "dropped"
 	// eventAudit: a rewrite an audit mode let through, which enforce would
 	// have refused (--secret-binding, --sni-check).
@@ -61,11 +65,11 @@ type dataplaneEvent struct {
 	class eventClass
 }
 
-// dataplaneEvents are debug_counters' indexes, in the order of the DBG_*
-// enum in bpf/tls_uprobe.c: entry i is index i. A counter added to the enum
+// debugEvents are debug_counters' indexes, in the order of the DBG_* enum
+// in bpf/tls_uprobe.c: entry i is index i. A counter added to the enum
 // needs its entry here, at its position, with its class:
 // TestDataplaneEventsMatchEnum fails until it has one.
-var dataplaneEvents = []dataplaneEvent{
+var debugEvents = []dataplaneEvent{
 	{"xor_conn_check", eventInfo},
 	{"xor_conn_hit", eventInfo},
 	{"xor_prescan_match", eventInfo},
@@ -121,19 +125,120 @@ var dataplaneEvents = []dataplaneEvent{
 	// tc found the patch's bytes outside its record's application data and
 	// left the record as the TLS library wrote it.
 	{"tc_patch_out_of_record", eventUnrewritten},
+	// The uprobe's whole-placeholder verification against the secret store
+	// (a placeholder whose key matched): its bytes differ from the stored
+	// shadow, a chunk of its generation is missing, the entry has no
+	// generation, or another task on the CPU overwrote the verification. The
+	// placeholder goes out as written.
+	{"xor_verify_mismatch", eventUnrewritten},
+	{"xor_verify_no_chunk", eventUnrewritten},
+	{"xor_verify_gen0", eventUnrewritten},
+	{"xor_verify_busy", eventUnrewritten},
+	// The write confirmed more candidates than the prescan verifies: the
+	// rest go out as written.
+	{"xor_prescan_budget", eventUnrewritten},
+	{"xor_ref_no_inline", eventInfo},
+	// The thread's uprobe state could not be had: the write is not
+	// rewritten.
+	{"xor_chain_unavailable", eventUnrewritten},
+	{"kprobe_send_too_small", eventInfo},
+	{"ledger_publish", eventInfo},
+	// The socket had no cookie, or the publish failed: the write's
+	// placeholders go out as written.
+	{"ledger_no_cookie", eventUnrewritten},
+	{"ledger_membio_dup", eventInfo},
+	{"ledger_publish_fail", eventUnrewritten},
+	{"xor_cont_match", eventInfo},
+	// A placeholder cut at the end of a write whose next write did not
+	// continue it, or not in time: its rest goes out as written.
+	{"xor_cont_mismatch", eventUnrewritten},
+	{"xor_cont_expired", eventUnrewritten},
 }
 
-// debugCounterNames are dataplaneEvents' names, by index.
-var debugCounterNames = func() []string {
-	names := make([]string, len(dataplaneEvents))
-	for i, e := range dataplaneEvents {
+// ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum
+// in bpf/tc_ledger.h, named "ledger_" and the constant without LDG_
+// (TestLedgerCounterNames checks them against the enum).
+var ledgerEvents = []dataplaneEvent{
+	{"ledger_enter", eventInfo},
+	{"ledger_adopted", eventInfo},
+	// A published write tc could not adopt: overwritten before tc saw it,
+	// too old, or malformed. It goes out as written.
+	{"ledger_slot_lost", eventUnrewritten},
+	{"ledger_slot_torn", eventInfo},
+	{"ledger_slot_expired", eventUnrewritten},
+	{"ledger_slot_bad", eventUnrewritten},
+	{"ledger_write_retry", eventInfo},
+	{"ledger_writes_full", eventInfo},
+	// No ledger for the socket (sk_storage memory): its writes go out as
+	// written.
+	{"ledger_create_fail", eventUnrewritten},
+	{"ledger_busy_drop", eventDropped},
+	{"ledger_stale_owner", eventInfo},
+	{"ledger_cookie_reset", eventInfo},
+	{"ledger_hdr_wait_drop", eventDropped},
+	// tc lost a write's record chain (a header not seen in time, not a
+	// valid header, two copies that differ, a record that cannot be the
+	// write's, an unknown TLS version, a write whose records never came): the
+	// rest of the write goes out as written.
+	{"ledger_lost_stall", eventUnrewritten},
+	{"ledger_lost_invalid", eventUnrewritten},
+	{"ledger_lost_conflict", eventUnrewritten},
+	{"ledger_version_unknown", eventUnrewritten},
+	{"ledger_write_expired", eventUnrewritten},
+	{"ledger_lost_misfit", eventUnrewritten},
+	// A memory-BIO write (Node, Bun) whose record tc could not find.
+	{"ledger_membio_no_match", eventUnrewritten},
+	{"ledger_membio_taken", eventInfo},
+	{"ledger_decided", eventInfo},
+	// A record tc refused to patch: a byte it changes had already left, the
+	// GHASH stage refused it, the node's --ledger-bytes or the connection's
+	// window was full, or an earlier piece of its placeholder was refused. Its
+	// placeholders go out as written.
+	{"ledger_refused_late", eventUnrewritten},
+	{"ledger_refused_ghash", eventUnrewritten},
+	{"ledger_refused_full", eventUnrewritten},
+	{"ledger_refused_window", eventUnrewritten},
+	{"ledger_refused_taint", eventUnrewritten},
+	{"ledger_budget_drop", eventDropped},
+	{"ledger_tailcall_fail", eventDropped},
+	{"ledger_resume_lost", eventDropped},
+	{"ledger_patched_range", eventInfo},
+	{"ledger_patched_tag", eventInfo},
+	// A record's delta chunk was gone when a segment of it left (its secret
+	// changed more than the grace period ago): the record is freed.
+	{"ledger_chunk_missing", eventUnrewritten},
+	{"ledger_pull_fail", eventDropped},
+	{"ledger_skb_fail", eventDropped},
+	{"ledger_freed_acked", eventInfo},
+	{"ledger_freed_expired", eventInfo},
+	{"ledger_rec_gone", eventInfo},
+	{"ledger_apply_budget_drop", eventDropped},
+	{"ledger_chain_busy", eventDropped},
+	{"ledger_chain_lost", eventDropped},
+	{"ledger_stale_chain", eventInfo},
+}
+
+// dataplaneEvents are the metric's events: debug_counters' then
+// ledger_counters' (counterSource reads them in that order).
+var dataplaneEvents = append(slices.Clip(debugEvents), ledgerEvents...)
+
+func eventNames(events []dataplaneEvent) []string {
+	names := make([]string, len(events))
+	for i, e := range events {
 		names[i] = e.name
 	}
 	return names
-}()
+}
+
+// debugCounterNames and ledgerCounterNames are the events' names, by
+// index of their map.
+var (
+	debugCounterNames  = eventNames(debugEvents)
+	ledgerCounterNames = eventNames(ledgerEvents)
+)
 
 // counterSource reads the data plane's event counters: one total per
-// dataplaneEvents index, summed over CPUs.
+// dataplaneEvents entry, summed over CPUs.
 type counterSource interface {
 	readCounters() ([]uint64, error)
 }
