@@ -554,6 +554,23 @@ _Static_assert((TLS_MAX_RECORD_LEN + 15) / 16 <= GHASH_MAX_CT_BLOCKS,
 // sentinel stored in tls_conn_state.nonce_len.
 #define TLS_NONCE_UNKNOWN 0xFF
 
+// tls_send_holds_first_record reports whether a tcp_sendmsg of size bytes
+// can hold the first record of a write of write_len plaintext bytes: its
+// header (5), explicit nonce (TLS 1.2: 8) or inner content type (TLS 1.3: 1;
+// the smaller of the two when the version is unknown), tag (16), and at
+// least min(write_len, 64) plaintext bytes (a library may cut its first
+// record short of the write, not this short). A smaller send carries
+// something else the library writes ahead of the record, such as the
+// 27-byte KeyUpdate OpenSSL sends at the start of an SSL_write: the
+// tcp_sendmsg kprobe keeps the write for the next send instead of anchoring
+// it there.
+HELPER_INLINE int tls_send_holds_first_record(__u64 size, __u8 nonce_len,
+                                              __u32 write_len) {
+  __u64 over = nonce_len == 8 ? 8 : 1;
+  __u64 pt = write_len < 64 ? write_len : 64;
+  return size >= 5 + over + 16 + pt;
+}
+
 #define TLS_REC_INVALID 0   // not a record boundary (e.g. continuation bytes)
 #define TLS_REC_SKIPPABLE 1 // plausible CCS / alert / handshake record
 #define TLS_REC_APPDATA 2   // plausible application_data record

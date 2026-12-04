@@ -613,6 +613,29 @@ static void test_tc_record_nonce_anchored_no_fit(void) {
   assert(tc_record_nonce(0, 0, 1, &n) == 1 && n == 8); // unknown: TLS 1.2
 }
 
+static void test_tls_send_holds_first_record(void) {
+  // OpenSSL's KeyUpdate (5 + 4 + 1 + 16 = 26..27 bytes) is never taken for
+  // the first record of a write that holds a placeholder (>= 8 bytes).
+  for (__u32 wl = 8; wl < 200; wl++)
+    for (unsigned nl = 0; nl < 256; nl++)
+      assert(!tls_send_holds_first_record(27, (__u8)nl, wl));
+  // Exact bounds: TLS 1.2, TLS 1.3, unknown (TLS 1.3's, the smaller).
+  assert(tls_send_holds_first_record(5 + 8 + 16 + 40, 8, 40));
+  assert(!tls_send_holds_first_record(5 + 8 + 16 + 39, 8, 40));
+  assert(tls_send_holds_first_record(5 + 1 + 16 + 40, 0, 40));
+  assert(!tls_send_holds_first_record(5 + 1 + 16 + 39, 0, 40));
+  assert(tls_send_holds_first_record(5 + 1 + 16 + 40, TLS_NONCE_UNKNOWN, 40));
+  assert(!tls_send_holds_first_record(5 + 1 + 16 + 39, TLS_NONCE_UNKNOWN, 40));
+  // A long write's first record needs only 64 plaintext bytes.
+  assert(tls_send_holds_first_record(5 + 8 + 16 + 64, 8, 100000));
+  assert(!tls_send_holds_first_record(5 + 8 + 16 + 63, 8, 100000));
+  // The record a write of exactly its length makes always passes.
+  for (__u32 wl = 1; wl <= 16384; wl++) {
+    assert(tls_send_holds_first_record(5 + 8 + wl + 16, 8, wl));
+    assert(tls_send_holds_first_record(5 + wl + 1 + 16, 0, wl));
+  }
+}
+
 static void test_placeholder_tail_fill(void) {
   assert(placeholder_tail_fill(0x5a, 0) == 0x5a); // raw: the whole byte is the placeholder's
   assert(placeholder_tail_fill(0x50, 3) == 0x57);
@@ -2255,6 +2278,7 @@ int main(void) {
   RUN_TEST(test_tc_record_nonce_matched);
   RUN_TEST(test_tc_record_nonce_memory_bio_no_fit);
   RUN_TEST(test_tc_record_nonce_anchored_no_fit);
+  RUN_TEST(test_tls_send_holds_first_record);
   RUN_TEST(test_placeholder_tail_fill);
   RUN_TEST(test_store_chunk_differs);
   RUN_TEST(test_tc_patch_fits_tls12);

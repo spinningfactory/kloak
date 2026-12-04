@@ -35,6 +35,12 @@ type verifyFixture struct {
 
 func newVerifyFixture(t *testing.T, reals ...string) *verifyFixture {
 	t.Helper()
+	return newVerifyFixtureWith(t, shadowSnapshot(t, reals...))
+}
+
+// shadowSnapshot is a secret of each of reals, with its shadow.
+func shadowSnapshot(t *testing.T, reals ...string) []secrets.Secret {
+	t.Helper()
 	gen := secrets.NewShadowGenerator(nil, testLog())
 	var snapshot []secrets.Secret
 	for i, real := range reals {
@@ -46,7 +52,7 @@ func newVerifyFixture(t *testing.T, reals ...string) *verifyFixture {
 		gen.Record(shadow, owner)
 		snapshot = append(snapshot, secrets.Secret{OwnerID: owner, Key: "value", Real: real, Shadow: shadow})
 	}
-	return newVerifyFixtureWith(t, snapshot)
+	return snapshot
 }
 
 // newVerifyFixtureWith is newVerifyFixture with the secrets given, shadows

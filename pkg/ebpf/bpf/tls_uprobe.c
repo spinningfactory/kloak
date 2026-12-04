@@ -350,6 +350,11 @@ enum {
   DBG_XOR_PRESCAN_BUDGET,    // a write confirmed PRESCAN_MAX_CONFIRMED candidates: the prescan stopped
   DBG_XOR_REF_NO_INLINE,     // a verified placeholder is too long for today's inline patch: not patched
   DBG_XOR_CHAIN_UNAVAILABLE, // the thread's uprobe_chain could not be had: the write is not rewritten
+  DBG_KPROBE_SEND_TOO_SMALL, // a tcp_sendmsg can't hold the write's first record: kept for the next one
+  DBG_LEDGER_PUBLISH,        // the kprobe published a write in ledger_inbox
+  DBG_LEDGER_NO_COOKIE,      // the socket had no cookie: the write was not published
+  DBG_LEDGER_MEMBIO_DUP,     // a memory-BIO write already published on this connection: not again
+  DBG_LEDGER_PUBLISH_FAIL,   // the ledger_inbox update failed
   DBG_MAX,
 };
 
@@ -608,7 +613,7 @@ struct {
 } vip_sock SEC(".maps");
 
 // Socket cookie -> host of the fake IP the socket connected to. Written by
-// vip_connect4/6; read at tcp_sendmsg (socket_filter_patches), which decides
+// vip_connect4/6; read at tcp_sendmsg (socket_filter_refs), which decides
 // a host-restricted secret on it. Keyed by cookie, not in vip_sock: a kprobe
 // can't read socket storage, and cookies are never reused. An entry goes
 // when its socket connects anywhere else or closes; a socket whose entry is
@@ -629,7 +634,7 @@ struct {
 // connect hook further up the cgroup tree runs. A CNI's socket load balancer
 // there (Cilium's kube-proxy replacement, on the root cgroup) replaces a
 // Service's ClusterIP with a backend's, so the socket's own destination is
-// the backend. socket_filter_patches checks a secret's IP and port against
+// the backend. socket_filter_refs checks a secret's IP and port against
 // this instead, so that they mean the same with and without socket load
 // balancing: the address the app connected to, as kube-proxy (which DNATs
 // the packets, not the socket) leaves it. Removed when the socket closes;
@@ -776,7 +781,10 @@ struct xor_pending_val {
   __u8  memory_bio;         // 1=memory BIO (Node.js, Bun): the app sends the record later, maybe after other sends
   __u8  h_valid;            // 1 if ghash_h was populated at uprobe time (libcrypto-hook path)
   __u32 plaintext_len;      // SSL_write data length (for TLS version detection in tc)
-  __u64 created_at;         // bpf_ktime_get_ns() — for TTL-based cleanup (memory BIO)
+  __u64 created_at;         // bpf_ktime_get_ns() before the write's store lookups (prescan):
+                            // the TTL of a memory-BIO write, and the ledger's
+                            // (ledger_slot.created_at: a reference's gen stays whole
+                            // for a grace period from when secret_map stopped naming it)
   // GHASH H carried from uprobe to kprobe when the libcrypto cipher-init hook
   // populated evp_h_cache and bpf_h_extract found a hit. h_valid=0 means the
   // process is on STRATEGY_KPROBE_WALK (BoringSSL, statically-linked, or
@@ -829,6 +837,7 @@ struct uprobe_chain {
   __u8  h_fresh;        // 1: bpf_h_extract stored this write's H in tls_conn_state
   __u8  memory_bio;     // 1: the TLS library writes to a memory BIO (see xor_pending_val)
   __u8  _pad;
+  __u64 started_at;        // bpf_ktime_get_ns() before the prescan's first store lookup
   __u32 xor_match_count;   // placeholders the prescan verified (prescan_step)
   __u32 xor_current_match; // index of the next match bpf_xor_path processes
   struct xor_ref xor_matches[XOR_MAX_MATCHES]; // in write_off order, not overlapping
@@ -1221,16 +1230,43 @@ struct tc_pending_val {
   __u64 created_at;         // bpf_ktime_get_ns() at tcp_sendmsg: expires unused (tc_entry_expired)
 };
 
-// Per-CPU scratch of the tcp_sendmsg kprobe (bpf_kprobe_tcp_sendmsg and
-// socket_filter_patches): the tc_pending entry it builds from xor_pending
-// before storing it. Its own, not ghash_work: tc can interrupt the kprobe on
-// the same CPU (see uprobe_chain).
+// Per-CPU scratch of the tcp_sendmsg kprobe (bpf_kprobe_tcp_sendmsg,
+// socket_filter_refs, ledger_publish): what it builds from a write's
+// xor_pending entry before storing it. Its own, not ghash_work: tc can
+// interrupt the kprobe on the same CPU (see uprobe_chain).
+struct kprobe_stage_buf {
+  struct tc_pending_val tc; // today's tc path: the write's inline patches (tc_pending)
+  __u64 write_created_at;   // xor_pending_val.created_at
+  __u32 ref_count;          // refs that may leave on the socket (socket_filter_refs)
+  __u8  memory_bio;         // xor_pending_val.memory_bio
+  __u8  _pad[3];
+  struct xor_ref refs[XOR_MAX_REFS]; // the write's references, then those kept
+  struct ledger_inbox inbox;         // the connection's ledger_inbox entry, as published
+};
+
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
   __uint(max_entries, 1);
   __type(key, __u32);
-  __type(value, struct tc_pending_val);
+  __type(value, struct kprobe_stage_buf);
 } kprobe_stage SEC(".maps");
+
+// The writes waiting for the tc ledger, per connection (ledger_types.h,
+// notes/ledger-design.md "Pending writes"): the tcp_sendmsg kprobe publishes
+// each write that has references, with the H it is encrypted under and its
+// write_seq anchor, in the next of the entry's slots (ledger_publish), and
+// tc adopts them in publication order. The kprobe is the only writer (a TLS
+// library serializes the writes of a connection); tc only reads. Keyed as
+// tc_pending; the socket's cookie in the value tells a new connection
+// behind the same key from the old one. An LRU: an entry evicted under
+// pressure takes its unadopted writes with it (they go out unpatched),
+// and the next publication starts a new epoch.
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 4096);
+  __type(key, struct tc_dest_key);
+  __type(value, struct ledger_inbox);
+} ledger_inbox SEC(".maps");
 
 // The GHASH engine's state for one H (helpers.h, "GHASH engine"): H's 4-bit
 // table and its powers H^(2^i), built once per H and cached per connection
@@ -1831,6 +1867,7 @@ static int prescan_step(__u32 step, void *ctx) {
 // prescan_start resets the prescan's state in the thread's chain and runs it
 // over the write at user_data_ptr.
 static __always_inline void prescan_start(struct uprobe_chain *ch) {
+  ch->started_at = bpf_ktime_get_ns();
   ch->xor_match_count = 0;
   ch->xor_current_match = 0;
   ch->scan_resume = 0;
@@ -2112,7 +2149,7 @@ int bpf_xor_path(void *ctx) {
     ch->pending.chain_type = ch->chain_type;
     ch->pending.plaintext_len = ch->total_data_len;
     ch->pending.memory_bio = ch->memory_bio;
-    ch->pending.created_at = bpf_ktime_get_ns();
+    ch->pending.created_at = ch->started_at;
 
     // For OpenSSL/BoringSSL, if h_extract just populated tls_conn_state
     // (libcrypto-hook path), carry H through xor_pending so the kprobe
@@ -2143,7 +2180,7 @@ int bpf_xor_path(void *ctx) {
   __builtin_memcpy(&ref, &ch->xor_matches[mi & (XOR_MAX_MATCHES - 1)], sizeof(ref));
 
   // The host, IP and port restrictions are checked on the socket the record
-  // leaves on, at tcp_sendmsg (socket_filter_patches). An entry removed
+  // leaves on, at tcp_sendmsg (socket_filter_refs). An entry removed
   // since the prescan is not rewritten.
   if (!bpf_map_lookup_elem(&secret_map, &ref.key))
     goto next;
@@ -2617,24 +2654,26 @@ static __always_inline void sock_dst_addr(struct sock *sk, __u8 *out) {
   ipv4_to_mapped(out, (const __u8 *)&daddr);
 }
 
-// socket_filter_patches drops, from kprobe_stage, the patches
-// whose secret may not leave on `sk`, the socket the patched record will
-// leave on:
+// socket_filter_refs drops, from kprobe_stage, the references whose secret
+// may not leave on `sk`, the socket the write's records will leave on:
 //   - a secret restricted to a hostname that is not the socket's SNI;
 //   - a secret whose host, IP or port restriction the socket does not meet:
 //     the host of the fake IP it connected to (vip_sock_host), and the
 //     address and port it connected to (vip_sock_dst, else its own
 //     destination, sock_dst_addr). bpf_xor_path leaves these restrictions
 //     to this check.
-// Refused patches are removed, not zeroed: patch_count stays exact, and tc
-// would refuse a secret_len 0 patch itself (tc_patch_fits) and count it as
-// out of its record (tc_patch_out_of_record), a refusal that is not one.
-// Returns the number of patches kept.
+// Each reference is checked on its own: the write's others still go. Refused
+// references are removed, not zeroed (ledger_slot.n_refs counts the ones
+// there are), and so are today's inline patches of refused references
+// (patch_count stays exact: tc would refuse a secret_len 0 patch itself,
+// tc_patch_fits, and count it as out of its record, a refusal that is not
+// one). A patch belongs to the reference at its offset: references don't
+// overlap. Returns the number of references kept.
 //
 // Deliberately __noinline: its own stack frame, away from the bridge
 // kprobe's, which is close to the 512-byte limit.
-static __attribute__((noinline)) __u32 socket_filter_patches(__u64 sk_key,
-                                                            __u8 memory_bio) {
+static __attribute__((noinline)) __u32 socket_filter_refs(__u64 sk_key,
+                                                         __u8 memory_bio) {
   __u32 zero = 0;
   __u32 *mode = bpf_map_lookup_elem(&sni_check_mode, &zero);
   __u8 audit = mode && *mode == SNI_CHECK_AUDIT;
@@ -2651,23 +2690,22 @@ static __attribute__((noinline)) __u32 socket_filter_patches(__u64 sk_key,
     dport = dst->port;
   }
 
-  struct tc_pending_val *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
+  struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
   if (!st)
     return 0;
-  __u32 pc = st->patch_count;
-  if (pc > XOR_MAX_PATCHES)
-    pc = XOR_MAX_PATCHES;
+  __u32 rc = st->ref_count;
+  if (rc > XOR_MAX_REFS)
+    rc = XOR_MAX_REFS;
 
   __u32 kept = 0;
-  for (__u32 p = 0; p < XOR_MAX_PATCHES; p++) {
-    if (p >= pc)
+  for (__u32 r = 0; r < XOR_MAX_REFS; r++) {
+    if (r >= rc)
       break;
     st = bpf_map_lookup_elem(&kprobe_stage, &zero);
     if (!st)
       return 0;
     struct secret_key key;
-    __builtin_memcpy(&key, &st->patches[p & (XOR_MAX_PATCHES - 1)].key,
-                     sizeof(key));
+    __builtin_memcpy(&key, &st->refs[r & (XOR_MAX_REFS - 1)].key, sizeof(key));
 
     int keep = 1;
     struct secret_value *val = bpf_map_lookup_elem(&secret_map, &key);
@@ -2687,14 +2725,14 @@ static __attribute__((noinline)) __u32 socket_filter_patches(__u64 sk_key,
       }
     }
     if (keep && val && val->host_len > 0 && val->host_len < MAX_HOST_LEN) {
-      struct sni_state_val *st = bpf_map_lookup_elem(&sni_state, &sk_key);
-      __u32 status = st ? st->status : SNI_STATUS_NONE;
-      if (status == SNI_STATUS_SEEN && !hosts_match(st->sni, val->allowed_host))
+      struct sni_state_val *ss = bpf_map_lookup_elem(&sni_state, &sk_key);
+      __u32 status = ss ? ss->status : SNI_STATUS_NONE;
+      if (status == SNI_STATUS_SEEN && !hosts_match(ss->sni, val->allowed_host))
         status = SNI_STATUS_MISMATCH;
       if (status != SNI_STATUS_SEEN) {
         dbg_inc(audit ? DBG_SNI_AUDIT : DBG_SNI_DENY);
         report_secret_event(&key, audit, SECRET_EVT_SNI, (__u8)status,
-                            memory_bio, st ? st->sni : NULL);
+                            memory_bio, ss ? ss->sni : NULL);
         keep = audit;
       }
     }
@@ -2704,17 +2742,134 @@ static __attribute__((noinline)) __u32 socket_filter_patches(__u64 sk_key,
     st = bpf_map_lookup_elem(&kprobe_stage, &zero);
     if (!st)
       return 0;
-    if (kept != p)
-      st->patches[kept & (XOR_MAX_PATCHES - 1)] =
-          st->patches[p & (XOR_MAX_PATCHES - 1)];
+    if (kept != r)
+      st->refs[kept & (XOR_MAX_REFS - 1)] = st->refs[r & (XOR_MAX_REFS - 1)];
     kept++;
   }
 
   st = bpf_map_lookup_elem(&kprobe_stage, &zero);
   if (!st)
     return 0;
-  st->patch_count = kept;
+  st->ref_count = kept;
+
+  // Today's inline patches: those of the references kept.
+  __u32 pc = st->tc.patch_count;
+  if (pc > XOR_MAX_PATCHES)
+    pc = XOR_MAX_PATCHES;
+  __u32 pkept = 0;
+  for (__u32 p = 0; p < XOR_MAX_PATCHES; p++) {
+    if (p >= pc)
+      break;
+    __u32 off = st->tc.patches[p & (XOR_MAX_PATCHES - 1)].secret_offset;
+    int found = 0;
+    for (__u32 r = 0; r < XOR_MAX_REFS; r++)
+      if (r < kept && st->refs[r].write_off == off)
+        found = 1;
+    if (!found)
+      continue;
+    if (pkept != p)
+      st->tc.patches[pkept & (XOR_MAX_PATCHES - 1)] =
+          st->tc.patches[p & (XOR_MAX_PATCHES - 1)];
+    pkept++;
+  }
+  st->tc.patch_count = pkept;
   return kept;
+}
+
+// ledger_publish publishes the write staged in kprobe_stage (its references
+// kept by socket_filter_refs) in the connection's ledger_inbox entry, with
+// the H of conn_state_scratch (notes/ledger-design.md "Pending writes",
+// producer protocol): a copy of the entry, the write in the next slot
+// (zeroed, filled, its checksum last), the whole entry stored back at once.
+// No atomics: tc reads an entry the update replaces whole, and checks each
+// slot's seq and checksum against a copy torn by an element recycled under
+// it.
+//
+// Deliberately __noinline: its own stack frame (see socket_filter_refs).
+static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
+                                                     __u64 sk_key, __u32 wseq,
+                                                     __u32 tgid) {
+  struct sock *sk = (struct sock *)sk_key;
+  // tc checks the socket's cookie against the entry's (a new connection
+  // behind the same key starts a new one). tc creates every socket's
+  // cookie on its SYN, so a socket has one by its first write.
+  __u64 cookie = BPF_CORE_READ(sk, __sk_common.skc_cookie.counter);
+  if (!cookie) {
+    dbg_inc(DBG_LEDGER_NO_COOKIE);
+    return;
+  }
+
+  __u32 zero = 0;
+  struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
+  struct tls_conn_state *conn = bpf_map_lookup_elem(&conn_state_scratch, &zero);
+  if (!st || !conn)
+    return;
+  struct ledger_inbox *in = &st->inbox;
+  struct ledger_inbox *cur = bpf_map_lookup_elem(&ledger_inbox, tdk);
+  if (cur && cur->cookie == cookie && cur->next_seq != 0) {
+    __builtin_memcpy(in, cur, sizeof(*in));
+  } else {
+    __builtin_memset(in, 0, sizeof(*in));
+    in->epoch = bpf_get_prandom_u32() | 1;
+    in->next_seq = 1;
+    in->cookie = cookie;
+  }
+
+  // A memory-BIO write is published on every connection the process sends
+  // on while it is pending (tc decides it on one: ledger_membio_done), once
+  // per connection. Its id is unique per write of the process: the time of
+  // its store lookups, as the TTLs count from it.
+  __u64 membio_id = 0;
+  if (st->memory_bio) {
+    membio_id = ((__u64)tgid << 32) | (__u32)st->write_created_at;
+    for (__u32 k = 0; k < LEDGER_INBOX_SLOTS; k++) {
+      if (in->slot[k].seq && in->slot[k].membio_id == membio_id) {
+        dbg_inc(DBG_LEDGER_MEMBIO_DUP);
+        return;
+      }
+    }
+  }
+
+  __u64 seq = in->next_seq;
+  struct ledger_slot *sl = &in->slot[seq & (LEDGER_INBOX_SLOTS - 1)];
+  __builtin_memset(sl, 0, sizeof(*sl));
+  sl->seq = seq;
+  sl->created_at = st->write_created_at;
+  sl->membio_id = membio_id;
+  __builtin_memcpy(sl->h, conn->ghash_h, 16);
+  sl->write_seq = wseq;
+  sl->write_len = st->tc.plaintext_len;
+  if (conn->nonce_len == 0) {
+    sl->version = TLS_VERSION_1_3;
+    sl->nonce_len = 0;
+  } else if (conn->nonce_len == 8) {
+    sl->version = TLS_VERSION_1_2;
+    sl->nonce_len = 8;
+  } else {
+    // No TLS-version offset for the library (BoringSSL, Bun): tc infers
+    // the version from a record that is exactly the write.
+    // TODO(kloak#383): read BoringSSL's negotiated version (it lives in
+    // SSL3_STATE, which boringssl_offsets.go has no offset for), so its
+    // multi-record writes are patched too.
+    sl->version = 0;
+    sl->nonce_len = TLS_NONCE_UNKNOWN;
+  }
+  sl->flags = st->memory_bio ? LEDGER_SLOT_MEMBIO : 0;
+  __u32 n = st->ref_count;
+  if (n > XOR_MAX_REFS)
+    n = XOR_MAX_REFS;
+  sl->n_refs = n;
+  for (__u32 r = 0; r < XOR_MAX_REFS; r++)
+    if (r < n)
+      sl->refs[r] = st->refs[r];
+  sl->csum = ledger_slot_csum(sl);
+  in->next_seq = seq + 1;
+
+  if (bpf_map_update_elem(&ledger_inbox, tdk, in, BPF_ANY)) {
+    dbg_inc(DBG_LEDGER_PUBLISH_FAIL);
+    return;
+  }
+  dbg_inc(DBG_LEDGER_PUBLISH);
 }
 
 // -----------------------------------------------------------------------------
@@ -2735,7 +2890,7 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   __u32 tgid = (__u32)(pid_tgid >> 32);
 
   struct xor_pending_val *pending = bpf_map_lookup_elem(&xor_pending, &tgid);
-  if (!pending || pending->patch_count == 0) {
+  if (!pending || pending->ref_count == 0) {
     dbg_inc(DBG_KPROBE_BRIDGE_NO_ENTRY);
     return 0;
   }
@@ -2757,10 +2912,13 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   // Read source port from struct sock (first argument of tcp_sendmsg).
   // tcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
   void *sk;
+  __u64 size = 0;
 #if defined(bpf_target_x86)
   bpf_probe_read_kernel(&sk, sizeof(void *), (char *)ctx + 112); // RDI
+  bpf_probe_read_kernel(&size, sizeof(size), (char *)ctx + 96);  // RDX
 #elif defined(bpf_target_arm64)
   bpf_probe_read_kernel(&sk, sizeof(void *), (char *)ctx + 0);   // X0
+  bpf_probe_read_kernel(&size, sizeof(size), (char *)ctx + 16);  // X2
 #else
   return 0;
 #endif
@@ -2790,11 +2948,11 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   __u32 plaintext_len = pending->plaintext_len;
   __u8 chain = pending->chain_type;
 
-  // Filter the patches first: a write none of whose patches may leave on
-  // this socket must not reach the H extraction below, which stores the
-  // connection's H in tls_conn_state for the next writes with this ssl_ptr
-  // (an SSL object reused by a later connection would inherit it).
-  struct tc_pending_val *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
+  // Filter the references first: a write none of whose references may
+  // leave on this socket must not reach the H extraction below, which stores
+  // the connection's H in tls_conn_state for the next writes with this
+  // ssl_ptr (an SSL object reused by a later connection would inherit it).
+  struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
   if (!st) return 0;
 
   pending = bpf_map_lookup_elem(&xor_pending, &tgid);
@@ -2809,22 +2967,30 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
 
   __u8 is_membio = pending->memory_bio;
 
-  __builtin_memset(st, 0, sizeof(*st));
-  st->tgid = tgid;
-  st->ssl_ptr = ssl_ptr;
-  st->active = 1;
-  st->plaintext_len = plaintext_len;
-  st->patch_count = pending->patch_count;
-  if (st->patch_count > XOR_MAX_PATCHES)
-    st->patch_count = XOR_MAX_PATCHES;
-  for (__u32 p = 0; p < XOR_MAX_PATCHES && p < st->patch_count; p++)
-    st->patches[p] = pending->patches[p];
+  // The inbox is not reset here: it is copied over in ledger_publish.
+  __builtin_memset(&st->tc, 0, sizeof(st->tc));
+  st->tc.tgid = tgid;
+  st->tc.ssl_ptr = ssl_ptr;
+  st->tc.active = 1;
+  st->tc.plaintext_len = plaintext_len;
+  st->tc.patch_count = pending->patch_count;
+  if (st->tc.patch_count > XOR_MAX_PATCHES)
+    st->tc.patch_count = XOR_MAX_PATCHES;
+  for (__u32 p = 0; p < XOR_MAX_PATCHES && p < st->tc.patch_count; p++)
+    st->tc.patches[p] = pending->patches[p];
+  st->write_created_at = pending->created_at;
+  st->memory_bio = is_membio;
+  st->ref_count = pending->ref_count;
+  if (st->ref_count > XOR_MAX_REFS)
+    st->ref_count = XOR_MAX_REFS;
+  for (__u32 r = 0; r < XOR_MAX_REFS; r++)
+    st->refs[r] = pending->refs[r];
 
-  // SNI and host / IP / port check: keep only patches
-  // whose secret may leave on this socket. xor_pending itself is untouched,
-  // so a memory-BIO write refused on another connection's tcp_sendmsg is
-  // still bridged on its own.
-  if (socket_filter_patches((__u64)sk, is_membio) == 0) {
+  // SNI and host / IP / port check: keep only the references (and their
+  // patches) whose secret may leave on this socket. xor_pending itself is
+  // untouched, so a memory-BIO write refused on another connection's
+  // tcp_sendmsg is still bridged on its own.
+  if (socket_filter_refs((__u64)sk, is_membio) == 0) {
     if (!is_membio)
       bpf_map_delete_elem(&xor_pending, &tgid);
     return 0;
@@ -3045,6 +3211,14 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   }
 
 h_ready:;
+  // A send too small for the write's first record carries something the
+  // library writes ahead of it (OpenSSL's KeyUpdate): the write is left
+  // for the next send, which carries its record.
+  if (!tls_send_holds_first_record(size, new_conn->nonce_len, plaintext_len)) {
+    dbg_inc(DBG_KPROBE_SEND_TOO_SMALL);
+    return 0;
+  }
+
   // H extraction succeeded — store connection state (only if H changed).
   struct tls_conn_key ck = {};
   ck.tgid = tgid;
@@ -3064,11 +3238,19 @@ h_ready:;
   // segment that carries the TLS data (SSL_write and writev are decoupled).
   // Disable seq check so tc_egress matches by TLS header + record validation.
   // For socket BIO apps: write_seq is always correct (synchronous call chain).
-  st->write_seq = is_membio ? 0 : wseq;
-  st->created_at = bpf_ktime_get_ns();
+  st->tc.write_seq = is_membio ? 0 : wseq;
+  st->tc.created_at = bpf_ktime_get_ns();
 
-  bpf_map_update_elem(&tc_pending, &tdk, st, BPF_ANY);
-  dbg_inc(DBG_KPROBE_BRIDGE);
+  // Today's tc path, for the references of at most SECRET_MAX_LEN bytes.
+  // TODO(kloak#383): goes with that path (the ledger patches them all).
+  if (st->tc.patch_count > 0) {
+    bpf_map_update_elem(&tc_pending, &tdk, &st->tc, BPF_ANY);
+    dbg_inc(DBG_KPROBE_BRIDGE);
+  }
+
+  // The tc ledger's: every reference, H of this write, write_seq anchor (a
+  // memory-BIO write's is a candidate: tc matches its record by framing).
+  ledger_publish(&tdk, (__u64)sk, wseq, tgid);
 #ifdef KLOAK_DEBUG
   bpf_printk("kloak [2-KPROBE] sport=%u cg=%x membio=%u", src_port_h, (__u32)tdk.cgroup_id, is_membio);
 #endif
@@ -3908,7 +4090,7 @@ int tc_ghash_update(struct __sk_buff *skb) {
 // Host attribution is the socket's: vip_connect4/6 record, per socket
 // cookie, the host of the fake IP it connected to (vip_sock_host), and the
 // tcp_sendmsg kprobe checks a secret's host, IP and port against the socket
-// the record leaves on (socket_filter_patches).
+// the record leaves on (socket_filter_refs).
 // A connection that did not go through a fake IP (a hardcoded or
 // unrewritten address) gets no host-restricted secret. The socket and the
 // packets carry the real address, which the tcp_sendmsg kprobe and
