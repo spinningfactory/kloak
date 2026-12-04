@@ -109,6 +109,16 @@ controller:
     # node's data plane again when the controller restarts, instead of
     # adopting the one it left (see persist).
     secretStoreBytes: 16Mi
+    # Kernel memory the node's tc ledger may take for the TLS records it
+    # patched, kept until the server acknowledges them so that their
+    # retransmissions are patched too (a Kubernetes quantity), from 1Mi to
+    # 1Gi. A record takes about 256 bytes while in flight: the default holds
+    # 65,536, some 1,000 writes of a 1 MiB secret at once. A record that
+    # finds it full is not patched (its placeholders go out unchanged). It
+    # is allocated as records are patched, and charged to the controller.
+    # Changing it loads the node's data plane again when the controller
+    # restarts, instead of adopting the one it left (see persist).
+    ledgerBytes: 16Mi
   cgroupPath: /host/sys/fs/cgroup
   # NRI (Node Resource Interface) hook into the container runtime:
   # containerd 2.0+ and CRI-O 1.30+ serve it by default.

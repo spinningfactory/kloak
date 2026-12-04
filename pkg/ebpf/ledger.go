@@ -23,20 +23,26 @@ var ledgerCounterNames = []string{
 	"ledger_write_retry", "ledger_writes_full", "ledger_create_fail",
 	"ledger_busy_drop", "ledger_stale_owner", "ledger_cookie_reset",
 	"ledger_hdr_wait_drop", "ledger_lost_stall", "ledger_lost_invalid", "ledger_lost_conflict",
-	"ledger_version_unknown", "ledger_write_expired", "ledger_write_overshoot",
+	"ledger_version_unknown", "ledger_write_expired", "ledger_lost_misfit",
 	"ledger_membio_no_match", "ledger_membio_taken",
 	"ledger_decided", "ledger_refused_late", "ledger_refused_ghash", "ledger_refused_full",
-	"ledger_refused_taint", "ledger_budget_drop",
+	"ledger_refused_window", "ledger_refused_taint", "ledger_budget_drop",
 	"ledger_tailcall_fail", "ledger_resume_lost",
 	"ledger_patched_range", "ledger_patched_tag",
 	"ledger_chunk_missing", "ledger_pull_fail", "ledger_skb_fail",
-	"ledger_freed_acked", "ledger_freed_expired",
+	"ledger_freed_acked", "ledger_freed_expired", "ledger_rec_gone", "ledger_apply_budget_drop",
 }
 
-// ledgerIdleSweep is LEDGER_IDLE_SWEEP_NS: a ledger_conns entry no segment
-// used for that long is deleted by the lifecycle sweep. tc never deletes one
-// (ledger_types.h): no BPF program can still hold a pointer to it by then.
+// ledgerIdleSweep is LEDGER_IDLE_SWEEP_NS: a ledger_conns entry (tests only:
+// the controller's ledgers are in ledger_sk, freed with their sockets) no
+// segment used for that long is deleted by the lifecycle sweep.
 const ledgerIdleSweep = 60_000_000_000
+
+// ledgerRecSweepGrace is LEDGER_REC_SWEEP_GRACE_NS: a ledger_recs entry
+// that long past its expiry is deleted by the lifecycle sweep (a closed
+// socket's: a live ledger frees its own). tc never uses a record past its
+// expiry, so no BPF program can still hold a pointer to it by then.
+const ledgerRecSweepGrace = 10_000_000_000
 
 // dumpLedgerCounters logs the non-zero ledger counters.
 func (m *TLSUprobeManager) dumpLedgerCounters() {
@@ -60,19 +66,23 @@ func (m *TLSUprobeManager) dumpLedgerCounters() {
 
 // sweepLedgerConns deletes the ledger_conns entries idle for longer than
 // ledgerIdleSweep at monotonic time now (bpf_ktime_get_ns's clock), and
-// returns how many it deleted.
+// returns how many it deleted. Each is looked up again right before its
+// delete, and kept if a segment used it since the iteration saw it.
 func sweepLedgerConns(conns *ebpf.Map, now uint64) (int, error) {
 	if conns == nil {
 		return 0, nil
 	}
+	idle := func(v *tlsuprobeLedgerConn) bool {
+		return v.LastUsed != 0 && now > v.LastUsed && now-v.LastUsed > ledgerIdleSweep
+	}
 	var (
-		key   tlsuprobeTcDestKey
+		key   tlsuprobeLedgerKey
 		val   tlsuprobeLedgerConn
-		stale []tlsuprobeTcDestKey
+		stale []tlsuprobeLedgerKey
 	)
 	it := conns.Iterate()
 	for it.Next(&key, &val) {
-		if val.LastUsed != 0 && now > val.LastUsed && now-val.LastUsed > ledgerIdleSweep {
+		if idle(&val) {
 			stale = append(stale, key)
 		}
 	}
@@ -82,7 +92,44 @@ func sweepLedgerConns(conns *ebpf.Map, now uint64) (int, error) {
 	n := 0
 	var errs []error
 	for i := range stale {
+		if err := conns.Lookup(&stale[i], &val); err != nil || !idle(&val) {
+			continue
+		}
 		if err := conns.Delete(&stale[i]); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			errs = append(errs, err)
+			continue
+		}
+		n++
+	}
+	return n, errors.Join(errs...)
+}
+
+// sweepLedgerRecs deletes the ledger_recs entries more than
+// ledgerRecSweepGrace past their expiry at monotonic time now, and returns
+// how many it deleted: those of sockets that closed (or whose ledger
+// started over) before their records were acknowledged.
+func sweepLedgerRecs(recs *ebpf.Map, now uint64) (int, error) {
+	if recs == nil {
+		return 0, nil
+	}
+	var (
+		key   tlsuprobeLedgerRecKey
+		val   tlsuprobeLedgerRec
+		stale []tlsuprobeLedgerRecKey
+	)
+	it := recs.Iterate()
+	for it.Next(&key, &val) {
+		if now > val.ExpiresAt && now-val.ExpiresAt > ledgerRecSweepGrace {
+			stale = append(stale, key)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return 0, fmt.Errorf("iterating ledger_recs: %w", err)
+	}
+	n := 0
+	var errs []error
+	for i := range stale {
+		if err := recs.Delete(&stale[i]); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			errs = append(errs, err)
 			continue
 		}

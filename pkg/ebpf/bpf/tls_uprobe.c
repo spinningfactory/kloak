@@ -3421,6 +3421,7 @@ int tc_egress_patch(struct __sk_buff *skb) {
 
   // Save header fields to locals before helper calls invalidate direct pointers.
   __u16 sport = tcp->source;
+  __u16 dport = tcp->dest;
   __u32 pkt_seq = __bpf_ntohl(tcp->seq);
   __u8 syn = tcp->syn;
 
@@ -3437,8 +3438,8 @@ int tc_egress_patch(struct __sk_buff *skb) {
     bpf_get_socket_cookie(skb);
   // The tc ledger takes the connections the kprobe published writes for (or
   // that have ledger state); the others keep the single-record path below.
-  if (!syn && payload_len != 0 && ledger_claims(&key))
-    return ledger_enter(skb, &key, payload_off, pkt_seq, payload_len);
+  if (!syn && payload_len != 0 && ledger_claims(skb, &key, dport))
+    return ledger_enter(skb, &key, dport, payload_off, pkt_seq, payload_len);
 
   // --- Deferred tag patching for multi-segment TLS records ---
   // When a TLS record spans multiple TCP segments, the ciphertext is patched
