@@ -196,34 +196,26 @@ struct {
   __type(value, __u32);
 } secret_binding_mode SEC(".maps");
 
-// Per-CPU array used as scratch space for reading and scanning data.
-struct scratch_buf {
-  __u64 user_data_ptr;
-  __u64 ssl_ptr;        // SSL* or Go *tls.Conn pointer; used by XOR path tail call
-  __u32 read_len;       // bytes read into data[] (max 256, for host parsing)
-  __u32 total_data_len; // full TLS write length (for bpf_loop scanning)
-  __u8  chain_type;     // 0=OpenSSL/BoringSSL, CHAIN_GO_TLS=Go crypto/tls
-  __u8  h_fresh;        // 1: bpf_h_extract stored this write's H in tls_conn_state
-  __u8  memory_bio;     // 1: the TLS library writes to a memory BIO (see xor_pending_val)
-  // Multiple secret matches per SSL_write (up to 4).
-  // xor_path processes one match per invocation and tail-calls back to itself.
-  #define XOR_MAX_MATCHES 4
-  __u32 xor_match_count;   // placeholders the pre-scan verified (prescan_step)
-  __u32 xor_current_match; // index of the next match to process
-  struct xor_ref xor_matches[XOR_MAX_MATCHES]; // in write_off order
-  // prescan_step's state: in the map value, not in its bpf_loop ctx (see
-  // struct verify_buf).
-  __u32 scan_resume;    // write offset the next scan step starts at
-  __u32 scan_cand;      // write offset of the candidate the next step verifies
-  __u32 scan_confirmed; // candidates confirmed in secret_map (PRESCAN_MAX_CONFIRMED)
-  __u8  scan_pending;   // 1: the next step verifies scan_cand
-  __u8  _scan_pad[3];
-  struct secret_key scan_key; // scan_cand's key
-  char data[MAX_DATA_SIZE];
-};
+// Placeholders matched per write (SSL_write or Go Write). bpf_xor_path
+// processes one match per invocation and tail-calls back to itself.
+#define XOR_MAX_MATCHES 4
 
 _Static_assert(XOR_MAX_REFS == XOR_MAX_MATCHES,
                "every verified match of a write is one of its references");
+
+// Per-CPU buffer the prescan reads the write into, one step at a time
+// (prescan_step). Used within one program run only, which may be preempted
+// (a uprobe program runs migrate-disabled, not preempt-disabled): another
+// task's uprobe can then read its own write into it. That only changes the
+// candidates the step sees: a candidate is verified against the store from
+// the write itself (placeholder_verify), so another task's bytes can't make
+// one pass, and a candidate they hide stays unrewritten (fail closed). The
+// state of the chain of programs is per thread (uprobe_chain).
+struct scratch_buf {
+  __u32 read_len;       // bytes the entry uprobe read into data[] (debug traces)
+  __u32 _pad;
+  char data[MAX_DATA_SIZE];
+};
 
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -357,6 +349,7 @@ enum {
   DBG_XOR_VERIFY_BUSY,       // the verification was overwritten by another task on the CPU: skipped
   DBG_XOR_PRESCAN_BUDGET,    // a write confirmed PRESCAN_MAX_CONFIRMED candidates: the prescan stopped
   DBG_XOR_REF_NO_INLINE,     // a verified placeholder is too long for today's inline patch: not patched
+  DBG_XOR_CHAIN_UNAVAILABLE, // the thread's uprobe_chain could not be had: the write is not rewritten
   DBG_MAX,
 };
 
@@ -813,35 +806,60 @@ struct {
   __type(value, struct xor_pending_val);
 } xor_pending SEC(".maps");
 
-// Per-CPU scratch of the uprobe tail-call chain (bpf_xor_path): the write's
-// references and patches as they accumulate, one match per tail call, until
-// they are committed to xor_pending.
+// The state of one write's chain of uprobe programs (entry uprobe ->
+// bpf_h_extract -> bpf_xor_path, once per match): the write, its verified
+// matches, the prescan's walk, and the xor_pending entry it builds until it
+// is committed.
 //
-// Each context has its own scratch: this one for the uprobes, kprobe_stage
-// for the tcp_sendmsg kprobe, ghash_scratch for tc. tc runs in softirq,
-// which can interrupt a uprobe or kprobe program on the same CPU (on the
-// return from a hardware interrupt), and on a preemptible kernel the uprobe
-// chain can be preempted (uprobe programs run with migration disabled, not
-// preemption: bpf_prog_run_array_uprobe) by a task whose tcp_sendmsg kprobe
-// then runs on the same CPU. A scratch shared with either would have its
-// staged patches overwritten between two tail calls, or between the delta's
-// read and its store, and commit another connection's patches as this
-// write's.
-//
-// TODO(kloak#383): a preempted uprobe chain can still be overwritten by
-// another task's uprobe chain on the same CPU (here and in scratch). Keep the
-// chain's state per thread instead of per CPU (phase 1, once it is a few
-// fixed-size references).
-struct uprobe_stage_buf {
+// Per thread (task local storage, freed with the thread), not per CPU: a
+// uprobe program runs migrate-disabled but preemptible (bpf_prog_run_array_uprobe),
+// so a thread preempted between two programs of its chain, or in one, could
+// find another thread's chain state in a per-CPU map when it resumes on the
+// same CPU, and commit that thread's references (offsets, deltas, a binding
+// checked in the other pod) as its own write's (TestUprobeChainPerThread).
+// The per-CPU maps the uprobes still use (scratch, verify_scratch) are read
+// buffers used within one program run, whose overwriting fails closed.
+// Each context has its own maps: kprobe_stage for the tcp_sendmsg kprobe,
+// ghash_scratch for tc (softirq, which can interrupt either).
+struct uprobe_chain {
+  __u64 user_data_ptr;  // the write's buffer
+  __u64 ssl_ptr;        // SSL* or Go *tls.Conn: the connection, for H and tls_conn_state
+  __u32 total_data_len; // the write's length
+  __u8  chain_type;     // 0=OpenSSL/BoringSSL, CHAIN_GO_TLS=Go crypto/tls
+  __u8  h_fresh;        // 1: bpf_h_extract stored this write's H in tls_conn_state
+  __u8  memory_bio;     // 1: the TLS library writes to a memory BIO (see xor_pending_val)
+  __u8  _pad;
+  __u32 xor_match_count;   // placeholders the prescan verified (prescan_step)
+  __u32 xor_current_match; // index of the next match bpf_xor_path processes
+  struct xor_ref xor_matches[XOR_MAX_MATCHES]; // in write_off order, not overlapping
+  // prescan_step's walk: in a map value, not in its bpf_loop ctx (see
+  // struct verify_buf).
+  __u32 scan_resume;    // write offset the next scan step starts at
+  __u32 scan_cand;      // write offset of the candidate the next step verifies
+  __u32 scan_confirmed; // candidates confirmed in secret_map (PRESCAN_MAX_CONFIRMED)
+  __u8  scan_pending;   // 1: the next step verifies scan_cand
+  __u8  _scan_pad[3];
+  struct secret_key scan_key; // scan_cand's key
+  __u32 _pad2;
+  // The xor_pending entry being built (bpf_xor_path), committed whole.
   struct xor_pending_val pending;
 };
 
 struct {
-  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-  __uint(max_entries, 1);
-  __type(key, __u32);
-  __type(value, struct uprobe_stage_buf);
-} uprobe_stage SEC(".maps");
+  __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __type(key, int);
+  __type(value, struct uprobe_chain);
+} uprobe_chain SEC(".maps");
+
+// uprobe_chain_get returns this thread's chain state; with
+// BPF_LOCAL_STORAGE_GET_F_CREATE (the entry uprobes), a zeroed one if it has
+// none yet. NULL when it can't be allocated, or when another program on
+// this CPU is in a task storage helper: the write is then not rewritten.
+static __always_inline struct uprobe_chain *uprobe_chain_get(__u64 flags) {
+  return bpf_task_storage_get(&uprobe_chain, bpf_get_current_task_btf(), 0,
+                              flags);
+}
 
 // Userspace-configured struct offsets for extracting TLS key material.
 // Populated once per library at uprobe attach time after the controller
@@ -1206,7 +1224,7 @@ struct tc_pending_val {
 // Per-CPU scratch of the tcp_sendmsg kprobe (bpf_kprobe_tcp_sendmsg and
 // socket_filter_patches): the tc_pending entry it builds from xor_pending
 // before storing it. Its own, not ghash_work: tc can interrupt the kprobe on
-// the same CPU (see uprobe_stage).
+// the same CPU (see uprobe_chain).
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
   __uint(max_entries, 1);
@@ -1217,7 +1235,7 @@ struct {
 // tc's per-CPU scratch (tc_egress_patch, tc_ghash_update and their bpf_loop
 // callbacks): the large structs and buffers that would otherwise exceed the
 // 512-byte BPF stack limit, and the GF(2^128) state. tc only: see
-// uprobe_stage.
+// uprobe_chain.
 struct ghash_work {
   // The matched tc_pending entry's patches (only patch_count and patches
   // are used).
@@ -1677,7 +1695,7 @@ struct prescan_ctx {
 };
 
 // prescan_verify_cand verifies the candidate the last scan step confirmed
-// (scratch.scan_cand) and, verified, gives it a slot. The scan resumes after
+// (uprobe_chain.scan_cand) and, verified, gives it a slot. The scan resumes after
 // a candidate that does not verify, and after the end of one that does: a
 // key inside a verified placeholder (another secret's, in a shadow minted
 // before the generator avoided them), or straddling its end with the text
@@ -1685,14 +1703,13 @@ struct prescan_ctx {
 // and the references of a write must not overlap (struct ledger_slot). A key
 // inside a placeholder that does not verify is still tried.
 static __always_inline void prescan_verify_cand(struct prescan_ctx *pctx) {
-  __u32 zero = 0;
-  struct scratch_buf *sd = bpf_map_lookup_elem(&scratch, &zero);
-  if (!sd)
+  struct uprobe_chain *ch = uprobe_chain_get(0);
+  if (!ch)
     return;
-  __u32 pos = sd->scan_cand;
+  __u32 pos = ch->scan_cand;
   struct secret_key key;
-  __builtin_memcpy(&key, &sd->scan_key, sizeof(key));
-  sd->scan_resume = pos + 1;
+  __builtin_memcpy(&key, &ch->scan_key, sizeof(key));
+  ch->scan_resume = pos + 1;
 
   struct secret_value *val = bpf_map_lookup_elem(&secret_map, &key);
   if (!val || val->len == 0)
@@ -1723,37 +1740,40 @@ static __always_inline void prescan_verify_cand(struct prescan_ctx *pctx) {
     return;
   }
 
-  sd = bpf_map_lookup_elem(&scratch, &zero);
-  if (!sd)
+  ch = uprobe_chain_get(0);
+  if (!ch)
     return;
-  __u32 idx = sd->xor_match_count;
+  __u32 idx = ch->xor_match_count;
   if (idx >= XOR_MAX_MATCHES)
     return;
-  struct xor_ref *ref = &sd->xor_matches[idx & (XOR_MAX_MATCHES - 1)];
+  struct xor_ref *ref = &ch->xor_matches[idx & (XOR_MAX_MATCHES - 1)];
   __builtin_memcpy(&ref->key, &key, sizeof(key));
   ref->gen = gen;
   ref->write_off = pos;
   ref->delta_off = 0;
   ref->len = len;
-  sd->xor_match_count = idx + 1;
-  sd->scan_resume = pos + len;
+  ch->xor_match_count = idx + 1;
+  ch->scan_resume = pos + len;
   dbg_inc(DBG_XOR_PRESCAN_MATCH);
 }
 
 static int prescan_step(__u32 step, void *ctx) {
   struct prescan_ctx *pctx = (struct prescan_ctx *)ctx;
-  __u32 zero = 0;
-  struct scratch_buf *sd = bpf_map_lookup_elem(&scratch, &zero);
-  if (!sd || sd->xor_match_count >= XOR_MAX_MATCHES)
+  struct uprobe_chain *ch = uprobe_chain_get(0);
+  if (!ch || ch->xor_match_count >= XOR_MAX_MATCHES)
     return 1; // all slots taken: stop scanning
 
-  if (sd->scan_pending) {
-    sd->scan_pending = 0;
+  if (ch->scan_pending) {
+    ch->scan_pending = 0;
     prescan_verify_cand(pctx);
     return 0;
   }
 
-  __u32 offset = sd->scan_resume;
+  __u32 offset = ch->scan_resume;
+  __u32 zero = 0;
+  struct scratch_buf *sd = bpf_map_lookup_elem(&scratch, &zero);
+  if (!sd)
+    return 1;
   if ((__u64)offset + SECRET_KEY_LEN > pctx->total_len)
     return 1; // no key fits in the rest of the write
   __u32 read_len = pctx->total_len - offset;
@@ -1773,36 +1793,36 @@ static int prescan_step(__u32 step, void *ctx) {
       dbg_inc(DBG_XOR_PRESCAN_UNCONFIRMED);
       continue;
     }
-    sd->scan_cand = offset + i;
-    __builtin_memcpy(sd->scan_key.prefix, &sd->data[i], SECRET_KEY_LEN);
-    sd->scan_pending = 1;
+    ch->scan_cand = offset + i;
+    __builtin_memcpy(ch->scan_key.prefix, &sd->data[i], SECRET_KEY_LEN);
+    ch->scan_pending = 1;
     break;
   }
 
-  if (sd->scan_pending) {
-    if (sd->scan_confirmed >= PRESCAN_MAX_CONFIRMED) {
+  if (ch->scan_pending) {
+    if (ch->scan_confirmed >= PRESCAN_MAX_CONFIRMED) {
       dbg_inc(DBG_XOR_PRESCAN_BUDGET);
       return 1;
     }
-    sd->scan_confirmed++;
+    ch->scan_confirmed++;
     return 0;
   }
-  sd->scan_resume = offset + scan_len;
+  ch->scan_resume = offset + scan_len;
   return 0;
 }
 
-// prescan_start resets the prescan's state in scratch and runs it over the
-// write at user_data_ptr.
-static __always_inline void prescan_start(struct scratch_buf *sd) {
-  sd->xor_match_count = 0;
-  sd->xor_current_match = 0;
-  sd->scan_resume = 0;
-  sd->scan_cand = 0;
-  sd->scan_confirmed = 0;
-  sd->scan_pending = 0;
+// prescan_start resets the prescan's state in the thread's chain and runs it
+// over the write at user_data_ptr.
+static __always_inline void prescan_start(struct uprobe_chain *ch) {
+  ch->xor_match_count = 0;
+  ch->xor_current_match = 0;
+  ch->scan_resume = 0;
+  ch->scan_cand = 0;
+  ch->scan_confirmed = 0;
+  ch->scan_pending = 0;
   struct prescan_ctx pctx = {
-      .user_data_ptr = sd->user_data_ptr,
-      .total_len = sd->total_data_len,
+      .user_data_ptr = ch->user_data_ptr,
+      .total_len = ch->total_data_len,
   };
   bpf_loop(PRESCAN_STEPS(pctx.total_len), prescan_step, &pctx, 0);
 }
@@ -1925,12 +1945,11 @@ int bpf_uretprobe_evp_cipher_init(void *ctx) {
 
 SEC("uprobe/h_extract")
 int bpf_h_extract(void *ctx) {
-  __u32 zero = 0;
-  struct scratch_buf *sd = bpf_map_lookup_elem(&scratch, &zero);
-  if (!sd)
+  struct uprobe_chain *ch = uprobe_chain_get(0);
+  if (!ch)
     return 0;
 
-  __u64 ssl_ptr = sd->ssl_ptr;
+  __u64 ssl_ptr = ch->ssl_ptr;
   if (!ssl_ptr)
     return 0;
 
@@ -2049,37 +2068,34 @@ int bpf_h_extract(void *ctx) {
   // CACHE_HIT / LIVE_WALK already counted above per H source.
   dbg_inc(DBG_XOR_CONN_HIT);
 
-  sd = bpf_map_lookup_elem(&scratch, &zero);
-  if (!sd)
+  ch = uprobe_chain_get(0);
+  if (!ch)
     return 0;
-  sd->h_fresh = 1;
+  ch->h_fresh = 1;
   bpf_tail_call(ctx, &prog_array, 1);
   return 0;
 }
 
 SEC("uprobe/xor_path")
 int bpf_xor_path(void *ctx) {
-  __u32 zero = 0;
-  struct scratch_buf *sd = bpf_map_lookup_elem(&scratch, &zero);
-  if (!sd)
+  struct uprobe_chain *ch = uprobe_chain_get(0);
+  if (!ch)
     return 0;
 
-  __u32 mi = sd->xor_current_match;
-  if (mi >= sd->xor_match_count || mi >= XOR_MAX_MATCHES)
+  __u32 mi = ch->xor_current_match;
+  if (mi >= ch->xor_match_count || mi >= XOR_MAX_MATCHES)
     return 0; // No matches to process — bail without touching a stale staged entry.
 
   // Initialize the staged xor_pending entry on first invocation.
   if (mi == 0) {
-    struct uprobe_stage_buf *si = bpf_map_lookup_elem(&uprobe_stage, &zero);
-    if (!si) return 0;
-    __builtin_memset(&si->pending, 0, sizeof(si->pending));
-    si->pending.ssl_ptr = sd->ssl_ptr;
-    si->pending.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
-    si->pending.active = 1;
-    si->pending.chain_type = sd->chain_type;
-    si->pending.plaintext_len = sd->total_data_len;
-    si->pending.memory_bio = sd->memory_bio;
-    si->pending.created_at = bpf_ktime_get_ns();
+    __builtin_memset(&ch->pending, 0, sizeof(ch->pending));
+    ch->pending.ssl_ptr = ch->ssl_ptr;
+    ch->pending.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    ch->pending.active = 1;
+    ch->pending.chain_type = ch->chain_type;
+    ch->pending.plaintext_len = ch->total_data_len;
+    ch->pending.memory_bio = ch->memory_bio;
+    ch->pending.created_at = bpf_ktime_get_ns();
 
     // For OpenSSL/BoringSSL, if h_extract just populated tls_conn_state
     // (libcrypto-hook path), carry H through xor_pending so the kprobe
@@ -2088,16 +2104,16 @@ int bpf_xor_path(void *ctx) {
     // may belong to an earlier connection, whose SSL object this one reuses
     // (same ssl_ptr, another key). Go's H derivation is shaped differently
     // and stays in the kprobe.
-    if (sd->chain_type != CHAIN_GO_TLS && sd->h_fresh) {
+    if (ch->chain_type != CHAIN_GO_TLS && ch->h_fresh) {
       struct tls_conn_key ck = {};
-      ck.tgid = si->pending.tgid;
-      ck.ssl_ptr = sd->ssl_ptr;
+      ck.tgid = ch->pending.tgid;
+      ck.ssl_ptr = ch->ssl_ptr;
       struct tls_conn_state *conn = bpf_map_lookup_elem(&tls_conn_state, &ck);
       if (conn && conn->cipher_type == KLOAK_CIPHER_AES_GCM) {
-        __builtin_memcpy(si->pending.ghash_h, conn->ghash_h, 16);
-        si->pending.cipher_type = conn->cipher_type;
-        si->pending.nonce_len = conn->nonce_len;
-        si->pending.h_valid = 1;
+        __builtin_memcpy(ch->pending.ghash_h, conn->ghash_h, 16);
+        ch->pending.cipher_type = conn->cipher_type;
+        ch->pending.nonce_len = conn->nonce_len;
+        ch->pending.h_valid = 1;
       }
     }
   }
@@ -2107,7 +2123,7 @@ int bpf_xor_path(void *ctx) {
   // The current match: a placeholder the prescan verified against the
   // store (prescan_verify_cand). Fixed index via bitmask for the verifier.
   struct xor_ref ref;
-  __builtin_memcpy(&ref, &sd->xor_matches[mi & (XOR_MAX_MATCHES - 1)], sizeof(ref));
+  __builtin_memcpy(&ref, &ch->xor_matches[mi & (XOR_MAX_MATCHES - 1)], sizeof(ref));
 
   // The host, IP and port restrictions are checked on the socket the record
   // leaves on, at tcp_sendmsg (socket_filter_patches). An entry removed
@@ -2122,13 +2138,13 @@ int bpf_xor_path(void *ctx) {
 
   dbg_inc(DBG_XOR_SECRET_FOUND);
 
-  struct uprobe_stage_buf *st = bpf_map_lookup_elem(&uprobe_stage, &zero);
-  if (!st) return 0;
-  __u32 rc = st->pending.ref_count;
+  ch = uprobe_chain_get(0);
+  if (!ch) return 0;
+  __u32 rc = ch->pending.ref_count;
   if (rc >= XOR_MAX_REFS)
     goto next;
-  __builtin_memcpy(&st->pending.refs[rc & (XOR_MAX_REFS - 1)], &ref, sizeof(ref));
-  st->pending.ref_count = rc + 1;
+  __builtin_memcpy(&ch->pending.refs[rc & (XOR_MAX_REFS - 1)], &ref, sizeof(ref));
+  ch->pending.ref_count = rc + 1;
 
   // Today's tc path patches from deltas carried inline, of at most
   // SECRET_MAX_LEN bytes: the verified generation's first chunk holds them
@@ -2148,25 +2164,25 @@ int bpf_xor_path(void *ctx) {
     dbg_inc(DBG_XOR_VERIFY_NO_CHUNK);
     goto next;
   }
-  st = bpf_map_lookup_elem(&uprobe_stage, &zero);
-  if (!st) return 0;
-  __u32 pi = st->pending.patch_count;
+  ch = uprobe_chain_get(0);
+  if (!ch) return 0;
+  __u32 pi = ch->pending.patch_count;
   if (pi < XOR_MAX_PATCHES) {
-    st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].secret_offset = ref.write_off;
-    st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].secret_len = ref.len;
-    __builtin_memcpy(st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].xor_delta,
+    ch->pending.patches[pi & (XOR_MAX_PATCHES - 1)].secret_offset = ref.write_off;
+    ch->pending.patches[pi & (XOR_MAX_PATCHES - 1)].secret_len = ref.len;
+    __builtin_memcpy(ch->pending.patches[pi & (XOR_MAX_PATCHES - 1)].xor_delta,
                      c->delta, SECRET_MAX_LEN);
-    __builtin_memcpy(&st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].key,
+    __builtin_memcpy(&ch->pending.patches[pi & (XOR_MAX_PATCHES - 1)].key,
                      &ref.key, sizeof(ref.key));
-    st->pending.patch_count = pi + 1;
+    ch->pending.patch_count = pi + 1;
   }
 
 next:
   // Increment current match and tail-call back to process the next one.
-  sd = bpf_map_lookup_elem(&scratch, &zero);
-  if (!sd) return 0;
-  sd->xor_current_match = mi + 1;
-  if (mi + 1 < sd->xor_match_count && mi + 1 < XOR_MAX_MATCHES) {
+  ch = uprobe_chain_get(0);
+  if (!ch) return 0;
+  ch->xor_current_match = mi + 1;
+  if (mi + 1 < ch->xor_match_count && mi + 1 < XOR_MAX_MATCHES) {
     bpf_tail_call(ctx, &prog_array, 1); // Tail-call back to xor_path.
   }
 
@@ -2175,13 +2191,12 @@ next:
   // the socket write happens on a different thread (e.g., Node.js/libuv).
   __u32 store_tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
 
-  struct uprobe_stage_buf *sf = bpf_map_lookup_elem(&uprobe_stage, &zero);
-  if (!sf || sf->pending.ref_count == 0)
+  ch = uprobe_chain_get(0);
+  if (!ch || ch->pending.ref_count == 0)
     return 0;
 
   // ssl_ptr, tgid, active already set during mi=0 initialization.
-  bpf_map_update_elem(&xor_pending, &store_tgid, &sf->pending, BPF_ANY);
-  // bpf_printk("kloak [1-UPROBE] pid=%u patches=%u", (__u32)pid_tgid, sf->pending.patch_count);
+  bpf_map_update_elem(&xor_pending, &store_tgid, &ch->pending, BPF_ANY);
 
   dbg_inc(DBG_XOR_DELTA_DONE);
   return 0;
@@ -3110,6 +3125,11 @@ int bpf_uprobe_go_tls_write(void *ctx) {
   struct scratch_buf *scratch_data = bpf_map_lookup_elem(&scratch, &zero);
   if (!scratch_data)
     return 0;
+  struct uprobe_chain *ch = uprobe_chain_get(BPF_LOCAL_STORAGE_GET_F_CREATE);
+  if (!ch) {
+    dbg_inc(DBG_XOR_CHAIN_UNAVAILABLE);
+    return 0;
+  }
 
   __u32 read_len = data_len;
   if (read_len > MAX_DATA_SIZE)
@@ -3122,21 +3142,21 @@ int bpf_uprobe_go_tls_write(void *ctx) {
              read_len, scratch_data->data);
 #endif
 
-  scratch_data->user_data_ptr = (__u64)data_ptr;
   scratch_data->read_len = read_len;
-  scratch_data->total_data_len = (__u32)data_len;
+  ch->user_data_ptr = (__u64)data_ptr;
+  ch->total_data_len = (__u32)data_len;
 
   // crypto/tls writes each record to its net.Conn within Write, so the
   // record leaves on the next tcp_sendmsg, as with a socket BIO.
-  scratch_data->memory_bio = 0;
+  ch->memory_bio = 0;
 
   // Pre-scan for kl:: prefix and tail-call to xor_path.
   // Same flow as SSL_write — the downstream pipeline is generic.
   dbg_inc(DBG_XOR_CONN_CHECK);
-  scratch_data->ssl_ptr = (__u64)conn_ptr; // reuse ssl_ptr field as connection ID
-  scratch_data->chain_type = CHAIN_GO_TLS;
-  scratch_data->h_fresh = 0;
-  prescan_start(scratch_data);
+  ch->ssl_ptr = (__u64)conn_ptr; // reuse ssl_ptr field as connection ID
+  ch->chain_type = CHAIN_GO_TLS;
+  ch->h_fresh = 0;
+  prescan_start(ch);
 
   // H extraction is deferred to the tcp_sendmsg kprobe (same as OpenSSL).
   bpf_tail_call(ctx, &prog_array, 1);
@@ -3209,6 +3229,11 @@ int bpf_uprobe_ssl_write(void *ctx) {
   struct scratch_buf *scratch_data = bpf_map_lookup_elem(&scratch, &zero);
   if (!scratch_data)
     return 0;
+  struct uprobe_chain *ch = uprobe_chain_get(BPF_LOCAL_STORAGE_GET_F_CREATE);
+  if (!ch) {
+    dbg_inc(DBG_XOR_CHAIN_UNAVAILABLE);
+    return 0;
+  }
 
   __u32 read_len = num;
   if (read_len > MAX_DATA_SIZE)
@@ -3221,25 +3246,25 @@ int bpf_uprobe_ssl_write(void *ctx) {
              scratch_data->data);
 #endif
 
-  scratch_data->user_data_ptr = (__u64)data_ptr;
   scratch_data->read_len = read_len;
-  scratch_data->total_data_len = (__u32)num;
+  ch->user_data_ptr = (__u64)data_ptr;
+  ch->total_data_len = (__u32)num;
 
   // A socket BIO holds the connection's fd (a client socket, checked above);
   // a memory BIO (Node.js, Bun) holds none.
-  scratch_data->memory_bio = bio_fd == 0;
+  ch->memory_bio = bio_fd == 0;
 
   // Pre-scan for kl:: prefix BEFORE conn_state check, so both
-  // h_extract and xor_path have the match position in scratch_buf.
+  // h_extract and xor_path have the match positions in the thread's chain.
   dbg_inc(DBG_XOR_CONN_CHECK);
-  scratch_data->ssl_ptr = (__u64)ssl_ptr;
-  scratch_data->chain_type = 0; // OpenSSL/BoringSSL
-  scratch_data->h_fresh = 0;
+  ch->ssl_ptr = (__u64)ssl_ptr;
+  ch->chain_type = 0; // OpenSSL/BoringSSL
+  ch->h_fresh = 0;
 
   // Scan the FULL SSL_write buffer for placeholders (prescan_step): only
   // those verified against the store take a match slot. Match positions are
   // global offsets relative to the SSL_write buffer start.
-  prescan_start(scratch_data);
+  prescan_start(ch);
 
   // Route by the binary's H-extraction strategy. STRATEGY_LIBCRYPTO_HOOK
   // (set by the controller when EVP_CipherInit_ex hooks attached for this

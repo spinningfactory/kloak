@@ -76,7 +76,6 @@ func TestPerCPUScratchPerContext(t *testing.T) {
 	// finding no map at all.
 	for m, ctx := range map[string]string{
 		"scratch":        "uprobe",
-		"uprobe_stage":   "uprobe",
 		"verify_scratch": "uprobe",
 		"kprobe_stage":   "kprobe",
 		"ghash_scratch":  "tc",
@@ -92,6 +91,52 @@ func TestPerCPUScratchPerContext(t *testing.T) {
 		}
 		if ctxs := users[m]; len(ctxs) > 1 {
 			t.Errorf("per-CPU map %s is used from several contexts: %v", m, ctxs)
+		}
+	}
+}
+
+// TestUprobeChainPerThread's static half: the state that a write's chain of
+// uprobe programs hands from one program to the next (entry uprobe ->
+// bpf_h_extract -> bpf_xor_path, through tail calls) is per thread
+// (uprobe_chain, task storage), not per CPU: a uprobe program is
+// preemptible, and a thread resuming on its CPU would find another thread's
+// state there. So the programs after the first of the chain use no per-CPU
+// map but the debug counters (atomic adds), and the chain's state map is
+// task storage.
+func TestUprobeChainStatePerThread(t *testing.T) {
+	spec, err := loadTlsuprobe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := spec.Maps["uprobe_chain"]; m == nil || m.Type != ebpf.TaskStorage {
+		t.Fatalf("uprobe_chain: %v, want a task storage map", m)
+	}
+	for _, name := range []string{"bpf_h_extract", "bpf_xor_path"} {
+		prog := spec.Programs[name]
+		if prog == nil {
+			t.Fatalf("no program %s", name)
+		}
+		chain := false
+		for _, ins := range prog.Instructions {
+			if !ins.IsLoadFromMap() {
+				continue
+			}
+			m := spec.Maps[ins.Reference()]
+			if m == nil {
+				continue
+			}
+			if m.Name == "uprobe_chain" {
+				chain = true
+			}
+			switch m.Type {
+			case ebpf.PerCPUArray, ebpf.PerCPUHash, ebpf.LRUCPUHash:
+				if m.Name != "debug_counters" {
+					t.Errorf("%s uses per-CPU map %s", name, m.Name)
+				}
+			}
+		}
+		if !chain {
+			t.Errorf("%s does not use uprobe_chain", name)
 		}
 	}
 }
