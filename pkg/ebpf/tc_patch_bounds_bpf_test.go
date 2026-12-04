@@ -218,27 +218,32 @@ func TestXorPathShadowRead(t *testing.T) {
 
 // TestXorPathPlaceholderCut checks that a placeholder cut off at the end of
 // its write (the prescan finds its key, the rest is in the app's next write)
-// is skipped and counted, not staged at its full length: tc would patch it
-// past the write's plaintext, over the record's content type and tag. It
-// takes no slot.
+// is staged for the bytes the write has only, and counted: staged at its
+// full length, tc would patch it past the write's plaintext, over the
+// record's content type and tag. Its continuation is left for the next
+// write (prescan_continue, TestPlaceholderContinuation).
 func TestXorPathPlaceholderCut(t *testing.T) {
 	f := newXorPathFixture(t)
 	shadow := f.secret.Shadow
 	prefix := []byte("X-Secret: ")
+	n := len(shadow) - 5
 
 	cut := debugCounter(t, f.objs, "xor_placeholder_cut")
-	matched := debugCounter(t, f.objs, "xor_prescan_match")
-	if got := prescanWrite(t, f.objs, f.addr, append(bytes.Clone(prefix), shadow[:len(shadow)-5]...)); got != nil {
-		t.Errorf("staged %v for a placeholder cut off at the end of the write", got)
-	}
-	if d := debugCounter(t, f.objs, "xor_prescan_match") - matched; d != 0 {
-		t.Errorf("xor_prescan_match +%d, want +0", d)
-	}
+	_ = prescanWrite(t, f.objs, f.addr, append(bytes.Clone(prefix), shadow[:n]...))
 	if d := debugCounter(t, f.objs, "xor_placeholder_cut") - cut; d != 1 {
 		t.Errorf("xor_placeholder_cut +%d, want +1", d)
 	}
+	p := f.stagedPatch(t)
+	if p.offset != uint32(len(prefix)) || p.len != uint32(n) {
+		t.Fatalf("patch at %d, %d bytes; want %d, %d (the bytes in the write)", p.offset, p.len, len(prefix), n)
+	}
+	for i := 0; i < n; i++ {
+		if want := shadow[i] ^ f.secret.Real[i]; p.delta[i] != want {
+			t.Fatalf("delta byte %d is %#x, want %#x", i, p.delta[i], want)
+		}
+	}
 
-	// Ending with the write, it is patched.
+	// Ending with the write, it is patched whole.
 	_ = prescanWrite(t, f.objs, f.addr, append(bytes.Clone(prefix), shadow...))
 	f.checkDelta(t, f.stagedPatch(t), len(prefix))
 }

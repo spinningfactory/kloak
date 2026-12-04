@@ -3034,7 +3034,7 @@ var debugCounterNames = []string{
 	"xor_verify_mismatch", "xor_verify_no_chunk", "xor_verify_gen0", "xor_verify_busy",
 	"xor_prescan_budget", "xor_ref_no_inline", "xor_chain_unavailable",
 	"kprobe_send_too_small", "ledger_publish", "ledger_no_cookie", "ledger_membio_dup",
-	"ledger_publish_fail",
+	"ledger_publish_fail", "xor_cont_match", "xor_cont_mismatch", "xor_cont_expired",
 }
 
 // DumpDebugCounters reads and logs all debug counters from the BPF map.
