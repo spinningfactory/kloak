@@ -114,6 +114,13 @@ var dataplaneEvents = []dataplaneEvent{
 	{"vip_dns_unbound", eventInfo},
 	{"vip_sock_host_deny", eventRefused},
 	{"vip_sock_addr_deny", eventRefused},
+	// bpf_xor_path found a placeholder but could not read its bytes, or it
+	// ran past the end of its write: it goes out unchanged.
+	{"xor_shadow_read_fail", eventUnrewritten},
+	{"xor_placeholder_cut", eventUnrewritten},
+	// tc found the patch's bytes outside its record's application data and
+	// left the record as the TLS library wrote it.
+	{"tc_patch_out_of_record", eventUnrewritten},
 }
 
 // debugCounterNames are dataplaneEvents' names, by index.
