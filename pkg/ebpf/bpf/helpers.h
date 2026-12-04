@@ -715,8 +715,12 @@ HELPER_INLINE int tc_patch_fits(__u32 off, __u32 len, __u32 ct_len,
 //     sequence number, and a tc_tag_pending entry: kept while TCP may hold
 //     the segment back (a full send window), longer than any record takes
 //     to leave in practice.
+//   XOR_CONT_TTL_NS: the continuation of a placeholder cut at the end of a
+//     write (xor_continuation): the app writes the rest next, as a buffered
+//     writer flushes (Go's bufio, 4 KiB at a time), not seconds later.
 #define XOR_PENDING_TTL_NS 2000000000ULL
 #define TC_PENDING_TTL_NS 10000000000ULL
+#define XOR_CONT_TTL_NS 2000000000ULL
 
 // tc_entry_expired reports whether an entry created at created_at
 // (bpf_ktime_get_ns) is older than ttl at now.

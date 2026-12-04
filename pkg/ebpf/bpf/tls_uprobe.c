@@ -341,7 +341,7 @@ enum {
   DBG_VIP_SOCK_HOST_DENY,    // patch refused at tcp_sendmsg: the socket did not connect to the secret host's fake IP
   DBG_VIP_SOCK_ADDR_DENY,    // patch refused at tcp_sendmsg: the socket's real address or port is not the secret's
   DBG_XOR_SHADOW_READ_FAIL,  // bpf_xor_path could not read a placeholder's bytes: skipped
-  DBG_XOR_PLACEHOLDER_CUT,   // a placeholder runs past the end of its write: skipped
+  DBG_XOR_PLACEHOLDER_CUT,   // a verified placeholder runs past the end of its write: continued in the next
   DBG_TC_PATCH_OUT_OF_RECORD, // tc refused a patch not inside its record's application data
   DBG_XOR_VERIFY_MISMATCH,   // a confirmed placeholder's bytes are not the stored shadow: skipped
   DBG_XOR_VERIFY_NO_CHUNK,   // a chunk of the entry's generation is missing: skipped
@@ -355,6 +355,9 @@ enum {
   DBG_LEDGER_NO_COOKIE,      // the socket had no cookie: the write was not published
   DBG_LEDGER_MEMBIO_DUP,     // a memory-BIO write already published on this connection: not again
   DBG_LEDGER_PUBLISH_FAIL,   // the ledger_inbox update failed
+  DBG_XOR_CONT_MATCH,        // a write continued a cut placeholder: referenced
+  DBG_XOR_CONT_MISMATCH,     // a write did not continue a cut placeholder (or its entry changed): the rest goes out as it is
+  DBG_XOR_CONT_EXPIRED,      // a cut placeholder's continuation came after XOR_CONT_TTL_NS: the rest goes out as it is
   DBG_MAX,
 };
 
@@ -860,6 +863,30 @@ struct {
   __type(key, int);
   __type(value, struct uprobe_chain);
 } uprobe_chain SEC(".maps");
+
+// A placeholder cut at the end of a write, whose bytes there verified (they
+// got a reference): what the connection's next write must start with to
+// get one for the rest (prescan_continue). Keyed by the connection as the
+// uprobe sees it (tgid, SSL* or Go *tls.Conn; tls_conn_key): a TLS library
+// serializes a connection's writes, and an SSL object a later connection
+// reuses finds a continuation its first bytes must still verify against, in
+// XOR_CONT_TTL_NS. An LRU: one evicted leaves the rest unpatched.
+struct xor_cont_val {
+  struct secret_key key; // the placeholder's store entry
+  __u32 gen;             // the generation its first bytes verified against
+  __u32 len;             // the placeholder's length
+  __u32 next_off;        // entry offset of the next byte the next write must start with
+  __u8  pad_bits;        // secret_value.pad_bits: its last byte's tail mask
+  __u8  _pad[3];
+  __u64 created_at;      // bpf_ktime_get_ns() of the write that left it
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 4096);
+  __type(key, struct tls_conn_key);
+  __type(value, struct xor_cont_val);
+} xor_continuation SEC(".maps");
 
 // uprobe_chain_get returns this thread's chain state; with
 // BPF_LOCAL_STORAGE_GET_F_CREATE (the entry uprobes), a zeroed one if it has
@@ -1773,18 +1800,25 @@ static __always_inline void prescan_verify_cand(struct prescan_ctx *pctx) {
     dbg_inc(DBG_XOR_VERIFY_GEN0); // no chunks to verify (or patch) against
     return;
   }
-  // The placeholder must lie in the write. One cut off at its end (its key
-  // is in the write, the rest in the app's next write) would be patched
-  // past the write's plaintext: over its record's inner content type and
-  // tag, or into another write's record. It goes out as it is.
-  // TODO(kloak#383): continuation across writes (phase 3).
-  if ((__u64)pos + len > pctx->total_len) {
-    dbg_inc(DBG_XOR_PLACEHOLDER_CUT);
-    return;
-  }
+  // A placeholder cut off at the write's end (its key is in the write, the
+  // rest in the app's next write: a buffered writer flushing) gets a
+  // reference for the bytes it has, if they verify, and leaves what the
+  // next write must start with (xor_continuation, prescan_continue). Its
+  // bytes are never patched past the write's plaintext: that would be over
+  // its record's inner content type and tag, or another write's record.
+  // A placeholder cut inside its key is not found at all (its bytes in this
+  // write can't be told from text, and leave before the next write shows
+  // the rest): it goes out as it is.
+  // n = min(len, the bytes from pos to the write's end: >= SECRET_KEY_LEN,
+  // the scan step found the key there), without a branch: the verifier
+  // would walk the verification below once per side (2x the entry
+  // uprobes' cost).
+  __s64 d = (__s64)len - (__s64)(pctx->total_len - pos);
+  barrier_var(d);
+  __u32 n = (__u32)((__s64)len - (d & ~(d >> 63)));
 
   __u32 r = placeholder_verify(pctx->user_data_ptr + pos, &key, gen, len,
-                               pad_bits, 0, len);
+                               pad_bits, 0, n);
   if (r != VERIFY_OK) {
     dbg_inc(r == VERIFY_MISMATCH  ? DBG_XOR_VERIFY_MISMATCH :
             r == VERIFY_NO_CHUNK  ? DBG_XOR_VERIFY_NO_CHUNK :
@@ -1804,10 +1838,25 @@ static __always_inline void prescan_verify_cand(struct prescan_ctx *pctx) {
   ref->gen = gen;
   ref->write_off = pos;
   ref->delta_off = 0;
-  ref->len = len;
+  ref->len = n;
   ch->xor_match_count = idx + 1;
-  ch->scan_resume = pos + len;
+  ch->scan_resume = pos + n;
   dbg_inc(DBG_XOR_PRESCAN_MATCH);
+
+  if (n < len) {
+    struct tls_conn_key ck = {};
+    ck.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    ck.ssl_ptr = ch->ssl_ptr;
+    struct xor_cont_val cv = {};
+    __builtin_memcpy(&cv.key, &key, sizeof(key));
+    cv.gen = gen;
+    cv.len = len;
+    cv.next_off = n;
+    cv.pad_bits = pad_bits;
+    cv.created_at = ch->started_at;
+    bpf_map_update_elem(&xor_continuation, &ck, &cv, BPF_ANY);
+    dbg_inc(DBG_XOR_PLACEHOLDER_CUT);
+  }
 }
 
 static int prescan_step(__u32 step, void *ctx) {
@@ -1864,8 +1913,72 @@ static int prescan_step(__u32 step, void *ctx) {
   return 0;
 }
 
+// prescan_continue takes the continuation the connection's previous write
+// left (a placeholder cut at its end, xor_continuation): the write must
+// start with the placeholder's next bytes, still those of the generation in
+// secret_map, to get the first reference (write_off 0, delta_off the bytes
+// already written). A write that ends inside them too leaves the rest to
+// the next one. Anything else ends the continuation, and what the app
+// writes goes out as it is: the scan starts at the write's first byte.
+//
+// Deliberately __noinline: its own stack frame, away from the entry
+// uprobes'.
+static __attribute__((noinline)) void prescan_continue(struct uprobe_chain *ch) {
+  __u32 total = ch->total_data_len;
+  if (total == 0)
+    return; // nothing written: the next write continues
+  struct tls_conn_key ck = {};
+  ck.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+  ck.ssl_ptr = ch->ssl_ptr;
+  struct xor_cont_val *cvp = bpf_map_lookup_elem(&xor_continuation, &ck);
+  if (!cvp)
+    return;
+  struct xor_cont_val cv = *cvp;
+  bpf_map_delete_elem(&xor_continuation, &ck);
+  __u64 ptr = ch->user_data_ptr;
+  __u64 started_at = ch->started_at;
+
+  if (tc_entry_expired(started_at, cv.created_at, XOR_CONT_TTL_NS)) {
+    dbg_inc(DBG_XOR_CONT_EXPIRED);
+    return;
+  }
+  struct secret_value *val = bpf_map_lookup_elem(&secret_map, &cv.key);
+  if (!val || val->gen != cv.gen || val->len != cv.len ||
+      cv.next_off == 0 || cv.next_off >= cv.len) {
+    dbg_inc(DBG_XOR_CONT_MISMATCH); // the entry changed since
+    return;
+  }
+  __u32 rest = cv.len - cv.next_off;
+  __u32 n = rest < total ? rest : total;
+  if (placeholder_verify(ptr, &cv.key, cv.gen, cv.len, cv.pad_bits,
+                         cv.next_off, n) != VERIFY_OK) {
+    dbg_inc(DBG_XOR_CONT_MISMATCH);
+    return;
+  }
+
+  ch = uprobe_chain_get(0);
+  if (!ch)
+    return;
+  struct xor_ref *ref = &ch->xor_matches[0];
+  __builtin_memcpy(&ref->key, &cv.key, sizeof(cv.key));
+  ref->gen = cv.gen;
+  ref->write_off = 0;
+  ref->delta_off = cv.next_off;
+  ref->len = n;
+  ch->xor_match_count = 1;
+  ch->scan_resume = n;
+  dbg_inc(DBG_XOR_CONT_MATCH);
+
+  if (n < rest) {
+    cv.next_off += n;
+    cv.created_at = started_at;
+    bpf_map_update_elem(&xor_continuation, &ck, &cv, BPF_ANY);
+  }
+}
+
 // prescan_start resets the prescan's state in the thread's chain and runs it
-// over the write at user_data_ptr.
+// over the write at user_data_ptr, after the continuation of a placeholder
+// the connection's previous write cut (prescan_continue).
 static __always_inline void prescan_start(struct uprobe_chain *ch) {
   ch->started_at = bpf_ktime_get_ns();
   ch->xor_match_count = 0;
@@ -1874,6 +1987,10 @@ static __always_inline void prescan_start(struct uprobe_chain *ch) {
   ch->scan_cand = 0;
   ch->scan_confirmed = 0;
   ch->scan_pending = 0;
+  prescan_continue(ch);
+  ch = uprobe_chain_get(0);
+  if (!ch)
+    return;
   struct prescan_ctx pctx = {
       .user_data_ptr = ch->user_data_ptr,
       .total_len = ch->total_data_len,
