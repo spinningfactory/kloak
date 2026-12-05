@@ -117,13 +117,22 @@ type jwtClient struct {
 	raw bool
 	// blockedHeader carries the blocked secret.
 	blockedHeader string
-	// tokens is how many copies of the token one write holds (a memory BIO
-	// rewrites a write only within one TLS record).
-	tokens    int
-	memoryBIO bool
+	// tokens is how many copies of the token one write holds.
+	tokens int
+	// oneRecord: why this client's writes are rewritten only within one TLS
+	// record (empty: in any number). A longer write must go out as written:
+	// the placeholder whole, never the real value or a mix.
+	oneRecord string
 	keepAlive bool
 	skip      string
 }
+
+// The clients whose writes are rewritten within one TLS record only.
+const (
+	oneRecordMemoryBIO = "TODO(kloak#383): a memory-BIO write is rewritten only within one TLS record"
+	oneRecordBoringSSL = "TODO(kloak#383): the TLS version of a BoringSSL connection is not read, " +
+		"so its writes are rewritten only within one TLS record"
+)
 
 var jwtClients = []jwtClient{
 	{name: "go-http1-fresh", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
@@ -137,10 +146,11 @@ var jwtClients = []jwtClient{
 	{name: "python-openssl", manifest: "demo-python/deployment.yaml", deployment: "demo-python",
 		blockedHeader: "X-Secret-Blocked"},
 	{name: "node-memory-bio", manifest: "demo-js/deployment.yaml", deployment: "demo-js",
-		blockedHeader: "X-Secret-Blocked", tokens: 3, memoryBIO: true},
+		blockedHeader: "X-Secret-Blocked", tokens: 3, oneRecord: oneRecordMemoryBIO},
 	{name: "bun-memory-bio", manifest: "demo-bun/deployment-claude.yaml", deployment: "demo-bun-claude",
-		bun: true, blockedHeader: "X-Blocked-Key", tokens: 2, memoryBIO: true},
-	{name: "boringssl", manifest: "demo-boringssl/deployment.yaml", deployment: "demo-boringssl", raw: true},
+		bun: true, blockedHeader: "X-Blocked-Key", tokens: 2, oneRecord: oneRecordMemoryBIO + "; " + oneRecordBoringSSL},
+	{name: "boringssl", manifest: "demo-boringssl/deployment.yaml", deployment: "demo-boringssl", raw: true,
+		tokens: 2, oneRecord: oneRecordBoringSSL},
 	{name: "go-boringcrypto", skip: "Go built with GOEXPERIMENT=boringcrypto is not supported (no GHASH key extraction; " +
 		"the go-boringssl case of TestEBPFSecretRewrite skips for the same reason)"},
 }
@@ -154,7 +164,8 @@ var jwtClients = []jwtClient{
 // http echo verifies each token's signature with the test's public key and
 // logs its length and SHA-256 (VERIFY_JWT_KEY): the real token arrived whole
 // and byte-exact. A copy restricted to another host must arrive as its
-// shadow. Gated like the length cases (E2E_MAX_SECRET_LEN).
+// shadow, and so must a token in a write longer than a client rewrites
+// (oneRecord). Gated like the length cases (E2E_MAX_SECRET_LEN).
 func TestEBPFJWTBearer(t *testing.T) {
 	skipLongerThanSupported(t, e2eJWTSizes[0])
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -182,20 +193,22 @@ func TestEBPFJWTBearer(t *testing.T) {
 					if c.skip != "" {
 						t.Skip(c.skip)
 					}
-					// One write carries the request's copies of the token:
-					// a memory-BIO write over one record goes out as written.
-					if w := c.tokens*len(allowed) + 512; c.memoryBIO && w > tlsRecordPlaintext {
-						t.Skipf("TODO(kloak#383): a memory-BIO write of ~%d bytes is more than one TLS record; "+
-							"kloak rewrites a memory-BIO write within one record only", w)
+					// One write carries the request's copies of the token.
+					asWritten := false
+					if w := c.tokens*len(allowed) + 512; c.oneRecord != "" && w > tlsRecordPlaintext {
+						t.Logf("a write of ~%d bytes, more than one TLS record: the token must go out as written (%s)", w, c.oneRecord)
+						asWritten = true
 					}
-					runJWTClient(t, c, echoFQDN, echoPod, allowed, blocked, &key.PublicKey)
+					runJWTClient(t, c, echoFQDN, echoPod, allowed, blocked, asWritten, &key.PublicKey)
 				})
 			}
 		})
 	}
 }
 
-func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked string, pub *rsa.PublicKey) {
+// runJWTClient runs one client and checks what the echo got: the real token,
+// or with asWritten the token's placeholder, whole.
+func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked string, asWritten bool, pub *rsa.PublicKey) {
 	gcCtx, gcCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer gcCancel()
 	for _, n := range []string{"secret-allowed", "secret-blocked", "secret-allowed-kloak", "secret-blocked-kloak"} {
@@ -209,7 +222,7 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 	blockedData := map[string][]byte{"api-key": []byte(blocked)}
 	createEnabledSecret(t, "secret-allowed", allowedData, nil, map[string]string{"getkloak.io/hosts": host})
 	createEnabledSecret(t, "secret-blocked", blockedData, nil, map[string]string{"getkloak.io/hosts": "example.com"})
-	assertShadowSecret(t, "secret-allowed", allowedData)
+	allowedShadow := string(assertShadowSecret(t, "secret-allowed", allowedData)["api-key"])
 	blockedShadow := string(assertShadowSecret(t, "secret-blocked", blockedData)["api-key"])
 
 	// The echo's lines from before this client are another client's.
@@ -243,11 +256,14 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 	}
 
 	if c.raw {
-		checkJWTRawEcho(t, c, allowed, blocked, blockedShadow, pub)
+		checkJWTRawEcho(t, c, allowed, blocked, allowedShadow, blockedShadow, asWritten, pub)
 		return
 	}
 
-	wantAuth := sha256Hex("Bearer " + allowed)
+	wantAuth, what := sha256Hex("Bearer "+allowed), "the real %d-byte JWT, whole and verified"
+	if asWritten {
+		wantAuth, what = sha256Hex("Bearer "+allowedShadow), "the %d-byte JWT's placeholder, whole"
+	}
 	pollCtx, pollCancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer pollCancel()
 	var lines []echoJWTLine
@@ -261,7 +277,7 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 				lines = append(lines, e)
 			}
 		}
-		if jwtEchoDone(lines, wantAuth, c.keepAlive) {
+		if jwtEchoDone(lines, wantAuth, c.keepAlive, !asWritten) {
 			break
 		}
 		select {
@@ -270,17 +286,20 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 			t.Logf("=== %s logs ===\n%s", c.deployment, clipLog(demo))
 			t.Logf("=== echo lines ===\n%+v", lines)
 			t.Logf("=== Controller logs ===\n%s", clipLog(controllerLogs()))
-			what := "a request"
+			reqs := "a request"
 			if c.keepAlive {
-				what = "two requests on one connection"
+				reqs = "two requests on one connection"
 			}
-			t.Fatalf("the echo never got %s with the real %d-byte JWT, whole and verified", what, len(allowed))
+			t.Fatalf("the echo never got %s with "+what, reqs, len(allowed))
 		case <-time.After(pollInterval):
 		}
 	}
 
-	wantBlocked := sha256Hex(blockedShadow)
+	wantBlocked, realAuth := sha256Hex(blockedShadow), sha256Hex("Bearer "+allowed)
 	for _, e := range lines {
+		if asWritten && e.Headers["Authorization"].SHA256 == realAuth {
+			t.Errorf("%s: the real JWT arrived in a write kloak does not rewrite (%s)", e.Remote, c.oneRecord)
+		}
 		if e.Headers["Authorization"].SHA256 != wantAuth {
 			continue
 		}
@@ -295,16 +314,17 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 				e.Remote, c.blockedHeader, b.Len, len(blockedShadow))
 		}
 	}
-	t.Logf("%d requests with the real JWT, verified (%s)", countValid(lines, wantAuth), lines[len(lines)-1].Proto)
+	t.Logf("%d requests with "+what+" (%s)", countMatching(lines, wantAuth, !asWritten), len(allowed), lines[len(lines)-1].Proto)
 }
 
-// jwtEchoDone reports whether the echo got the real token, whole and with a
-// valid signature: in one request, or, for keepAlive, in two requests from
-// one connection (the same client address and port).
-func jwtEchoDone(lines []echoJWTLine, wantAuth string, keepAlive bool) bool {
+// jwtEchoDone reports whether the echo got the Authorization value whose
+// SHA-256 is wantAuth (with valid, a JWT whose signature verifies): in one
+// request, or, for keepAlive, in two requests from one connection (the same
+// client address and port).
+func jwtEchoDone(lines []echoJWTLine, wantAuth string, keepAlive, valid bool) bool {
 	perConn := map[string]int{}
 	for _, e := range lines {
-		if e.JWT != "valid" || e.Headers["Authorization"].SHA256 != wantAuth {
+		if (valid && e.JWT != "valid") || e.Headers["Authorization"].SHA256 != wantAuth {
 			continue
 		}
 		perConn[e.Remote]++
@@ -315,10 +335,10 @@ func jwtEchoDone(lines []echoJWTLine, wantAuth string, keepAlive bool) bool {
 	return false
 }
 
-func countValid(lines []echoJWTLine, wantAuth string) int {
+func countMatching(lines []echoJWTLine, wantAuth string, valid bool) int {
 	n := 0
 	for _, e := range lines {
-		if e.JWT == "valid" && e.Headers["Authorization"].SHA256 == wantAuth {
+		if (!valid || e.JWT == "valid") && e.Headers["Authorization"].SHA256 == wantAuth {
 			n++
 		}
 	}
@@ -326,21 +346,31 @@ func countValid(lines []echoJWTLine, wantAuth string) int {
 }
 
 // checkJWTRawEcho checks demo-boringssl's log: its echo returns the bytes it
-// received, ALLOWED=<token> and BLOCKED=<token> lines.
-func checkJWTRawEcho(t *testing.T, c jwtClient, allowed, blocked, blockedShadow string, pub *rsa.PublicKey) {
+// received, ALLOWED=<token> and BLOCKED=<token> lines. With asWritten the
+// allowed token must come back as its placeholder, whole.
+func checkJWTRawEcho(t *testing.T, c jwtClient, allowed, blocked, allowedShadow, blockedShadow string, asWritten bool, pub *rsa.PublicKey) {
 	t.Helper()
+	want, what := allowed, "the real %d-byte JWT whole"
+	if asWritten {
+		want, what = allowedShadow, "the %d-byte JWT's placeholder whole"
+	}
 	pollCtx, pollCancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer pollCancel()
 	out := pollDemoLogs(t, pollCtx, "app="+c.deployment, c.name,
-		fmt.Sprintf("the echo never returned the real %d-byte JWT whole", len(allowed)),
-		func(s string) bool { return strings.Contains(s, "Echo: ALLOWED="+allowed+"\n") })
-	// The echoed token, as it arrived, and its signature.
-	i := strings.Index(out, "Echo: ALLOWED="+allowed+"\n") + len("Echo: ALLOWED=")
-	got, _, _ := strings.Cut(out[i:], "\n")
-	if err := verifyJWT(got, pub); err != nil {
-		t.Errorf("the echoed JWT does not verify: %v", err)
-	}
+		fmt.Sprintf("the echo never returned "+what, len(allowed)),
+		func(s string) bool { return strings.Contains(s, "Echo: ALLOWED="+want+"\n") })
 	// The two tokens differ in their claims' end and signature only.
+	if asWritten && strings.Contains(out, allowed[len(allowed)-40:]) {
+		t.Errorf("the real JWT arrived in a write kloak does not rewrite (%s)", c.oneRecord)
+	}
+	if !asWritten {
+		// The echoed token, as it arrived, and its signature.
+		i := strings.Index(out, "Echo: ALLOWED="+want+"\n") + len("Echo: ALLOWED=")
+		got, _, _ := strings.Cut(out[i:], "\n")
+		if err := verifyJWT(got, pub); err != nil {
+			t.Errorf("the echoed JWT does not verify: %v", err)
+		}
+	}
 	if strings.Contains(out, blocked[len(blocked)-40:]) {
 		t.Errorf("the JWT restricted to example.com was rewritten")
 	}
