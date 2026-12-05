@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	ciliumebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -489,7 +490,7 @@ func xorPathSetup(t *testing.T, reals ...string) (*tlsuprobeObjects, []secrets.S
 		snapshot = append(snapshot, secrets.Secret{OwnerID: owner, Key: "value", Real: real, Shadow: shadow})
 		refs = append(refs, secrets.Ref{OwnerID: owner})
 	}
-	if _, err := applySecrets(objs.SecretMap, snapshot, testLog()); err != nil {
+	if _, err := newSecretStore(objs.SecretMap, objs.SecretChunks, SecretStoreConfig{}.maxLen(), testLog()).apply(snapshot, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	bindings := map[string]podBinding{"uid": {pod: "ns/client", cgroupIDs: []uint64{cgroupID}, refs: refs}}
