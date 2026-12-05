@@ -174,6 +174,12 @@ graph TD
 
 Secrets are patched into **AES-128-GCM and AES-256-GCM** records (TLS 1.2 and 1.3). Other ciphers (e.g. ChaCha20-Poly1305) and some libraries (GnuTLS, Go built with `GOEXPERIMENT=boringcrypto`) are not supported yet.
 
+A placeholder of any length is rewritten across TLS records, TCP segments (retransmissions included) and the application's writes (a buffered writer flushing in the middle of it), up to 4 placeholders per write. Where kloak cannot rewrite a placeholder it sends it as the application wrote it, never a partial value:
+
+- a memory-BIO write (Node.js, Bun) that the TLS library cuts into more than one record (a write over 16 KiB);
+- a TLS 1.3 connection whose library pads its records (none of the supported ones does by default);
+- an HTTP/2 header value cut by a frame boundary (a header block over 16 KiB, sent as HEADERS + CONTINUATION), or an HTTP/1.1 body value cut by chunked encoding.
+
 ## Host Verification
 
 Secrets with `getkloak.io/hosts` annotations are only rewritten on a connection to that host. This prevents secret exfiltration to unauthorized servers, even if an application is compromised.
@@ -233,7 +239,7 @@ sequenceDiagram
 
 ### 1. Label and Annotate Your Secrets
 
-Add `getkloak.io/enabled=true` as a label to enable Kloak. Use annotations for host and port filtering. Kloak generates a shadow secret whose values are random `kl::…` placeholders of exactly the same length as the originals. Each value must be 8 to 128 bytes long today: the webhook rejects a Secret with a shorter or longer one (`secrets.maxLength` in the chart values sets a lower maximum). A value a pod reads as an environment variable (`env`, `envFrom`) is also bounded by the kernel: one `NAME=value` string can be at most 128 KiB (`MAX_ARG_STRLEN`), and a process's environment and arguments together at most a quarter of its stack limit (2 MiB with the usual 8 MiB). The placeholder the pod gets is exactly as long as the value, so a value that fits in an environment variable without kloak fits with it; mount longer ones as files.
+Add `getkloak.io/enabled=true` as a label to enable Kloak. Use annotations for host and port filtering. Kloak generates a shadow secret whose values are random `kl::…` placeholders of exactly the same length as the originals. Each value must be at least 8 bytes long and at most `secrets.maxLength` (default 64 KiB, up to 1 MiB, Kubernetes' limit on a whole Secret): the webhook rejects a Secret with a shorter or longer one. Each node's secret store (`controller.ebpf.secretStoreBytes`, default 16 MiB) holds the placeholders and patches of the secrets its pods use: a secret that does not fit goes out as its placeholder until there is room (counted in `kloak_secret_store_refused_entries`). A value a pod reads as an environment variable (`env`, `envFrom`) is also bounded by the kernel: one `NAME=value` string can be at most 128 KiB (`MAX_ARG_STRLEN`), and a process's environment and arguments together at most a quarter of its stack limit (2 MiB with the usual 8 MiB). The placeholder the pod gets is exactly as long as the value, so a value that fits in an environment variable without kloak fits with it; mount longer ones as files.
 
 ```yaml
 apiVersion: v1
@@ -262,7 +268,7 @@ Only the pods that reference a secret this way can use it. The controller binds 
 
 ### 3. Automatic In-Kernel Rewrite
 
-When the application makes an outbound HTTPS request, the eBPF uprobe reads the TLS write and stages a patch, which is kept only if the connection is to an allowed destination (see [Host Verification](#host-verification)). After the TLS library encrypts the record, a tc program on the host side of the pod's veth XOR-patches the ciphertext so that it decrypts to the real secret, and recomputes the AES-GCM tag. The real value never exists in the pod's memory.
+When the application makes an outbound HTTPS request, the eBPF uprobe reads the TLS write, verifies each placeholder against the node's secret store and stages a reference to its patch, which is kept only if the connection is to an allowed destination (see [Host Verification](#host-verification)). After the TLS library encrypts the records, a tc program on the host side of the pod's veth follows the connection's records, XOR-patches the ciphertext so that it decrypts to the real secret, and recomputes each AES-GCM tag, in every segment the records leave in, retransmissions included. The real value never exists in the pod's memory.
 
 ```
 # What the application writes (and what is in its memory):
@@ -281,7 +287,7 @@ Each controller pod serves Prometheus metrics for its node at `/metrics` on its 
 | `kloak_dataplane_events_total{event, class}` | counter | What the node's eBPF data plane counted, summed over CPUs: one series per event. |
 | `kloak_secret_store_capacity_chunks` | gauge | Chunks the node's secret store holds at most (`controller.ebpf.secretStoreBytes`). |
 | `kloak_secret_store_used_chunks` | gauge | Chunks in use, the previous values of changed secrets included for 30 s. |
-| `kloak_secret_store_refused_entries{reason}` | gauge | Secret entries the last sync left out of the data plane: `full` (no room), `too_long` (longer than `secrets.maxLength` or what the data plane takes). Their placeholders go out unchanged. |
+| `kloak_secret_store_refused_entries{reason}` | gauge | Secret entries the last sync left out of the data plane: `full` (no room), `too_long` (longer than `secrets.maxLength`). Their placeholders go out unchanged. |
 
 The data plane's counters live in a pinned BPF map: they carry on across controller restarts that keep the data plane, and start again at 0 when it is loaded again (an upgrade that changes the eBPF programs), which `rate()` and `increase()` take as a counter reset.
 

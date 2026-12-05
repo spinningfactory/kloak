@@ -20,11 +20,11 @@ import (
 // The default, 16 MiB (about 27,000 chunks), holds:
 //   - one chunk for every entry secret_map can hold (4096), twice over (a
 //     changed secret's previous generation stays for secretStoreGrace),
-//     which is all the store needs while the data plane takes secrets of at
-//     most secrets.DataPlaneMaxLen (128) bytes: about 4.8 MiB;
-//   - and, once it takes longer ones, about 19,000 chunks more: some 40
-//     secrets of the default maximum length (64 KiB, about 450 chunks for
-//     both forms), or 20 of them changing at once.
+//     which is all the store needs for secrets of at most 256 bytes (a
+//     chunk): about 4.8 MiB;
+//   - and about 19,000 chunks more for longer ones: some 40 secrets of the
+//     default maximum length (64 KiB, about 450 chunks for both forms), or
+//     20 of them changing at once.
 //
 // Raise it for more or longer secrets; a secret that does not fit is left
 // out of the data plane (its placeholder goes out unchanged), logged, and

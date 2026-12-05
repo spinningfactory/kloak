@@ -114,9 +114,9 @@ func TestValidateSecretData(t *testing.T) {
 		{"min length accepted", map[string][]byte{"k": []byte("PASS1234")}, nil, ""},
 		// 128 bytes of "Test1234" repeat. Density ≈5.25 b/B, total
 		// 672 Huffman bits, comfortably inside window [647, 895].
-		{"max length accepted", map[string][]byte{"k": []byte(strings.Repeat("Test1234", 16))}, nil, ""},
+		{"128 bytes accepted", map[string][]byte{"k": []byte(strings.Repeat("Test1234", 16))}, nil, ""},
 		{"too short rejected", map[string][]byte{"k": []byte("short")}, nil, "minimum 8"},
-		{"too long rejected", map[string][]byte{"k": make([]byte, 129)}, nil, "maximum 128"},
+		{"too long rejected", map[string][]byte{"k": make([]byte, secrets.DefaultMaxLen+1)}, nil, fmt.Sprintf("maximum %d", secrets.DefaultMaxLen)},
 		// Huffman feasibility check: "12345678" at length 8 is 46 bits,
 		// one below the window's lower bound. Without this rejection at
 		// admission time, the reconciler would silently fail to mint a
@@ -162,10 +162,10 @@ func TestValidateSecretData_MaxLen(t *testing.T) {
 	}{
 		{64, 64, ""},
 		{64, 65, "maximum 64"},
-		{secrets.DefaultMaxLen, secrets.DataPlaneMaxLen, ""},
-		{secrets.DefaultMaxLen, secrets.DataPlaneMaxLen + 1, "maximum 128"},
-		{secrets.MaxLenLimit, secrets.DataPlaneMaxLen + 1, "maximum 128"},
-		{secrets.MaxLenLimit, 4096, "maximum 128"},
+		{secrets.DefaultMaxLen, 129, ""}, // past the data plane's old 128-byte limit
+		{secrets.DefaultMaxLen, secrets.DefaultMaxLen, ""},
+		{secrets.DefaultMaxLen, secrets.DefaultMaxLen + 1, fmt.Sprintf("maximum %d", secrets.DefaultMaxLen)},
+		{secrets.MaxLenLimit, 4096, ""},
 	} {
 		err := validateSecretData(value(c.len), nil, secrets.EffectiveMaxLen(c.policy))
 		if c.wantErr == "" && err != nil {
@@ -193,10 +193,9 @@ func TestValidateSecretData_MaxLen(t *testing.T) {
 	}
 }
 
-// TestValidateSecretData_Long checks values longer than the data plane
-// takes today, with the maximum raised (as for a data plane that takes
-// them): accepted up to 1 MiB when shadowable, refused past the maximum or
-// when no shadow of their length can match them, with a clear reason.
+// TestValidateSecretData_Long checks long values: accepted up to the
+// maximum (1 MiB at most) when shadowable, refused past it or when no shadow
+// of their length can match them, with a clear reason.
 func TestValidateSecretData_Long(t *testing.T) {
 	const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	token := func(n int) []byte {
@@ -206,15 +205,17 @@ func TestValidateSecretData_Long(t *testing.T) {
 		}
 		return b
 	}
-	for _, n := range []int{secrets.DataPlaneMaxLen + 1, 4 << 10, 64 << 10, secrets.MaxLenLimit} {
+	for _, n := range []int{129, 4 << 10, 64 << 10, 64<<10 + 1, secrets.MaxLenLimit} {
 		if err := validateSecretData(map[string][]byte{"k": token(n)}, nil, secrets.MaxLenLimit); err != nil {
 			t.Errorf("%d bytes, maximum 1 MiB: %v", n, err)
 		}
-		if n > secrets.DataPlaneMaxLen {
-			err := validateSecretData(map[string][]byte{"k": token(n)}, nil, secrets.EffectiveMaxLen(secrets.DefaultMaxLen))
-			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("is %d bytes, maximum %d", n, secrets.DataPlaneMaxLen)) {
-				t.Errorf("%d bytes, the data plane's maximum: %v", n, err)
+		err := validateSecretData(map[string][]byte{"k": token(n)}, nil, secrets.EffectiveMaxLen(secrets.DefaultMaxLen))
+		if n > secrets.DefaultMaxLen {
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("is %d bytes, maximum %d", n, secrets.DefaultMaxLen)) {
+				t.Errorf("%d bytes, the default maximum: %v", n, err)
 			}
+		} else if err != nil {
+			t.Errorf("%d bytes, the default maximum: %v", n, err)
 		}
 	}
 	for name, c := range map[string]struct {
@@ -371,9 +372,9 @@ func TestSecretValidator_Handle(t *testing.T) {
 			name:        "enabled with oversize data denied",
 			labels:      map[string]string{LabelEnabled: "true"},
 			annotations: nil,
-			data:        map[string][]byte{"k": make([]byte, 200)},
+			data:        map[string][]byte{"k": make([]byte, secrets.DefaultMaxLen+1)},
 			wantAllow:   false,
-			wantReason:  "maximum 128",
+			wantReason:  fmt.Sprintf("maximum %d", secrets.DefaultMaxLen),
 		},
 	}
 

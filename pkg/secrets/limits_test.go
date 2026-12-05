@@ -6,11 +6,11 @@ func TestEffectiveMaxLen(t *testing.T) {
 	for _, c := range []struct {
 		policy, want int
 	}{
-		{DefaultMaxLen, DataPlaneMaxLen},
-		{MaxLenLimit, DataPlaneMaxLen},
-		{MaxLenLimit + 1, DataPlaneMaxLen},
-		{DataPlaneMaxLen, DataPlaneMaxLen},
-		{DataPlaneMaxLen - 1, DataPlaneMaxLen - 1},
+		{DefaultMaxLen, DefaultMaxLen},
+		{MaxLenLimit, MaxLenLimit},
+		{MaxLenLimit + 1, MaxLenLimit},
+		{MaxLenLimit - 1, MaxLenLimit - 1},
+		{129, 129}, // past the data plane's old 128-byte limit
 		{64, 64},
 		{ShadowPrefixLen, ShadowPrefixLen},
 		{0, ShadowPrefixLen},
@@ -23,7 +23,7 @@ func TestEffectiveMaxLen(t *testing.T) {
 }
 
 func TestValidateMaxLen(t *testing.T) {
-	for _, ok := range []int{ShadowPrefixLen, DataPlaneMaxLen, DefaultMaxLen, MaxLenLimit} {
+	for _, ok := range []int{ShadowPrefixLen, 128, DefaultMaxLen, MaxLenLimit} {
 		if err := ValidateMaxLen(ok); err != nil {
 			t.Errorf("ValidateMaxLen(%d): %v", ok, err)
 		}

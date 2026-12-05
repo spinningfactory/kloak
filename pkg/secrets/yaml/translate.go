@@ -9,8 +9,8 @@ import (
 )
 
 // maxRealLen is the longest real value a secrets file may hold: the default
-// policy maximum, clamped to what the data plane rewrites (the limit the
-// webhook and the controller's sync apply to Kubernetes Secrets).
+// policy maximum (the limit the webhook and the controller's sync apply to
+// Kubernetes Secrets by default).
 var maxRealLen = secrets.EffectiveMaxLen(secrets.DefaultMaxLen)
 
 // translate converts a parsed fileSpec into the canonical

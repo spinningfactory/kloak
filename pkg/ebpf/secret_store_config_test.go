@@ -20,8 +20,8 @@ func TestSecretStoreConfig(t *testing.T) {
 	if got, want := def.chunkEntries(), uint32(DefaultSecretStoreBytes/secretChunkEntryBytes); got != want || got < 2*4096 {
 		t.Errorf("default budget: %d chunks, want %d, at least two for each of secret_map's 4096 entries", got, want)
 	}
-	if got := def.maxLen(); got != secrets.DataPlaneMaxLen {
-		t.Errorf("default max length %d, want the data plane's %d", got, secrets.DataPlaneMaxLen)
+	if got := def.maxLen(); got != secrets.DefaultMaxLen {
+		t.Errorf("default max length %d, want the policy's default %d", got, secrets.DefaultMaxLen)
 	}
 	if got := (SecretStoreConfig{MaxSecretLen: 64}).maxLen(); got != 64 {
 		t.Errorf("a policy of 64 bytes: max length %d", got)

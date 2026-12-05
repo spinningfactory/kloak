@@ -153,12 +153,12 @@ func TestSyncSecrets_MinLength(t *testing.T) {
 	}
 }
 
-// TestSyncSecrets_TooLong checks that a value longer than the data plane
-// takes is left out, never truncated: its placeholder goes out unchanged.
+// TestSyncSecrets_TooLong checks that a value longer than the policy's
+// maximum is left out, never truncated: its placeholder goes out unchanged.
 func TestSyncSecrets_TooLong(t *testing.T) {
 	st := newTestStore(t)
-	longValue := strings.Repeat("A", secrets.DataPlaneMaxLen+1)
-	longShadow := "kl::abcd1234-5678-9abc-def0-123456789abc" + strings.Repeat("b", secrets.DataPlaneMaxLen+1-40)
+	longValue := strings.Repeat("A", st.maxLen+1)
+	longShadow := "kl::abcd1234-5678-9abc-def0-123456789abc" + strings.Repeat("b", st.maxLen+1-40)
 	reader := newFakeClient(
 		enabledSecret("my-secret", "default",
 			map[string][]byte{"api-key": []byte(longValue)}, nil, nil),

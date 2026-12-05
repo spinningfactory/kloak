@@ -608,14 +608,14 @@ func runEBPFRewriteTest(t *testing.T, tc ebpfRewriteTest) {
 }
 
 // defaultE2EMaxSecretLen is the longest secret the length cases expect
-// kloak to rewrite: SECRET_MAX_LEN in pkg/ebpf/bpf/tls_uprobe.c, and the
-// validating webhook's limit. kloak#383 lifts it; E2E_MAX_SECRET_LEN runs the
-// longer cases against a build that takes them (with the chart's per-secret
-// limit raised to match through E2E_HELM_SET).
-const defaultE2EMaxSecretLen = 128
+// kloak to rewrite: the chart's default per-secret limit (secrets.maxLength,
+// secrets.DefaultMaxLen); the data plane has none of its own (kloak#383).
+// E2E_MAX_SECRET_LEN changes it, with the chart's limit set to match
+// through E2E_HELM_SET.
+const defaultE2EMaxSecretLen = 64 << 10
 
 // e2eSecretLengths are the secret lengths the length cases try: the short
-// ones, the boundary of today's limit, and the sizes where a secret no
+// ones, the boundary of the data plane's limit before kloak#383, and the sizes where a secret no
 // longer fits one segment (~1.4 KB), Go's first records (~1.2-2.4 KB), one
 // TLS record (16 KiB of plaintext), and up to the default per-secret
 // maximum of kloak#383 (64 KiB).

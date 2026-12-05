@@ -141,11 +141,11 @@ func TestStoreEntryChunks(t *testing.T) {
 	}
 }
 
-// TestDataPlaneMaxLen: the sync takes values of up to the shared limit,
-// whatever the policy asks for above it.
-func TestDataPlaneMaxLen(t *testing.T) {
-	if got := (SecretStoreConfig{MaxSecretLen: secrets.MaxLenLimit}).maxLen(); got != secrets.DataPlaneMaxLen {
-		t.Errorf("the sync takes values of up to %d bytes, the data plane %d", got, secrets.DataPlaneMaxLen)
+// TestSyncMaxLen: the sync takes values of up to the policy, clamped to
+// the shared limit (no limit of the data plane's own).
+func TestSyncMaxLen(t *testing.T) {
+	if got := (SecretStoreConfig{MaxSecretLen: secrets.MaxLenLimit}).maxLen(); got != secrets.MaxLenLimit {
+		t.Errorf("the sync takes values of up to %d bytes, want %d", got, secrets.MaxLenLimit)
 	}
 }
 
@@ -302,7 +302,7 @@ func shortSecret(i int, real string) secrets.Secret {
 // and both are written once the grace period has freed room. Nothing is
 // written in part.
 func TestStoreApply_Full(t *testing.T) {
-	st := newSizedTestStore(t, 2, secrets.DataPlaneMaxLen)
+	st := newSizedTestStore(t, 2, 128)
 	now := time.Now()
 	a, b, c := shortSecret(1, "realval1"), shortSecret(2, "realval2"), shortSecret(3, "realval3")
 	key := func(s secrets.Secret) *secretKey {
