@@ -120,11 +120,23 @@ static int send_and_echo(SSL_CTX *ctx, const char *host,
         fflush(stdout);
     }
 
-    char payload[1024];
-    int plen = snprintf(payload, sizeof(payload), "ALLOWED=%s\nBLOCKED=%s\n",
+    // Sized to the secrets (they can be up to the cluster's maximum secret
+    // length), never truncated: a cut placeholder is not rewritten.
+    size_t cap = strlen(secret_allowed) + strlen(secret_blocked) + sizeof("ALLOWED=\nBLOCKED=\n");
+    char *payload = malloc(cap);
+    // The echo returns the payload: room for all of it.
+    char *echo = malloc(cap);
+    if (!payload || !echo) {
+        printf("\n--- Request #%d ---\nError: out of memory\n", req_num);
+        fflush(stdout);
+        free(payload);
+        free(echo);
+        SSL_free(ssl);
+        close(fd);
+        return -1;
+    }
+    int plen = snprintf(payload, cap, "ALLOWED=%s\nBLOCKED=%s\n",
                         secret_allowed, secret_blocked);
-    if (plen >= (int)sizeof(payload))
-        plen = (int)sizeof(payload) - 1;
 
     // SSL_write — kloak's uprobe fires here and the kernel rewrites the
     // shadow placeholders to real values on the encrypted wire.
@@ -133,22 +145,25 @@ static int send_and_echo(SSL_CTX *ctx, const char *host,
         printf("\n--- Request #%d ---\nError: SSL_write failed\n", req_num);
         ERR_print_errors_fp(stderr);
         fflush(stdout);
+        free(payload);
+        free(echo);
         SSL_free(ssl);
         close(fd);
         return -1;
     }
+    free(payload);
 
-    char echo[16384];
     int total = 0, n;
-    while ((n = SSL_read(ssl, echo + total, sizeof(echo) - total - 1)) > 0) {
+    while ((n = SSL_read(ssl, echo + total, (int)cap - total - 1)) > 0) {
         total += n;
-        if (total >= (int)sizeof(echo) - 1) break;
+        if (total >= (int)cap - 1) break;
     }
     echo[total] = '\0';
 
     printf("\n--- Request #%d (target=%s) ---\n", req_num, host);
     printf("Echo: %s\n", echo);
     fflush(stdout);
+    free(echo);
 
     SSL_shutdown(ssl);
     SSL_free(ssl);

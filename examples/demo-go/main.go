@@ -44,6 +44,10 @@ func main() {
 	// X-Secret-Suffixed header, to show that text after a placeholder in
 	// the same header value arrives intact.
 	allowedSuffix := os.Getenv("SECRET_ALLOWED_SUFFIX")
+	// Optional: send the allowed secret only as the Authorization bearer
+	// token, not also as X-Secret-Allowed: a long token (a JWT) and the
+	// blocked secret then still fit one HTTP/2 HEADERS frame (16 KiB).
+	authOnly := os.Getenv("AUTH_HEADER_ONLY") == "true"
 
 	targetURL := os.Getenv("TARGET_URL")
 	if targetURL == "" {
@@ -78,9 +82,21 @@ func main() {
 	// fresh connection per request means a late attach is picked up on the very
 	// next request instead. ForceAttemptHTTP2 keeps the h2 path the HPACK test
 	// exercises.
+	//
+	// KEEP_ALIVE=true sends two requests per round on one connection
+	// instead (the second on a kept-alive connection), then closes it, so a
+	// connection opened before the attach is not kept. HTTP_VERSION=1.1
+	// keeps the client on HTTP/1.1 (its 4 KiB write buffer then cuts a
+	// long header line across TLS writes).
+	keepAlive := os.Getenv("KEEP_ALIVE") == "true"
 	transport := &http.Transport{
-		DisableKeepAlives: true,
+		DisableKeepAlives: !keepAlive,
 		ForceAttemptHTTP2: true,
+	}
+	if os.Getenv("HTTP_VERSION") == "1.1" {
+		transport.ForceAttemptHTTP2 = false
+		// A non-nil, empty TLSNextProto turns HTTP/2 off.
+		transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	}
 	// INSECURE_SKIP_VERIFY is opt-in and defaults off, so the standalone/
 	// human demo against a real endpoint (httpbin.org) keeps full cert
@@ -96,17 +112,19 @@ func main() {
 	}
 
 	requestCount := 0
-	for {
+	send := func() {
 		requestCount++
 		fmt.Printf("\n--- Request #%d ---\n", requestCount)
 
 		req, err := http.NewRequest("GET", targetURL, nil)
 		if err != nil {
 			log.Printf("Error creating request: %v", err)
-			continue
+			return
 		}
 
-		req.Header.Set("X-Secret-Allowed", keyAllowed)
+		if !authOnly {
+			req.Header.Set("X-Secret-Allowed", keyAllowed)
+		}
 		req.Header.Set("X-Secret-Blocked", keyBlocked)
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", keyAllowed))
 		if allowedSuffix != "" {
@@ -116,14 +134,21 @@ func main() {
 		resp, err := client.Do(req)
 		if err != nil {
 			log.Printf("Error: %v", err)
-		} else {
-			fmt.Printf("Status: %s\n", resp.Status)
-			fmt.Println("Response headers echoed back by httpbin:")
-			body, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			// The whole echo: the e2e length cases look for the whole
-			// value of secrets of up to 64 KiB in it.
-			fmt.Println(string(body))
+			return
+		}
+		fmt.Printf("Status: %s\n", resp.Status)
+		fmt.Println("Response headers echoed back by httpbin:")
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		// The whole echo: the e2e length cases look for the whole
+		// value of secrets of up to 64 KiB in it.
+		fmt.Println(string(body))
+	}
+	for {
+		send()
+		if keepAlive {
+			send()
+			transport.CloseIdleConnections()
 		}
 
 		fmt.Printf("\nWaiting %v before next request...\n", interval)

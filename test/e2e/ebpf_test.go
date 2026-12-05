@@ -89,9 +89,10 @@ var httpEchoSeq atomic.Uint32
 // httpEchoTargetURL retargets a demo manifest's TARGET_URL at the in-cluster
 // echo and enables the demo's opt-in InsecureSkipVerify (the echo presents a
 // self-signed cert). fqdn is the echo Service FQDN returned by
-// deployHTTPEchoServer. Indentation for the injected env entry is derived from
-// the matched line so the transform survives a reformat of the manifest.
-func httpEchoTargetURL(fqdn string) func(string) string {
+// deployHTTPEchoServer. extraEnv adds environment variables (name, value) to
+// the demo's. Indentation for the injected env entries is derived from the
+// matched line so the transform survives a reformat of the manifest.
+func httpEchoTargetURL(fqdn string, extraEnv ...[2]string) func(string) string {
 	const target = `value: "https://httpbin.org/headers"`
 	newURL := `value: "https://` + fqdn + `:8443/headers"`
 	return func(manifest string) string {
@@ -109,6 +110,10 @@ func httpEchoTargetURL(fqdn string) func(string) string {
 		replacement := newURL + "\n" +
 			itemIndent + "- name: INSECURE_SKIP_VERIFY\n" +
 			valueIndent + `value: "true"`
+		for _, kv := range extraEnv {
+			replacement += "\n" + itemIndent + "- name: " + kv[0] + "\n" +
+				valueIndent + "value: " + strconv.Quote(kv[1])
+		}
 		return strings.Replace(manifest, target, replacement, 1)
 	}
 }
@@ -117,6 +122,14 @@ func httpEchoTargetURL(fqdn string) func(string) string {
 // httpbin.org replacement) as a pod behind a Service, and returns its FQDN.
 // It mirrors deployTLSEchoServer but speaks HTTP/1.1 + HTTP/2 on :8443.
 func deployHTTPEchoServer(t *testing.T) string {
+	t.Helper()
+	return deployHTTPEchoServerEnv(t, nil)
+}
+
+// deployHTTPEchoServerEnv is deployHTTPEchoServer with environment variables
+// for the echo (VERIFY_JWT_KEY: see test/e2e/http-echo-server). The echo
+// pod's name is the FQDN's first label.
+func deployHTTPEchoServerEnv(t *testing.T, env []corev1.EnvVar) string {
 	t.Helper()
 
 	serverName := fmt.Sprintf("%s-%d", httpEchoServerName, httpEchoSeq.Add(1))
@@ -136,6 +149,7 @@ func deployHTTPEchoServer(t *testing.T) string {
 			Containers: []corev1.Container{{
 				Name:            "echo",
 				Image:           e2eImage("kloak-http-echo", "latest"),
+				Env:             env,
 				ImagePullPolicy: e2ePullPolicy(),
 				Ports:           []corev1.ContainerPort{{ContainerPort: 8443}},
 				ReadinessProbe: &corev1.Probe{

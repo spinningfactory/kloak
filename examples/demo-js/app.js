@@ -41,6 +41,9 @@ function makeRequest(url, headers) {
       // on that socket misses the rewrite permanently — a primary e2e flake.
       // A new connection each time lets a late attach be picked up next request.
       agent: false,
+      // Opt-in, test-only (as demo-go's): the e2e suite points the demo at
+      // an in-cluster echo with a self-signed certificate.
+      rejectUnauthorized: process.env.INSECURE_SKIP_VERIFY !== "true",
     };
 
     const req = https.request(reqOpts, (res) => {

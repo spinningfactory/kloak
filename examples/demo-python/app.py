@@ -13,6 +13,7 @@ When making requests to httpbin.org:
 import os
 import time
 import requests
+import urllib3
 
 
 def load_secret(file_env_var, default_value):
@@ -57,6 +58,11 @@ def main():
     else:
         print("✗ Kloak CA not found, using system CAs")
         verify = True
+    # Opt-in, test-only (as demo-go's): the e2e suite points the demo at an
+    # in-cluster echo with a self-signed certificate.
+    if os.getenv("INSECURE_SKIP_VERIFY") == "true":
+        verify = False
+        urllib3.disable_warnings()
 
     # Make requests in a loop
     request_count = 0
