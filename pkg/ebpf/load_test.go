@@ -51,6 +51,17 @@ func loadTestObjectsLedgerHash(t *testing.T) *tlsuprobeObjects {
 	return objs
 }
 
+// wireTCLedger fills tc_prog_array as wirePipeline does: the tc ledger's
+// GHASH stage and resume program in their slots.
+func wireTCLedger(t testing.TB, objs *tlsuprobeObjects) {
+	t.Helper()
+	for slot, prog := range map[uint32]*ebpf.Program{tcProgGhashStage: objs.TcGhashStage, tcProgLedgerResume: objs.TcLedger} {
+		if err := objs.TcProgArray.Put(slot, uint32(prog.FD())); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // skipUnlessRejected skips the test when the objects can't be loaded here (no
 // root, no BPF), but fails it when the verifier rejected a program: that is a
 // kloak bug on this kernel, and a kernel matrix must not pass by skipping.
@@ -189,7 +200,9 @@ func TestSecretMapOperations(t *testing.T) {
 	copy(key.Prefix[:], []byte("kl::abcd"))
 	var val secretValue
 	val.Len = 10
-	copy(val.RealSecret[:], []byte("my-secret!"))
+	val.Gen = 7
+	copy(val.AllowedHost[:], "example.com")
+	val.HostLen = 11
 
 	if err := objs.SecretMap.Update(&key, &val, 0); err != nil {
 		t.Fatalf("failed to put: %v", err)
@@ -203,8 +216,8 @@ func TestSecretMapOperations(t *testing.T) {
 	if got.Len != 10 {
 		t.Errorf("expected len=10, got %d", got.Len)
 	}
-	if string(got.RealSecret[:10]) != "my-secret!" {
-		t.Errorf("expected 'my-secret!', got %q", string(got.RealSecret[:10]))
+	if got.Gen != 7 || string(got.AllowedHost[:got.HostLen]) != "example.com" {
+		t.Errorf("got gen %d, host %q", got.Gen, got.AllowedHost[:got.HostLen])
 	}
 
 	// Delete

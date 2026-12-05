@@ -51,7 +51,6 @@ type secretKey struct {
 type secretValue struct {
 	Len         uint32
 	Gen         uint32 // generation of the entry's secret_chunks (secret_store.go)
-	RealSecret  [128]byte
 	HostLen     uint32
 	AllowedHost [64]byte
 	IpLen       uint32
@@ -624,9 +623,8 @@ func wirePipeline(objs *tlsuprobeObjects, dispatch *dispatchObjects) error {
 		prog *ebpf.Program
 		what string
 	}{
-		{objs.ProgArray, 1, objs.BpfXorPath, "bpf_xor_path"},    // AES-GCM ciphertext patching
-		{objs.ProgArray, 2, objs.BpfH_extract, "bpf_h_extract"}, // GHASH key H extraction
-		{objs.TcProgArray, 0, objs.TcGhashUpdate, "tc_ghash_update"},
+		{objs.ProgArray, 1, objs.BpfXorPath, "bpf_xor_path"},       // AES-GCM ciphertext patching
+		{objs.ProgArray, 2, objs.BpfH_extract, "bpf_h_extract"},    // GHASH key H extraction
 		{objs.TcProgArray, 1, objs.TcGhashStage, "tc_ghash_stage"}, // the tc ledger's GHASH stage (TC_PROG_GHASH_STAGE)
 		{objs.TcProgArray, 2, objs.TcLedger, "tc_ledger"},          // the tc ledger (TC_PROG_LEDGER_RESUME)
 	} {
@@ -789,7 +787,8 @@ func (m *TLSUprobeManager) attachTracepoints() error {
 		m.log.Debugw("Attached tracepoint", "group", t.group, "name", t.name)
 	}
 
-	// Attach kprobe on tcp_sendmsg to bridge xor_pending → tc_pending.
+	// Attach kprobe on tcp_sendmsg to publish xor_pending's references to the
+	// tc ledger (ledger_inbox).
 	// This runs after SSL_write encrypts and calls write/send, giving us
 	// access to the struct sock (source port) for per-connection keying.
 	// The SNI check records each connection's ClientHello SNI with a second
@@ -833,8 +832,8 @@ func (m *TLSUprobeManager) SetTCAttachMode(mode TCAttachMode) {
 // Pod attribution is preserved: the skb keeps its socket across the veth
 // boundary (veth_forward_skb does not orphan it), so bpf_skb_cgroup_id() at
 // host-veth ingress still returns the container's cgroup ID and the
-// (dst_ip, src_port, cgroup_id) tc_pending key built by the tcp_sendmsg
-// kprobe matches unchanged. The host-veth ingress point is also pre-NAT, so
+// (dst_ip, src_port, dst_port, cgroup_id) ledger_inbox key built by the
+// tcp_sendmsg kprobe matches unchanged. The host-veth ingress point is also pre-NAT, so
 // dst_ip/src_port still hold the values the kprobe recorded.
 //
 // Loopback is intentionally no longer patched: lo traffic never crosses the

@@ -286,14 +286,7 @@ func newLedgerFixtureSized(t *testing.T, recs, minFragment uint32) *ledgerFixtur
 		skipUnlessRejected(t, err)
 	}
 	t.Cleanup(func() { _ = objs.Close() })
-	for _, w := range []struct {
-		slot uint32
-		prog *ciliumebpf.Program
-	}{{0, objs.TcGhashUpdate}, {1, objs.TcGhashStage}, {2, objs.TcLedger}} {
-		if err := objs.TcProgArray.Put(w.slot, uint32(w.prog.FD())); err != nil {
-			t.Fatal(err)
-		}
-	}
+	wireTCLedger(t, objs)
 	return &ledgerFixture{objs: objs, cgroupID: selfCgroupID(t),
 		src: netip.MustParseAddr("10.42.0.7"), dst: netip.MustParseAddr("10.43.0.20"), sport: 41000}
 }
@@ -1063,6 +1056,25 @@ func TestTCLedgerMemoryBIO(t *testing.T) {
 	if ledgerCounter(t, f.objs, "ledger_membio_taken") == 0 {
 		t.Error("ledger_membio_taken not counted")
 	}
+}
+
+// TestTCLedgerIPv6: a connection over IPv6, which the kprobe and tc key by
+// its destination as is (BPF_PROG_RUN gives the skb a socket with the
+// packet's addresses), and another connection's records left alone.
+func TestTCLedgerIPv6(t *testing.T) {
+	f := newLedgerFixture(t)
+	f.src, f.dst = netip.MustParseAddr("fd42::7"), netip.MustParseAddr("fd43::20")
+	rng := rand.New(rand.NewPCG(383, 40))
+	s := newLedgerStream(t, rng, false, 21000, nil, []int{300}, nil, [][3]int{{2, 24, 0}})
+	other := f.conn(t, s) // nothing published: left alone
+	other.sendAll(t, 1448)
+	if !bytes.Equal(other.rx, s.stream) {
+		t.Error("another connection's record patched")
+	}
+	c := f.conn(t, s)
+	c.publish(t, nil)
+	c.sendAll(t, 1448)
+	c.done(t)
 }
 
 // TestTCLedgerSecondWrite: two writes published before either is sent (the

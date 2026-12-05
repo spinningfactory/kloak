@@ -55,7 +55,7 @@ _Static_assert(sizeof(struct xor_ref) == 24, "xor_ref layout");
 // carries a checksum, and tc ignores a slot whose checksum does not match.
 // ============================================================================
 
-// A connection as both sides see it: tc_pending's struct tc_dest_key plus the
+// A connection as both sides see it: struct tc_dest_key plus the
 // destination port. Without the port, two live sockets of one container can
 // share a key: Linux gives an ephemeral source port to several connections
 // whose destinations differ (__inet_hash_connect), so two connections to two
@@ -86,7 +86,7 @@ _Static_assert(sizeof(struct ledger_key) == 32, "ledger_key layout");
 // How long a slot (and the references in it) stays valid after the uprobe
 // looked the secrets up: the secret store keeps a generation whole for at
 // least 30 s after secret_map stops pointing at it.
-#define LEDGER_SLOT_TTL_NS 10000000000ULL // 10 s, as TC_PENDING_TTL_NS
+#define LEDGER_SLOT_TTL_NS 10000000000ULL // 10 s
 #define LEDGER_REC_TTL_NS 25000000000ULL  // a decided record re-applies its deltas
                                           // (retransmissions) until created_at + 25 s
 
@@ -302,7 +302,7 @@ _Static_assert(sizeof(struct ledger_conn) == 112 + 168 * LEDGER_MAX_WRITES,
 // record, its pieces as spans (ledger_range minus seq, ct_off = the piece's
 // rec_off), with next_prog = TC_PROG_LEDGER_RESUME, and tail-calls
 // TC_PROG_GHASH_STAGE.
-// tc_prog_array slots: 0 tc_ghash_update (until the switchover), 1 the GHASH
+// tc_prog_array slots: 0 unused (tc_ghash_update's, before the ledger), 1 the GHASH
 // stage, 2 the ledger's resume program, 3 spare: max_entries becomes
 // TC_PROG_ARRAY_LEN.
 // ============================================================================

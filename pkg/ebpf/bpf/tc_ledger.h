@@ -20,9 +20,8 @@
 // seen yet, while another CPU holds the ledger, when the skb cannot be made
 // writable) is dropped: TCP sends it again.
 //
-// The other connections keep the single-record path (tc_pending, filled by
-// today's kprobe) until the producer switches over: a connection is the
-// ledger's when it has a ledger_inbox entry or a ledger.
+// A connection is the ledger's when it has a ledger_inbox entry or a
+// ledger; every other segment leaves as it is.
 
 #ifndef KLOAK_TC_LEDGER_H
 #define KLOAK_TC_LEDGER_H
@@ -1164,7 +1163,7 @@ static __always_inline int ledger_begin(struct __sk_buff *skb, struct ledger_pkt
   return LEDGER_CONTINUE;
 }
 
-// ledger_key_of is the ledger's key of a tc_pending key and the segment's
+// ledger_key_of is the ledger's key of a tc_dest_key and the segment's
 // destination port (network byte order).
 static __always_inline void ledger_key_of(struct ledger_key *k,
                                           const struct tc_dest_key *key,

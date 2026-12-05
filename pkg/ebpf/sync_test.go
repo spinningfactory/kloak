@@ -105,7 +105,6 @@ func shadowSecret(name, ns, ownerName string, data map[string][]byte) *corev1.Se
 
 func TestSyncSecrets_BasicSync(t *testing.T) {
 	st := newTestStore(t)
-	m := st.secrets
 	reader := newFakeClient(
 		enabledSecret("my-secret", "default",
 			map[string][]byte{"api-key": []byte("my-real-secret-value!")}, nil, nil),
@@ -120,15 +119,11 @@ func TestSyncSecrets_BasicSync(t *testing.T) {
 	// Verify the key was stored (first 8 bytes of shadow prefix)
 	var key secretKey
 	copy(key.Prefix[:], []byte("kl::abcd"))
-	var val secretValue
-	if err := m.Lookup(&key, &val); err != nil {
-		t.Fatalf("secret not found in map: %v", err)
-	}
-
+	val, real := storedReal(t, st, key)
 	if val.Len != 21 {
 		t.Errorf("expected len=21, got %d", val.Len)
 	}
-	got := string(val.RealSecret[:val.Len])
+	got := string(real)
 	if got != "my-real-secret-value!" {
 		t.Errorf("expected real secret 'my-real-secret-value!', got %q", got)
 	}
@@ -294,7 +289,6 @@ func TestSyncSecrets_StaleEntryPruning(t *testing.T) {
 
 func TestSyncSecrets_Update(t *testing.T) {
 	st := newTestStore(t)
-	m := st.secrets
 
 	// Initial value
 	reader1 := newFakeClient(
@@ -320,12 +314,8 @@ func TestSyncSecrets_Update(t *testing.T) {
 
 	var key secretKey
 	copy(key.Prefix[:], []byte("kl::abcd"))
-	var val secretValue
-	if err := m.Lookup(&key, &val); err != nil {
-		t.Fatalf("secret not found: %v", err)
-	}
-
-	got := string(val.RealSecret[:val.Len])
+	_, real := storedReal(t, st, key)
+	got := string(real)
 	if got != "new-secret-value-here" {
 		t.Errorf("expected updated value 'new-secret-value-here', got %q", got)
 	}
@@ -664,7 +654,8 @@ func TestHuffmanEntry(t *testing.T) {
 		if len(p.shadow) != len(p.real) || secrets.HuffmanBits(p.shadow) != secrets.HuffmanBits(p.real) {
 			t.Fatalf("%q is not a shadow of %q", p.shadow, p.real)
 		}
-		key, val, err := huffmanEntry(p.shadow, p.real, &raw)
+		e, err := huffmanStoreEntry(p.shadow, p.real, &raw)
+		key, val := e.key, e.val
 		if err != nil {
 			t.Fatalf("%q: %v", p.shadow, err)
 		}
@@ -675,11 +666,10 @@ func TestHuffmanEntry(t *testing.T) {
 		}
 		// Huffman(real) as hpack encodes it, with no EOS byte appended: it is
 		// as long as Huffman(shadow).
-		var wantReal [len(val.RealSecret)]byte
-		copy(wantReal[:], huffReal)
-		if int(val.Len) != len(huffShadow) || val.RealSecret != wantReal {
-			t.Errorf("%q: real %x (len %d), want %x", p.shadow, val.RealSecret, val.Len, huffReal)
+		if int(val.Len) != len(huffShadow) {
+			t.Errorf("%q: len %d, want %d", p.shadow, val.Len, len(huffShadow))
 		}
+		checkChunks(t, p.shadow, e.chunks, huffShadow, huffReal, val.PadBits)
 		if want := uint8((8 - secrets.HuffmanBits(p.shadow)%8) % 8); val.PadBits != want {
 			t.Errorf("%q: pad bits %d, want %d", p.shadow, val.PadBits, want)
 		}
@@ -738,8 +728,8 @@ func TestApplySecrets_HuffmanEntry(t *testing.T) {
 	if err := m.Lookup(&key, &raw); err != nil {
 		t.Fatalf("placeholder entry: %v", err)
 	}
-	if raw.PadBits != 0 || int(raw.Len) != len(p.real) || string(raw.RealSecret[:raw.Len]) != p.real {
-		t.Errorf("placeholder entry: len %d, pad bits %d, real %q", raw.Len, raw.PadBits, raw.RealSecret[:raw.Len])
+	if _, real := storedReal(t, st, key); raw.PadBits != 0 || int(raw.Len) != len(p.real) || string(real) != p.real {
+		t.Errorf("placeholder entry: len %d, pad bits %d, real %q", raw.Len, raw.PadBits, real)
 	}
 	hkey, want, err := huffmanEntry(p.shadow, p.real, &raw)
 	if err != nil {

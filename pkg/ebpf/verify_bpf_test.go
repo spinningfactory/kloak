@@ -102,7 +102,7 @@ type ref struct {
 }
 
 // write sends payload in one crypto/tls Write and returns the references
-// the uprobe staged for it (none: nil), and the inline patches' offsets.
+// the uprobe staged for it (none: nil), as prescanWrite reads them too.
 func (f *verifyFixture) write(t *testing.T, payload []byte) (refs []ref, patches []prescanPatch) {
 	t.Helper()
 	patches = prescanWrite(t, f.objs, f.addr, payload)
@@ -153,7 +153,7 @@ func (f *verifyFixture) counters(t *testing.T, names ...string) map[string]uint6
 
 var verifyCounters = []string{
 	"xor_prescan_match", "xor_verify_mismatch", "xor_verify_no_chunk",
-	"xor_verify_gen0", "xor_verify_busy", "xor_shadow_read_fail", "xor_ref_no_inline",
+	"xor_verify_gen0", "xor_verify_busy", "xor_shadow_read_fail",
 }
 
 // checkCounters checks how much each of verifyCounters moved since before:
@@ -176,8 +176,7 @@ func realOfLen(n int) string {
 // TestXorPathVerifiesPlaceholders checks that a placeholder of any length
 // (one chunk of the store or many, starting anywhere in the write) gets a
 // reference when all its bytes are the stored shadow, and none when one byte
-// differs, wherever that byte is; and that only those of at most
-// SECRET_MAX_LEN bytes get today's inline patch.
+// differs, wherever that byte is.
 func TestXorPathVerifiesPlaceholders(t *testing.T) {
 	lens := []int{8, 9, 20, 128, 129, 255, 256, 257, 1000, 4096, 65536}
 	var reals []string
@@ -199,16 +198,10 @@ func TestXorPathVerifiesPlaceholders(t *testing.T) {
 			if want := []ref{f.wantRef(t, shadow, off)}; !slices.Equal(refs, want) {
 				t.Errorf("refs %+v, want %+v", refs, want)
 			}
-			want := map[string]uint64{"xor_prescan_match": 1}
-			if n > 128 {
-				want["xor_ref_no_inline"] = 1
-				if patches != nil {
-					t.Errorf("inline patches %v for a %d-byte placeholder", patches, n)
-				}
-			} else if len(patches) != 1 || patches[0].offset != uint32(off) {
-				t.Errorf("inline patches %v, want one at %d", patches, off)
+			if len(patches) != 1 || patches[0].offset != uint32(off) {
+				t.Errorf("staged %v, want one at %d", patches, off)
 			}
-			f.checkCounters(t, before, want)
+			f.checkCounters(t, before, map[string]uint64{"xor_prescan_match": 1})
 		})
 
 		// One byte off, past the key: anywhere in the first chunk, on
@@ -281,7 +274,7 @@ func TestXorPathVerifiesHuffmanPlaceholder(t *testing.T) {
 		t.Errorf("refs %+v, want %+v", refs, want)
 	}
 	if len(patches) != 1 {
-		t.Errorf("inline patches %v, want 1", patches)
+		t.Errorf("staged %v, want 1", patches)
 	}
 	f.checkCounters(t, before, map[string]uint64{"xor_prescan_match": 1})
 

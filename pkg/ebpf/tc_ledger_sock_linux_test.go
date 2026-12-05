@@ -87,14 +87,7 @@ func newVethPod(t *testing.T) *vethPod {
 	t.Helper()
 	e := newTCTestEnv(t) // this goroutine's thread, in a new host-side netns
 	objs := loadTestObjects(t)
-	for _, w := range []struct {
-		slot uint32
-		prog *ciliumebpf.Program
-	}{{0, objs.TcGhashUpdate}, {1, objs.TcGhashStage}, {2, objs.TcLedger}} {
-		if err := objs.TcProgArray.Put(w.slot, uint32(w.prog.FD())); err != nil {
-			t.Fatal(err)
-		}
-	}
+	wireTCLedger(t, objs)
 
 	pod := newNetns(t)
 	podNS, err := netlink.NewHandleAt(netns.NsHandle(pod.Fd()), unix.NETLINK_ROUTE)

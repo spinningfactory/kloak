@@ -423,7 +423,7 @@ struct ledger_piece {
 //
 // GHASH alignment: the tag delta is the sum over changed ciphertext blocks
 // b (0-based) of delta_b * H^(ct_blocks - b + 1) (the AAD block comes
-// first; the length block, unchanged, last: tc_ghash_update's convention).
+// first; the length block, unchanged, last: the GHASH engine's convention).
 // A Horner pass over the piece's blocks, acc = (acc ^ delta_b) * H for b =
 // first_block .. last_block, leaves acc = sum delta_b * H^(last_block - b +
 // 1); multiplied by H^tail_power it is the piece's share of the tag delta,

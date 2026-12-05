@@ -140,68 +140,68 @@ func TestDataplaneCollector(t *testing.T) {
 		t.Fatalf("%d series without a source", len(vals))
 	}
 
-	src := &fakeCounters{vals: counters(map[string]uint64{"tc_patched": 7, "sni_deny": 2})}
+	src := &fakeCounters{vals: counters(map[string]uint64{"kprobe_bridge": 7, "sni_deny": 2})}
 	c.setSource(src)
 	vals, classes := gatherEvents(t, c)
 	if len(vals) != len(dataplaneEvents) {
 		t.Fatalf("%d series, want one per event (%d)", len(vals), len(dataplaneEvents))
 	}
-	if vals["tc_patched"] != 7 || vals["sni_deny"] != 2 || vals["tc_entry"] != 0 {
+	if vals["kprobe_bridge"] != 7 || vals["sni_deny"] != 2 || vals["tc_entry"] != 0 {
 		t.Errorf("totals %v", vals)
 	}
-	if classes["sni_deny"] != "refused" || classes["tc_patched"] != "info" || classes["kprobe_bridge_h_fail"] != "unrewritten" {
+	if classes["sni_deny"] != "refused" || classes["kprobe_bridge"] != "info" || classes["kprobe_bridge_h_fail"] != "unrewritten" {
 		t.Errorf("classes %v", classes)
 	}
 
 	// Counting on.
-	src.vals = counters(map[string]uint64{"tc_patched": 10, "sni_deny": 2})
-	if vals, _ = gatherEvents(t, c); vals["tc_patched"] != 10 {
-		t.Errorf("tc_patched %v, want 10", vals["tc_patched"])
+	src.vals = counters(map[string]uint64{"kprobe_bridge": 10, "sni_deny": 2})
+	if vals, _ = gatherEvents(t, c); vals["kprobe_bridge"] != 10 {
+		t.Errorf("kprobe_bridge %v, want 10", vals["kprobe_bridge"])
 	}
 
 	// A failed read: the last totals.
 	src.err = errors.New("map closed")
-	if vals, _ = gatherEvents(t, c); vals["tc_patched"] != 10 || len(vals) != len(dataplaneEvents) {
-		t.Errorf("after a failed read: %d series, tc_patched %v", len(vals), vals["tc_patched"])
+	if vals, _ = gatherEvents(t, c); vals["kprobe_bridge"] != 10 || len(vals) != len(dataplaneEvents) {
+		t.Errorf("after a failed read: %d series, kprobe_bridge %v", len(vals), vals["kprobe_bridge"])
 	}
 
 	// The data plane loaded again: its counters start at 0. The totals carry
 	// on from 10 and 2.
 	c.clearSource(&fakeCounters{}) // another source's clear changes nothing
-	reloaded := &fakeCounters{vals: counters(map[string]uint64{"tc_patched": 3})}
+	reloaded := &fakeCounters{vals: counters(map[string]uint64{"kprobe_bridge": 3})}
 	c.clearSource(src)
 	if vals, _ = gatherEvents(t, c); len(vals) != 0 {
 		t.Errorf("%d series after the source was cleared", len(vals))
 	}
 	c.setSource(reloaded)
-	if vals, _ = gatherEvents(t, c); vals["tc_patched"] != 13 || vals["sni_deny"] != 2 {
-		t.Errorf("after a reload: tc_patched %v (want 13), sni_deny %v (want 2)", vals["tc_patched"], vals["sni_deny"])
+	if vals, _ = gatherEvents(t, c); vals["kprobe_bridge"] != 13 || vals["sni_deny"] != 2 {
+		t.Errorf("after a reload: kprobe_bridge %v (want 13), sni_deny %v (want 2)", vals["kprobe_bridge"], vals["sni_deny"])
 	}
-	reloaded.vals = counters(map[string]uint64{"tc_patched": 5, "sni_deny": 1})
-	if vals, _ = gatherEvents(t, c); vals["tc_patched"] != 15 || vals["sni_deny"] != 3 {
-		t.Errorf("counting on after a reload: tc_patched %v (want 15), sni_deny %v (want 3)", vals["tc_patched"], vals["sni_deny"])
+	reloaded.vals = counters(map[string]uint64{"kprobe_bridge": 5, "sni_deny": 1})
+	if vals, _ = gatherEvents(t, c); vals["kprobe_bridge"] != 15 || vals["sni_deny"] != 3 {
+		t.Errorf("counting on after a reload: kprobe_bridge %v (want 15), sni_deny %v (want 3)", vals["kprobe_bridge"], vals["sni_deny"])
 	}
 
 	// The counters going down on the same source: a reset too.
-	reloaded.vals = counters(map[string]uint64{"tc_patched": 1, "sni_deny": 1})
-	if vals, _ = gatherEvents(t, c); vals["tc_patched"] != 16 || vals["sni_deny"] != 3 {
-		t.Errorf("a reset in place: tc_patched %v (want 15 + 1), sni_deny %v (want 3)", vals["tc_patched"], vals["sni_deny"])
+	reloaded.vals = counters(map[string]uint64{"kprobe_bridge": 1, "sni_deny": 1})
+	if vals, _ = gatherEvents(t, c); vals["kprobe_bridge"] != 16 || vals["sni_deny"] != 3 {
+		t.Errorf("a reset in place: kprobe_bridge %v (want 15 + 1), sni_deny %v (want 3)", vals["kprobe_bridge"], vals["sni_deny"])
 	}
 
 	// A data plane that already counted past the totals when it is set adds
 	// to them all the same.
-	c.setSource(&fakeCounters{vals: counters(map[string]uint64{"tc_patched": 40})})
-	if vals, _ = gatherEvents(t, c); vals["tc_patched"] != 56 || vals["sni_deny"] != 3 {
-		t.Errorf("another data plane: tc_patched %v (want 16 + 40), sni_deny %v (want 3)", vals["tc_patched"], vals["sni_deny"])
+	c.setSource(&fakeCounters{vals: counters(map[string]uint64{"kprobe_bridge": 40})})
+	if vals, _ = gatherEvents(t, c); vals["kprobe_bridge"] != 56 || vals["sni_deny"] != 3 {
+		t.Errorf("another data plane: kprobe_bridge %v (want 16 + 40), sni_deny %v (want 3)", vals["kprobe_bridge"], vals["sni_deny"])
 	}
 
 	// A controller restarted on the pinned data plane (a new process: a new
 	// collector) reports the counters as the map holds them, which carry on
 	// from the previous controller's: no reset for Prometheus.
 	next := newDataplaneCollector()
-	next.setSource(&fakeCounters{vals: counters(map[string]uint64{"tc_patched": 41})})
-	if vals, _ = gatherEvents(t, next); vals["tc_patched"] != 41 {
-		t.Errorf("an adopted data plane: tc_patched %v, want the map's 41", vals["tc_patched"])
+	next.setSource(&fakeCounters{vals: counters(map[string]uint64{"kprobe_bridge": 41})})
+	if vals, _ = gatherEvents(t, next); vals["kprobe_bridge"] != 41 {
+		t.Errorf("an adopted data plane: kprobe_bridge %v, want the map's 41", vals["kprobe_bridge"])
 	}
 }
 

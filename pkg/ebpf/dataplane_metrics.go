@@ -79,8 +79,6 @@ var debugEvents = []dataplaneEvent{
 	{"xor_secret_found", eventInfo},
 	{"xor_delta_done", eventInfo},
 	{"tc_entry", eventInfo},
-	{"tc_match", eventInfo},
-	{"tc_patched", eventInfo},
 	{"kprobe_bridge", eventInfo},
 	{"kprobe_bridge_no_entry", eventInfo},
 	// No H for the connection: its staged patches are dropped, and the
@@ -122,9 +120,6 @@ var debugEvents = []dataplaneEvent{
 	// ran past the end of its write: it goes out unchanged.
 	{"xor_shadow_read_fail", eventUnrewritten},
 	{"xor_placeholder_cut", eventUnrewritten},
-	// tc found the patch's bytes outside its record's application data and
-	// left the record as the TLS library wrote it.
-	{"tc_patch_out_of_record", eventUnrewritten},
 	// The uprobe's whole-placeholder verification against the secret store
 	// (a placeholder whose key matched): its bytes differ from the stored
 	// shadow, a chunk of its generation is missing, the entry has no
@@ -137,7 +132,6 @@ var debugEvents = []dataplaneEvent{
 	// The write confirmed more candidates than the prescan verifies: the
 	// rest go out as written.
 	{"xor_prescan_budget", eventUnrewritten},
-	{"xor_ref_no_inline", eventInfo},
 	// The thread's uprobe state could not be had: the write is not
 	// rewritten.
 	{"xor_chain_unavailable", eventUnrewritten},

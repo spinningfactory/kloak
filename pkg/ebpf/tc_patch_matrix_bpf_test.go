@@ -13,14 +13,21 @@ import (
 	"math/rand/v2"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	ciliumebpf "github.com/cilium/ebpf"
 )
 
-// maxPatchLen is the longest patch tc takes: SECRET_MAX_LEN, the size of a
-// staged patch's XOR delta.
-var maxPatchLen = len(tlsuprobeTcPendingVal{}.Patches[0].XorDelta)
+// maxPatchLen is the longest patch the matrix tries at every length and
+// alignment (the limit of tc's inline patches before the tc ledger): longer
+// ones are tried at a few lengths, and the GHASH stage's own tests take
+// spans of any length (TestTCGhashStageSpans).
+const maxPatchLen = 128
+
+// tlsNonceUnknown is TLS_NONCE_UNKNOWN: a slot whose TLS version the kprobe
+// does not know.
+const tlsNonceUnknown = 0xFF
 
 // tcMSS is the TCP payload of a full segment on a 1500-byte MTU link with
 // timestamps, where the matrix cuts records that span segments.
@@ -28,8 +35,10 @@ const tcMSS = 1448
 
 // tcConn is one TLS connection as tc_egress_patch sees it: the AES-GCM
 // protection of its records, done here with crypto/cipher, the TCP stream
-// they leave on, and its state in the BPF maps (tls_conn_state: H and the
-// TLS version; tc_pending: what the tcp_sendmsg kprobe staged for a write).
+// they leave on, and its state in the BPF maps (ledger_inbox: what the
+// tcp_sendmsg kprobe published for its writes, with references to secret
+// store entries of their own; the tc ledger's state, ledger_conns: the
+// objects are loaded with ledger_storage_hash).
 type tcConn struct {
 	objs     *tlsuprobeObjects
 	vers     uint16 // tls.VersionTLS12 or tls.VersionTLS13
@@ -41,8 +50,12 @@ type tcConn struct {
 	src, dst netip.Addr
 	sport    uint16
 	tgid     uint32
-	ssl      uint64
 	cgroupID uint64
+	id       int
+	// versionKnown: the kprobe publishes the write's TLS version (else the
+	// ledger tells it from the record's length).
+	versionKnown bool
+	entries      []*stageEntry // the store entries of the writes staged
 }
 
 // tcRecord is an application_data record as the TLS library sent it.
@@ -61,10 +74,13 @@ type tcPatch struct {
 	real   []byte // same length
 }
 
-// newTCConn returns connection id (a distinct source port and SSL object)
-// of the given TLS version, with an AES key of keyLen bytes, its H stored in
-// tls_conn_state with the version known. Its map entries are removed when
-// the test ends.
+// tcMembioWrites numbers the memory-BIO writes staged (ledger_slot.membio_id).
+var tcMembioWrites atomic.Uint32
+
+// newTCConn returns connection id (a distinct source port) of the given TLS
+// version, with an AES key of keyLen bytes, its version known. objs must be
+// loaded with ledger_storage_hash (loadTestObjectsLedgerHash) and wired
+// (wireTCLedger). Its map entries are removed when the test ends.
 func newTCConn(t *testing.T, objs *tlsuprobeObjects, cgroupID uint64, vers uint16, keyLen, id int) *tcConn {
 	t.Helper()
 	key := make([]byte, keyLen)
@@ -83,7 +99,7 @@ func newTCConn(t *testing.T, objs *tlsuprobeObjects, cgroupID uint64, vers uint1
 		objs: objs, vers: vers, aead: aead,
 		recSeq: uint64(id) << 8, tcpSeq: 1000 + uint32(id)<<20,
 		src: netip.MustParseAddr("10.42.0.7"), dst: netip.AddrFrom4([4]byte{10, 43, byte(id >> 8), byte(id)}),
-		sport: 40000 + uint16(id), tgid: 4343, ssl: 0x7f00beef0000 + uint64(id)<<12, cgroupID: cgroupID,
+		sport: 40000 + uint16(id), tgid: 4343, cgroupID: cgroupID, id: id, versionKnown: true,
 	}
 	block.Encrypt(c.h[:], make([]byte, 16))
 	ivLen := 12
@@ -91,41 +107,36 @@ func newTCConn(t *testing.T, objs *tlsuprobeObjects, cgroupID uint64, vers uint1
 		ivLen = 4
 	}
 	c.iv = bytes.Repeat([]byte{byte(id)}, ivLen)
-	c.setVersionKnown(t, true)
-	t.Cleanup(func() {
-		ck := c.connKey()
-		dk := c.destKey()
-		_ = objs.TlsConnState.Delete(&ck)
-		_ = objs.TcPending.Delete(&dk)
-		_ = objs.TcTagPending.Delete(&dk)
-	})
+	t.Cleanup(func() { c.forget(t) })
 	return c
 }
 
-func (c *tcConn) connKey() tlsuprobeTlsConnKey {
-	return tlsuprobeTlsConnKey{Tgid: c.tgid, SslPtr: c.ssl}
+// ledgerKey is the connection's ledger_inbox and ledger_conns key.
+func (c *tcConn) ledgerKey() tlsuprobeLedgerKey {
+	return tlsuprobeLedgerKey{DstIp: c.dst.As16(), SrcPort: netPort(c.sport), DstPort: netPort(443), CgroupId: c.cgroupID}
 }
 
-// destKey is the connection's tc_pending and tc_tag_pending key.
-func (c *tcConn) destKey() tlsuprobeTcDestKey {
-	var port [2]byte
-	binary.BigEndian.PutUint16(port[:], c.sport)
-	return tlsuprobeTcDestKey{DstIp: c.dst.As16(), SrcPort: binary.NativeEndian.Uint16(port[:]), CgroupId: c.cgroupID}
-}
-
-// setVersionKnown stores the connection's H, and its TLS version, or the
-// version as unknown (TLS libraries without a version offset: tc then
-// tells the version from the record's length).
-func (c *tcConn) setVersionKnown(t *testing.T, known bool) {
+// forget removes what the connection left in the maps: its inbox, its
+// ledger and decided records (BPF_PROG_RUN's sockets acknowledge nothing,
+// so the ledger would keep them for LEDGER_REC_TTL_NS), and its writes'
+// store entries. Its next write starts a ledger of its own, at its anchor.
+func (c *tcConn) forget(t *testing.T) {
 	t.Helper()
-	cs := tlsuprobeTlsConnState{GhashH: c.h, CipherType: 1, NonceLen: 0xFF} // AES-GCM
-	if known {
-		cs.NonceLen = uint8(c.explicitNonceLen())
+	k := c.ledgerKey()
+	var lc tlsuprobeLedgerConn
+	if c.objs.LedgerConns.Lookup(&k, &lc) == nil {
+		for ord := lc.RecFirst; ord != lc.RecNext; ord++ {
+			_ = c.objs.LedgerRecs.Delete(&tlsuprobeLedgerRecKey{Id: lc.Id, Ord: ord})
+		}
 	}
-	ck := c.connKey()
-	if err := c.objs.TlsConnState.Update(&ck, &cs, ciliumebpf.UpdateAny); err != nil {
-		t.Fatal(err)
+	_ = c.objs.LedgerInbox.Delete(&k)
+	_ = c.objs.LedgerConns.Delete(&k)
+	for _, e := range c.entries {
+		for idx := 0; idx*secretChunkLenForTest < len(e.delta); idx++ {
+			_ = c.objs.SecretChunks.Delete(&tlsuprobeSecretChunkKey{Key: e.key, Gen: e.gen, Idx: uint32(idx)})
+		}
 	}
+	c.entries = nil
 }
 
 func (c *tcConn) explicitNonceLen() int {
@@ -212,36 +223,53 @@ func newTCPatch(rng *rand.Rand, off, n int) tcPatch {
 	return x
 }
 
-// stage writes the tc_pending entry the tcp_sendmsg kprobe stages for a
-// write of writeLen plaintext bytes: anchored to the TCP sequence number
-// its first record starts at (a socket BIO), or with writeSeq 0 matched by
-// record framing alone (a memory BIO: Node.js, Bun).
-//
-// TODO(kloak#383): phase 1 replaces the staged XOR deltas with references
-// to the secret store; this is the one place that changes.
-func (c *tcConn) stage(t *testing.T, writeSeq uint32, writeLen int, patches ...tcPatch) {
+// stage publishes, as the tcp_sendmsg kprobe does, a write of writeLen
+// plaintext bytes carrying the patches, each a reference to a store entry
+// of its own (shadow XOR real): anchored at writeSeq, the TCP sequence
+// number of its first record (a socket BIO), or, for a memory-BIO write
+// (Node.js, Bun), at the send's write_seq, before its record, which the
+// ledger matches by its length.
+func (c *tcConn) stage(t *testing.T, writeSeq uint32, membio bool, writeLen int, patches ...tcPatch) {
 	t.Helper()
-	if len(patches) > len(tlsuprobeTcPendingVal{}.Patches) {
-		t.Fatalf("%d patches: tc_pending holds %d", len(patches), len(tlsuprobeTcPendingVal{}.Patches))
+	if len(patches) > ghashJobMaxSpans {
+		t.Fatalf("%d patches: a write carries %d references", len(patches), ghashJobMaxSpans)
 	}
-	var pv tlsuprobeTcPendingVal
-	pv.Tgid, pv.SslPtr, pv.Active = c.tgid, c.ssl, 1
-	pv.PatchCount = uint32(len(patches))
-	pv.PlaintextLen = uint32(writeLen)
-	pv.WriteSeq = writeSeq
-	pv.CreatedAt = monotonicNow(t)
+	k := c.ledgerKey()
+	var in tlsuprobeLedgerInbox
+	err := c.objs.LedgerInbox.Lookup(&k, &in)
+	if errors.Is(err, ciliumebpf.ErrKeyNotExist) {
+		in = tlsuprobeLedgerInbox{Epoch: 0x383, NextSeq: 1} // cookie 0: not checked (test runs get new sockets)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	sl := tlsuprobeLedgerSlot{Seq: in.NextSeq, CreatedAt: monotonicNow(t), H: c.h,
+		WriteSeq: writeSeq, WriteLen: uint32(writeLen), NonceLen: tlsNonceUnknown, N_refs: uint32(len(patches))}
+	if c.versionKnown {
+		sl.Version, sl.NonceLen = c.vers, uint8(c.explicitNonceLen())
+	}
+	if membio {
+		// The ledger decides a memory-BIO write once, node-wide: each id
+		// is the process's and a write counter's, unique in the test.
+		sl.Flags = ledgerSlotMembio
+		sl.MembioId = uint64(c.tgid)<<32 | uint64(tcMembioWrites.Add(1))
+	}
 	for i, x := range patches {
-		if len(x.shadow) > maxPatchLen {
-			t.Fatalf("a %d-byte patch: tc_pending holds %d", len(x.shadow), maxPatchLen)
-		}
-		pv.Patches[i].SecretOffset = uint32(x.off)
-		pv.Patches[i].SecretLen = uint32(len(x.shadow))
+		e := &stageEntry{gen: 1, delta: make([]byte, len(x.shadow))}
 		for j := range x.shadow {
-			pv.Patches[i].XorDelta[j] = x.shadow[j] ^ x.real[j]
+			e.delta[j] = x.shadow[j] ^ x.real[j]
 		}
+		n := len(c.entries)
+		for j, b := range []byte{'k', 'l', ':', 'm', byte(c.id >> 8), byte(c.id), byte(n >> 8), byte(n)} {
+			e.key.Prefix[j] = int8(b)
+		}
+		e.put(t, c.objs)
+		c.entries = append(c.entries, e)
+		sl.Refs[i] = tlsuprobeXorRef{Key: e.key, Gen: e.gen, WriteOff: uint32(x.off), Len: uint32(len(x.shadow))}
 	}
-	dk := c.destKey()
-	if err := c.objs.TcPending.Update(&dk, &pv, ciliumebpf.UpdateAny); err != nil {
+	sl.Csum = slotCsum(t, &sl)
+	in.Slot[sl.Seq%uint64(len(in.Slot))] = sl
+	in.NextSeq++
+	if err := c.objs.LedgerInbox.Update(&k, &in, ciliumebpf.UpdateAny); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -262,12 +290,28 @@ func (c *tcConn) segments(stream []byte, seq uint32, cuts ...int) [][]byte {
 }
 
 // send runs each frame through tc_egress_patch, in order, and returns the
-// TCP payloads that left, concatenated.
+// TCP payloads that left, concatenated. A frame tc drops is sent again, as
+// TCP would, up to 3 times: the ledger drops a segment it can't pass yet
+// (one past a header it has not seen, or over its per-packet budget).
 func (c *tcConn) send(t *testing.T, frames ...[]byte) []byte {
 	t.Helper()
 	var out []byte
 	for _, f := range frames {
-		o := runTC(t, c.objs.TcEgressPatch, f)
+		var o []byte
+		for try := 0; ; try++ {
+			buf := make([]byte, len(f))
+			ret, err := c.objs.TcEgressPatch.Run(&ciliumebpf.RunOptions{Data: f, DataOut: buf})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ret == tcPass {
+				o = buf
+				break
+			}
+			if ret != tcShot || try == 3 {
+				t.Fatalf("frame at seq %d: verdict %d after %d tries", binary.BigEndian.Uint32(f[l4Offset(f)+4:]), int32(ret), try+1)
+			}
+		}
 		out = append(out, o[l4Offset(o)+20:]...)
 	}
 	return out
@@ -409,72 +453,41 @@ func diffRange(got, want []byte) string {
 
 // checkPatched sends a one-record write of writeLen bytes carrying the
 // patches through tc, in one frame (a GSO packet) or with mss in segments of
-// that many bytes, and checks that the receiver gets it patched, that the
-// tc_pending entry is used up, and that no deferred tag is left behind.
+// that many bytes, and checks that the receiver gets it patched.
 func (c *tcConn) checkPatched(t *testing.T, name string, rng *rand.Rand, mss, writeLen int, anchored, versionKnown bool, patches ...tcPatch) bool {
 	t.Helper()
-	c.setVersionKnown(t, versionKnown)
-	dk := c.destKey()
-	_ = c.objs.TcTagPending.Delete(&dk)
+	c.forget(t)
+	c.versionKnown = versionKnown
 	write := tcWrite(rng, writeLen, patches...)
 	r := c.seal(write)
-	writeSeq := uint32(0)
-	if anchored {
-		writeSeq = r.seq
-	}
-	c.stage(t, writeSeq, writeLen, patches...)
+	c.stage(t, r.seq, !anchored, writeLen, patches...)
 	var cuts []int
 	if mss > 0 {
-		cuts = tagWhole(mssCuts(len(r.wire), mss), len(r.wire))
+		cuts = mssCuts(len(r.wire), mss)
 	}
 	frames := c.segments(r.wire, r.seq, cuts...)
 	v := c.judge(t, c.send(t, frames...), []tcRecord{r}, [][]byte{tcPatched(write, patches...)})
-	ok := true
 	if !v.patched() {
 		t.Errorf("%s (%d segments, anchored %v, version known %v): %s", name, len(frames), anchored, versionKnown, v)
-		ok = false
+		return false
 	}
-	var pv tlsuprobeTcPendingVal
-	if err := c.objs.TcPending.Lookup(&dk, &pv); err != nil || pv.Active != 0 {
-		t.Errorf("%s: tc_pending entry after the record: active %d, %v", name, pv.Active, err)
-		ok = false
-	}
-	var tv tlsuprobeTcTagVal
-	if err := c.objs.TcTagPending.Lookup(&dk, &tv); !errors.Is(err, ciliumebpf.ErrKeyNotExist) {
-		t.Errorf("%s: a deferred tag is left: %v", name, err)
-		ok = false
-	}
-	return ok
+	return true
 }
 
-// tagWhole moves a cut that would split the record's tag (its last 16
-// bytes, the record ending at n) to the tag's first byte: tc patches a
-// deferred tag only whole (see TestTCPatchGapSplitTag).
-func tagWhole(cuts []int, n int) []int {
-	for i, cut := range cuts {
-		if cut > n-16 && cut < n {
-			cuts[i] = n - 16
-		}
-	}
-	return cuts
-}
-
-// TestTCPatchMatrix runs tc_egress_patch, and its tc_ghash_update tail call,
-// on one-record writes in every layout tc patches today: each patch length
-// up to SECRET_MAX_LEN at each GHASH block alignment, TLS 1.2 and 1.3,
-// AES-128 and AES-256, patches ending on the record's last application
-// byte, up to four patches per record, and records up to the 16 KiB maximum
-// whose tag comes in a later segment. Writes are anchored to their TCP
-// sequence number (socket BIO) or matched by their length (memory BIO), with
-// the TLS version known or told from the record's length. Every record must
+// TestTCPatchMatrix runs tc_egress_patch, the tc ledger and its GHASH stage
+// on one-record writes in every layout: each patch length up to
+// maxPatchLen at each GHASH block alignment, TLS 1.2 and 1.3, AES-128 and
+// AES-256, patches ending on the record's last application byte, up to four
+// patches per record, and records up to the 16 KiB maximum cut into
+// segments, with placeholders up to 4000 bytes. Writes are anchored to their
+// TCP sequence number (socket BIO) or matched by their length (memory BIO),
+// with the TLS version known or told from the record's length. Every record must
 // decrypt, under crypto/cipher's GCM, to the write with the real values in
 // place of the placeholders. BPF_PROG_RUN takes a frame of one page at most,
 // so a record that fits one segment has at most ~3.5 KB here.
 func TestTCPatchMatrix(t *testing.T) {
-	objs := loadTestObjects(t)
-	if err := objs.TcProgArray.Put(uint32(0), uint32(objs.TcGhashUpdate.FD())); err != nil {
-		t.Fatal(err)
-	}
+	objs := loadTestObjectsLedgerHash(t)
+	wireTCLedger(t, objs)
 	cgroupID := selfCgroupID(t)
 	versions := []uint16{tls.VersionTLS12, tls.VersionTLS13}
 	id := 0
@@ -514,7 +527,7 @@ func TestTCPatchMatrix(t *testing.T) {
 
 	t.Run("several patches", func(t *testing.T) {
 		for _, vers := range versions {
-			for count := 2; count <= len(tlsuprobeTcPendingVal{}.Patches); count++ {
+			for count := 2; count <= ghashJobMaxSpans; count++ {
 				t.Run(fmt.Sprintf("%s/%d patches", tls.VersionName(vers), count), func(t *testing.T) {
 					c := conn(t, vers, 16)
 					rng := rand.New(rand.NewPCG(uint64(vers), uint64(count)))
@@ -551,9 +564,9 @@ func TestTCPatchMatrix(t *testing.T) {
 		}
 	})
 
-	// A record larger than a segment: the patch in its first segment, the
-	// tag in its last, deferred (tc_tag_pending). Up to the maximum record,
-	// whose first blocks take H to the highest powers (~1025).
+	// A record larger than a segment: the patch in its first segments, the
+	// tag in its last. Up to the maximum record, whose first blocks take H
+	// to the highest powers (~1025).
 	t.Run("records spanning segments", func(t *testing.T) {
 		for _, vers := range versions {
 			for _, writeLen := range []int{tcMSS + 1, 4096, 8191, 16384} {
@@ -561,9 +574,12 @@ func TestTCPatchMatrix(t *testing.T) {
 					c := conn(t, vers, 32)
 					rng := rand.New(rand.NewPCG(uint64(vers), uint64(writeLen)))
 					errs := 0
-					for _, n := range []int{1, 15, 16, 17, 64, maxPatchLen - 1, maxPatchLen} {
+					for _, n := range []int{1, 15, 16, 17, 64, maxPatchLen - 1, maxPatchLen, 1000, 4000} {
 						for _, align := range []int{0, 1, 8, 15} {
 							off := 16*(n%5) + align
+							if off+n > writeLen {
+								continue
+							}
 							name := fmt.Sprintf("%d bytes at offset %d", n, off)
 							if !c.checkPatched(t, name, rng, tcMSS, writeLen, n%2 == 0, true, newTCPatch(rng, off, n)) {
 								if errs++; errs == maxErrors {

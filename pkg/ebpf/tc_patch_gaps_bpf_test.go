@@ -75,8 +75,12 @@ var (
 	// Phase 0: tc refuses a patch that does not lie inside its record's
 	// application data; the uprobe refuses a placeholder cut at the end
 	// of its write. Each refusal has its debug counter.
+	// The tc ledger (phase 2) refuses them itself, and took
+	// tc_patch_out_of_record's place.
 	phase0TC = gapPhase{"phase 0 (tc refuses patches outside their record)",
-		func() bool { return slices.Contains(debugCounterNames, "tc_patch_out_of_record") }}
+		func() bool {
+			return slices.Contains(debugCounterNames, "tc_patch_out_of_record") || specHasMap("ledger_sk")
+		}}
 	phase0Uprobe = gapPhase{"phase 0 (the uprobe refuses placeholders cut at the end of a write)",
 		func() bool { return slices.Contains(debugCounterNames, "xor_placeholder_cut") }}
 	// Phase 1: placeholders verified, whole, against the secret store,
@@ -150,10 +154,8 @@ func (c *tcConn) sealWrite(write, patched []byte, lens []int) ([]tcRecord, [][]b
 
 func gapConn(t *testing.T, vers uint16, id int) *tcConn {
 	t.Helper()
-	objs := loadTestObjects(t)
-	if err := objs.TcProgArray.Put(uint32(0), uint32(objs.TcGhashUpdate.FD())); err != nil {
-		t.Fatal(err)
-	}
+	objs := loadTestObjectsLedgerHash(t)
+	wireTCLedger(t, objs)
 	return newTCConn(t, objs, selfCgroupID(t), vers, 16, id)
 }
 
@@ -193,7 +195,8 @@ func TestTCPatchGapPastMatchedRecord(t *testing.T) {
 				if len(recs) != 2 {
 					t.Fatalf("%d records", len(recs))
 				}
-				c.stage(t, recs[0].seq, len(write), p)
+				c.forget(t)
+				c.stage(t, recs[0].seq, false, len(write), p)
 				stream := concatRecords(recs...)
 				var cuts []int
 				if tc.split {
@@ -245,7 +248,8 @@ func TestTCPatchGapTruncatedPlaceholder(t *testing.T) {
 				recs, want := c.sealWrite(both, patched, []int{firstLen, 200})
 				// What the uprobe stages for the first write: the whole
 				// placeholder, its delta read from the app's buffer.
-				c.stage(t, recs[0].seq, firstLen, p)
+				c.forget(t)
+				c.stage(t, recs[0].seq, false, firstLen, p)
 				var cuts []int
 				if !tc.oneSegment {
 					cuts = []int{len(recs[0].wire)}
@@ -279,7 +283,8 @@ func TestTCPatchGapPatchAcrossSegments(t *testing.T) {
 				p := newTCPatch(rng, tc.off, tc.n)
 				write := tcWrite(rng, 2000, p)
 				r := c.seal(write)
-				c.stage(t, r.seq, len(write), p)
+				c.forget(t)
+				c.stage(t, r.seq, false, len(write), p)
 				out := c.send(t, c.segments(r.wire, r.seq, tcMSS)...)
 				gapCheck(t, c.judge(t, out, []tcRecord{r}, [][]byte{tcPatched(write, p)}), phaseNow, phase2, tc.name)
 			})
@@ -311,7 +316,8 @@ func TestTCPatchGapSplitTag(t *testing.T) {
 				p := newTCPatch(rng, 40, 24)
 				write := tcWrite(rng, tc.writeLen, p)
 				r := c.seal(write)
-				c.stage(t, r.seq, len(write), p)
+				c.forget(t)
+				c.stage(t, r.seq, false, len(write), p)
 				out := c.send(t, c.segments(r.wire, r.seq, tc.cuts(len(r.wire))...)...)
 				v := c.judge(t, out, []tcRecord{r}, [][]byte{tcPatched(write, p)})
 				gapCheck(t, v, tc.safeBy, tc.patchedBy, tc.name, tc.today...)
@@ -334,7 +340,8 @@ func TestTCPatchGapRetransmit(t *testing.T) {
 			p := newTCPatch(rng, 40, 24)
 			write := tcWrite(rng, 300, p)
 			r := c.seal(write)
-			c.stage(t, r.seq, len(write), p)
+			c.forget(t)
+			c.stage(t, r.seq, false, len(write), p)
 			frames := c.segments(r.wire, r.seq)
 			want := [][]byte{tcPatched(write, p)}
 			if v := c.judge(t, c.send(t, frames...), []tcRecord{r}, want); !v.patched() {
@@ -355,7 +362,8 @@ func TestTCPatchGapRetransmit(t *testing.T) {
 				p := newTCPatch(rng, 40, 24)
 				write := tcWrite(rng, 2000, p)
 				r := c.seal(write)
-				c.stage(t, r.seq, len(write), p)
+				c.forget(t)
+				c.stage(t, r.seq, false, len(write), p)
 				frames := c.segments(r.wire, r.seq, tcMSS)
 				want := [][]byte{tcPatched(write, p)}
 				first := [][]byte{c.send(t, frames[0]), c.send(t, frames[1])}
@@ -375,7 +383,8 @@ func TestTCPatchGapRetransmit(t *testing.T) {
 			p := newTCPatch(rng, 40, 24)
 			write := tcWrite(rng, 2000, p)
 			r := c.seal(write)
-			c.stage(t, r.seq, len(write), p)
+			c.forget(t)
+			c.stage(t, r.seq, false, len(write), p)
 			_ = c.send(t, c.segments(r.wire, r.seq, tcMSS)...)
 			// tcp_retrans_try_collapse merges segments of the queue.
 			out := c.send(t, c.segments(r.wire, r.seq)...)
@@ -412,12 +421,9 @@ func TestTCPatchGapSecondWrite(t *testing.T) {
 				p1, p2 := newTCPatch(rng, 30, 24), newTCPatch(rng, 100, 24)
 				w1, w2 := tcWrite(rng, 300, p1), tcWrite(rng, 300, p2)
 				r1, r2 := c.seal(w1), c.seal(w2)
-				seq1, seq2 := uint32(0), uint32(0)
-				if tc.anchored {
-					seq1, seq2 = r1.seq, r2.seq
-				}
-				c.stage(t, seq1, len(w1), p1)
-				c.stage(t, seq2, len(w2), p2) // before r1 reaches tc
+				c.forget(t)
+				c.stage(t, r1.seq, !tc.anchored, len(w1), p1)
+				c.stage(t, r2.seq, !tc.anchored, len(w2), p2) // before r1 reaches tc
 				stream := concatRecords(r1, r2)
 				out := c.send(t, c.segments(stream, r1.seq, len(r1.wire))...)
 				v := c.judge(t, out, []tcRecord{r1, r2}, [][]byte{tcPatched(w1, p1), tcPatched(w2, p2)})
@@ -450,7 +456,7 @@ func TestXorPathTruncatedPlaceholder(t *testing.T) {
 				} else if err != nil {
 					t.Fatal(err)
 				}
-				off, n := v.Patches[0].SecretOffset, v.Patches[0].SecretLen
+				off, n := v.Refs[0].WriteOff, v.Refs[0].Len
 				if int(off+n) <= len(payload) {
 					// The producer's continuation (kloak#383): the bytes in
 					// this write, verified, are patched; the rest is left
@@ -561,7 +567,7 @@ func TestXorPathPlaceholderAcrossFrames(t *testing.T) {
 			if err := objs.XorPending.Lookup(uint32(os.Getpid()), &v); err != nil {
 				t.Fatal(err)
 			}
-			off, n := int(v.Patches[0].SecretOffset), int(v.Patches[0].SecretLen)
+			off, n := int(v.Refs[0].WriteOff), int(v.Refs[0].Len)
 			framingAt := len(tc.head) + cut
 			if off != len(tc.head) || off+n <= framingAt {
 				t.Fatalf("staged %d bytes at %d: not the placeholder at %d", n, off, len(tc.head))

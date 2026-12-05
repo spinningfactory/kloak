@@ -5,8 +5,10 @@ package ebpf
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -29,11 +31,26 @@ const (
 	// A status no run writes, to find the CPU the program ran on in the
 	// per-CPU job.
 	ghashJobUnrun = 0xEEEE
-	// tc_prog_array's slot for the tc ledger's resume stage
-	// (TC_PROG_LEDGER_RESUME), empty in these tests.
+	// tc_prog_array's slots: the GHASH stage (TC_PROG_GHASH_STAGE) and the
+	// tc ledger's resume stage (TC_PROG_LEDGER_RESUME, empty in these tests).
+	tcProgGhashStage   = 1
 	tcProgLedgerResume = 2
 	tcActShot          = 2
 )
+
+// The addresses of the frames the stage runs on (it reads nothing of them).
+var (
+	ghashSrc = netip.MustParseAddr("10.42.0.7")
+	ghashDst = netip.MustParseAddr("10.43.0.30")
+)
+
+func randBytes(rng *rand.Rand, n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(rng.Uint32())
+	}
+	return b
+}
 
 // stageEntry is a secret store entry: its key, generation and delta.
 type stageEntry struct {
@@ -273,6 +290,52 @@ func TestTCGhashStageMultipleSpans(t *testing.T) {
 		}
 		if len(spans) > 0 {
 			f.check(t, ctLen, spans)
+		}
+	}
+}
+
+// TestTCGhashStageKeyCache checks the cached H state: built once per H (its
+// table and powers are H's), so a connection whose H changes (a TLS 1.3
+// KeyUpdate, or an SSL object reused by a new connection) gets the new H's.
+func TestTCGhashStageKeyCache(t *testing.T) {
+	f := loadStageFixture(t)
+	e := newStageEntry(f.rng, 1, 1, 200)
+	e.put(t, f.objs)
+	elem := func(hi, lo uint64) [16]byte {
+		var b [16]byte
+		binary.BigEndian.PutUint64(b[:8], hi)
+		binary.BigEndian.PutUint64(b[8:], lo)
+		return b
+	}
+	for range 3 {
+		aead, h := f.gcmKey(t) // a new H
+		// The second job runs from the cache the first one built.
+		for _, spans := range [][]stageSpan{{{e: e, n: 24, ct: 3}}, {{e: e, deltaOff: 50, n: 128, ct: 100}}} {
+			want := f.wantTag(aead, 500, spans)
+			got, _ := f.run(t, stageJob(h, 500, spans))
+			if got.Status != ghashJobOK || got.TagDelta != want {
+				t.Fatalf("spans %s: status %d, tag delta %x, want %x", fmtSpans(spans), got.Status, got.TagDelta, want)
+			}
+		}
+		var ks tlsuprobeGhashKeyState
+		hi, lo := binary.BigEndian.Uint64(h[:8]), binary.BigEndian.Uint64(h[8:])
+		if err := f.objs.GhashKeyCache.Lookup(&tlsuprobeGf128{Hi: hi, Lo: lo}, &ks); err != nil {
+			t.Fatal(err)
+		}
+		if ks.H.Hi != hi || ks.H.Lo != lo {
+			t.Fatalf("cached H %016x%016x, want %x", ks.H.Hi, ks.H.Lo, h)
+		}
+		for i, p := range ks.Pow {
+			if got, want := elem(p.Hi, p.Lo), GF128HPower(h, 1<<i); got != want {
+				t.Errorf("pow[%d] = %x, want H^%d = %x", i, got, 1<<i, want)
+			}
+		}
+		for n, m := range ks.Ht.M {
+			var x [16]byte
+			x[0] = byte(n << 4)
+			if got, want := elem(m.Hi, m.Lo), GF128Mul(x, h); got != want {
+				t.Errorf("table[%d] = %x, want %x", n, got, want)
+			}
 		}
 	}
 }

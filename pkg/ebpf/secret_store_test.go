@@ -4,7 +4,6 @@ package ebpf
 
 import (
 	"errors"
-	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -73,6 +72,20 @@ func storedChunks(t *testing.T, st *secretStore, key secretKey) (secretValue, []
 	return val, chunks
 }
 
+// storedReal returns key's secret_map entry and the real value on the wire
+// its chunks hold (shadow ^ delta; for an HPACK-Huffman entry the last
+// byte's padBits low bits are the shadow's).
+func storedReal(t *testing.T, st *secretStore, key secretKey) (secretValue, []byte) {
+	t.Helper()
+	val, chunks := storedChunks(t, st, key)
+	real := make([]byte, val.Len)
+	for i := range real {
+		c := &chunks[i/secretChunkLen]
+		real[i] = c.Shadow[i%secretChunkLen] ^ c.Delta[i%secretChunkLen]
+	}
+	return val, real
+}
+
 // checkChunks checks chunks against the placeholder and real value as on
 // the wire: the shadow, its delta to real with padBits low bits of the last
 // byte 0, and zeros past the end.
@@ -128,15 +141,9 @@ func TestStoreEntryChunks(t *testing.T) {
 	}
 }
 
-// TestDataPlaneMaxLen ties the shared limit to SECRET_MAX_LEN: the sync
-// copies a value of up to secrets.DataPlaneMaxLen bytes in real_secret.
+// TestDataPlaneMaxLen: the sync takes values of up to the shared limit,
+// whatever the policy asks for above it.
 func TestDataPlaneMaxLen(t *testing.T) {
-	bpf := reflect.TypeOf(tlsuprobeSecretValue{}.RealSecret).Len()
-	mirror := reflect.TypeOf(secretValue{}.RealSecret).Len()
-	if bpf != secrets.DataPlaneMaxLen || mirror != bpf {
-		t.Errorf("SECRET_MAX_LEN is %d, secretValue.RealSecret %d, secrets.DataPlaneMaxLen %d",
-			bpf, mirror, secrets.DataPlaneMaxLen)
-	}
 	if got := (SecretStoreConfig{MaxSecretLen: secrets.MaxLenLimit}).maxLen(); got != secrets.DataPlaneMaxLen {
 		t.Errorf("the sync takes values of up to %d bytes, the data plane %d", got, secrets.DataPlaneMaxLen)
 	}
@@ -351,10 +358,10 @@ func TestStoreApply_Full(t *testing.T) {
 	if _, err := st.apply([]secrets.Secret{a2, b}, rotatedAt.Add(secretStoreGrace+time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	val, chunks := storedChunks(t, st, *key(a2))
+	_, chunks := storedChunks(t, st, *key(a2))
 	checkChunks(t, "rotated", chunks, []byte(a2.Shadow), []byte(a2.Real), 0)
-	if string(val.RealSecret[:val.Len]) != a2.Real || st.refusedFull != 0 {
-		t.Errorf("after the retry: real %q, refused %d", val.RealSecret[:val.Len], st.refusedFull)
+	if _, real := storedReal(t, st, *key(a2)); string(real) != a2.Real || st.refusedFull != 0 {
+		t.Errorf("after the retry: real %q, refused %d", real, st.refusedFull)
 	}
 }
 
@@ -396,8 +403,8 @@ func TestStoreApply_WriteFailure(t *testing.T) {
 	if _, err := st.apply([]secrets.Secret{a2}, now.Add(2*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if val, _ := storedChunks(t, st, key); string(val.RealSecret[:val.Len]) != a2.Real {
-		t.Errorf("after the retry: real %q", val.RealSecret[:val.Len])
+	if _, real := storedReal(t, st, key); string(real) != a2.Real {
+		t.Errorf("after the retry: real %q", real)
 	}
 }
 

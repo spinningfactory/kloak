@@ -187,25 +187,6 @@ func (f *inboxFixture) inbox(t *testing.T, c *inboxConn) (tlsuprobeLedgerInbox, 
 	return v, true
 }
 
-// tcPending returns the offsets of the inline patches of c's tc_pending
-// entry, nil without one.
-func (f *inboxFixture) tcPending(t *testing.T, c *inboxConn) []uint32 {
-	t.Helper()
-	var v tlsuprobeTcPendingVal
-	tdk := tlsuprobeTcDestKey{DstIp: c.key.DstIp, SrcPort: c.key.SrcPort, CgroupId: c.key.CgroupId}
-	err := f.objs.TcPending.Lookup(&tdk, &v)
-	if errors.Is(err, ciliumebpf.ErrKeyNotExist) {
-		return nil
-	} else if err != nil {
-		t.Fatal(err)
-	}
-	offs := []uint32{}
-	for i := 0; i < int(v.PatchCount) && i < len(v.Patches); i++ {
-		offs = append(offs, v.Patches[i].SecretOffset)
-	}
-	return offs
-}
-
 // slotRefs returns the references of in's slot i.
 func slotRefs(in *tlsuprobeLedgerInbox, i int) []ref {
 	s := &in.Slot[i]
@@ -271,8 +252,7 @@ func (c *inboxConn) clientH(t *testing.T) [16]byte {
 }
 
 // TestKprobePublishesWrites: two writes on one connection, the first with a
-// placeholder of each kind (inline-patched and too long for that), the
-// second with one, are published in slots 1 and 2 of its entry, whole.
+// placeholder of 40 and one of 300 bytes, the second with the long one, are published in slots 1 and 2 of its entry, whole.
 func TestKprobePublishesWrites(t *testing.T) {
 	short, long := realOfLen(40), realOfLen(300)
 	f := newInboxFixture(t, shadowSnapshot(t, short, long))
@@ -286,9 +266,6 @@ func TestKprobePublishesWrites(t *testing.T) {
 	before := f.counters(t, "ledger_publish", "ledger_no_cookie", "kprobe_send_too_small")
 	c := f.dial(t, true)
 	t0, t1 := c.write(t, w1)
-	if got := f.tcPending(t, c); len(got) != 1 || got[0] != 6 {
-		t.Errorf("tc_pending patches at %v, want [6] (the short placeholder's)", got)
-	}
 	t2, t3 := c.write(t, w2)
 	f.checkDeltas(t, before, map[string]uint64{"ledger_publish": 2, "ledger_no_cookie": 0, "kprobe_send_too_small": 0})
 
@@ -340,8 +317,8 @@ func TestKprobePublishesWrites(t *testing.T) {
 }
 
 // TestKprobeFiltersRefsPerSocket: a placeholder whose secret is restricted
-// to a host the socket did not connect to is left out of the slot, and so
-// is its inline patch; the write's other placeholder is published.
+// to a host the socket did not connect to is left out of the slot; the
+// write's other placeholder is published.
 func TestKprobeFiltersRefsPerSocket(t *testing.T) {
 	snapshot := shadowSnapshot(t, realOfLen(24), realOfLen(32))
 	snapshot[0].Host = "api.example.com"
@@ -362,14 +339,11 @@ func TestKprobeFiltersRefsPerSocket(t *testing.T) {
 	if got, want := slotRefs(&in, 1), []ref{f.wantRef(t, b, offB)}; !slicesEqual(got, want) {
 		t.Errorf("refs %+v, want %+v", got, want)
 	}
-	if got := f.tcPending(t, c); len(got) != 1 || got[0] != uint32(offB) {
-		t.Errorf("tc_pending patches at %v, want [%d]", got, offB)
-	}
 }
 
 // TestKprobeNeedsCookie: without a socket cookie tc could not tell the
 // connection from a later one behind the same key: the write is not
-// published (today's tc path still gets it).
+// published, and its placeholders go out as written.
 func TestKprobeNeedsCookie(t *testing.T) {
 	f := newInboxFixture(t, shadowSnapshot(t, realOfLen(40)))
 	a := []byte(f.secrets[0].Shadow)
@@ -383,9 +357,6 @@ func TestKprobeNeedsCookie(t *testing.T) {
 	f.checkDeltas(t, before, map[string]uint64{"ledger_publish": 0, "ledger_no_cookie": 1})
 	if _, ok := f.inbox(t, c); ok {
 		t.Error("ledger_inbox entry published without a cookie")
-	}
-	if got := f.tcPending(t, c); len(got) != 1 {
-		t.Errorf("tc_pending patches at %v, want 1", got)
 	}
 }
 
