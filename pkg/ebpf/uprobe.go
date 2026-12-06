@@ -410,6 +410,13 @@ func NewTLSUprobeManager(secretSource secrets.Source, cgroupRoot, egressInterfac
 	}
 	spec.Maps[secretChunksMap].MaxEntries = store.chunkEntries()
 	spec.Maps[ledgerRecsMap].MaxEntries = ledger.recEntries()
+	// One ledger_chain entry per CPU (bpf/tc_ledger.h), indexed by
+	// bpf_get_smp_processor_id().
+	cpus, err := ebpf.PossibleCPU()
+	if err != nil {
+		return nil, fmt.Errorf("counting possible CPUs: %w", err)
+	}
+	spec.Maps[ledgerChainMap].MaxEntries = uint32(cpus)
 	if err := prepareVirtualIPPins(spec, hostRes.pinPath(), log); err != nil {
 		return nil, fmt.Errorf("preparing virtual IP map pins: %w", err)
 	}

@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	ciliumebpf "github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -764,7 +766,12 @@ func TestTCLedgerReordered(t *testing.T) {
 
 // TestTCLedgerConcurrent sends the same segments from several goroutines at
 // once (BPF_PROG_RUN runs on the caller's CPU): every segment either passes
-// exactly as expected or is dropped (another CPU held the ledger).
+// exactly as expected or is dropped (another CPU held the ledger, or another
+// chain this CPU). Up to 6.2 BPF_PROG_RUN runs a tc program with migration
+// disabled only (bpf_test_run, net/bpf/test_run.c), so goroutines on one CPU
+// interleave their chains between stages as softirq threads do on
+// PREEMPT_RT 6.18+: there it tests ledger_chain too (it failed on 6.1 before
+// it).
 func TestTCLedgerConcurrent(t *testing.T) {
 	f := newLedgerFixture(t)
 	rng := rand.New(rand.NewPCG(383, 5))
@@ -778,6 +785,8 @@ func TestTCLedgerConcurrent(t *testing.T) {
 	}
 	c.cuts(t, mss...) // first transmission: decided
 	busy := ledgerCounter(t, f.objs, "ledger_busy_drop")
+	chainBusy := ledgerCounter(t, f.objs, "ledger_chain_busy")
+	chainLost := ledgerCounter(t, f.objs, "ledger_chain_lost")
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for g := 0; g < 8; g++ {
@@ -806,7 +815,83 @@ func TestTCLedgerConcurrent(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
-	t.Logf("busy drops: %d", ledgerCounter(t, f.objs, "ledger_busy_drop")-busy)
+	t.Logf("busy drops: %d, busy chains: %d, lost chains: %d",
+		ledgerCounter(t, f.objs, "ledger_busy_drop")-busy,
+		ledgerCounter(t, f.objs, "ledger_chain_busy")-chainBusy,
+		ledgerCounter(t, f.objs, "ledger_chain_lost")-chainLost)
+}
+
+// TestTCLedgerChainBusy: one chain per CPU on the ledger's per-CPU scratch
+// (ledger_chain, bpf/tc_ledger.h). A chain that holds this CPU (one
+// scheduled out between two stages: softirq on PREEMPT_RT 6.18+ without
+// PREEMPT_RT_NEEDS_BH_LOCK, BPF_PROG_RUN up to 6.2) makes another chain drop
+// a segment the ledger claims rather than use the scratch; a holder older
+// than LEDGER_OWNER_STALE_NS is taken over; a stage whose token does not
+// hold the CPU drops its segment. TestTCLedgerConcurrent interleaves real
+// chains where BPF_PROG_RUN is preemptible (6.1).
+func TestTCLedgerChainBusy(t *testing.T) {
+	f := newLedgerFixture(t)
+	// This thread on one CPU: the holder is set on that CPU's entry.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var orig, one unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &orig); err != nil {
+		t.Fatal(err)
+	}
+	cpu := 0
+	for !orig.IsSet(cpu) {
+		cpu++
+	}
+	one.Set(cpu)
+	if err := unix.SchedSetaffinity(0, &one); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.SchedSetaffinity(0, &orig) }()
+
+	rng := rand.New(rand.NewPCG(383, 61))
+	s := newLedgerStream(t, rng, false, 7000, nil, []int{1000}, nil, [][3]int{{100, 40, 0}})
+	c := f.conn(t, s)
+	c.publish(t, nil)
+	key := uint32(cpu)
+	hold := func(since uint64) {
+		t.Helper()
+		v := tlsuprobeLedgerChain{Holder: 77, Seq: 77, Since: since}
+		if err := f.objs.LedgerChain.Update(&key, &v, ciliumebpf.UpdateExist); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hold(monotonicNow(t))
+	if _, ok := c.send(t, 0, 500); ok {
+		t.Error("segment passed while another chain held the CPU")
+	}
+	if ledgerCounter(t, f.objs, "ledger_chain_busy") == 0 {
+		t.Error("busy chain not counted")
+	}
+	hold(monotonicNow(t) - 2_000_000_000)
+	c.sendExact(t, 0, 500)
+	if ledgerCounter(t, f.objs, "ledger_stale_chain") == 0 {
+		t.Error("stale chain not counted")
+	}
+	var v tlsuprobeLedgerChain
+	if err := f.objs.LedgerChain.Lookup(&key, &v); err != nil {
+		t.Fatal(err)
+	}
+	if v.Holder != 0 || v.Seq != 78 {
+		t.Errorf("after the chain: holder %d seq %d, want 0 and 78", v.Holder, v.Seq)
+	}
+	// A stage run without the token (skb->cb[0] 0): its scratch is not its own.
+	frame := tcpFrame(f.src, f.dst, c.sport, c.dport, s.base+500, s.stream[500:1000])
+	ret, err := f.objs.TcLedger.Run(&ciliumebpf.RunOptions{Data: frame, DataOut: make([]byte, len(frame))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ret != tcShot || ledgerCounter(t, f.objs, "ledger_chain_lost") == 0 {
+		t.Errorf("stage without the chain's token: verdict %d, not counted as lost", int32(ret))
+	}
+	for off := 500; off < len(s.stream); off += 1448 {
+		c.sendExact(t, off, min(1448, len(s.stream)-off))
+	}
+	c.done(t)
 }
 
 // TestTCLedgerBusyOwner: a ledger held by another CPU (a fresh owner) makes
@@ -830,7 +915,11 @@ func TestTCLedgerBusyOwner(t *testing.T) {
 	if _, ok := c.send(t, 0, 500); ok {
 		t.Error("segment passed while another CPU held the ledger")
 	}
-	time.Sleep(20 * time.Millisecond)
+	// Stale: older than LEDGER_OWNER_STALE_NS (1 s).
+	lc.OwnerSince = monotonicNow(t) - 2_000_000_000
+	if err := f.objs.LedgerConns.Update(&c.key, &lc, ciliumebpf.UpdateExist); err != nil {
+		t.Fatal(err)
+	}
 	c.sendExact(t, 0, 500)
 	if ledgerCounter(t, f.objs, "ledger_stale_owner") == 0 {
 		t.Error("stale owner not counted")

@@ -89,6 +89,9 @@ enum {
   LDG_FREED_EXPIRED,   // record freed: past its TTL
   LDG_REC_GONE,        // a record of the window not in ledger_recs (swept: expired long ago)
   LDG_APPLY_BUDGET_DROP, // more than LEDGER_APPLY_MAX_RECS decided records in a segment: dropped
+  LDG_CHAIN_BUSY,      // another chain on this CPU held the scratch (PREEMPT_RT): dropped
+  LDG_CHAIN_LOST,      // a stage found the scratch taken over by another chain: dropped
+  LDG_STALE_CHAIN,     // a chain older than LEDGER_OWNER_STALE_NS taken over on this CPU
   LDG_MAX,
 };
 
@@ -188,9 +191,9 @@ struct {
   __type(value, __u64);
 } ledger_membio_done SEC(".maps");
 
-// What tc_ledger knows of the segment, across its tail calls (tc only: tc
-// softirq does not nest on a CPU, so the chain of one packet has it to
-// itself).
+// What tc_ledger knows of the segment, across its tail calls (tc only). The
+// chain of one packet has it to itself while it holds this CPU's
+// ledger_chain.
 #define LEDGER_PHASE_NONE 0
 #define LEDGER_PHASE_ENTRY 1 // set by tc_egress_patch
 #define LEDGER_PHASE_GHASH 2 // set before the tail call to the GHASH stage
@@ -206,7 +209,7 @@ struct ledger_pkt {
   __u32 pkt_len;
   __u32 decisions;       // GHASH jobs this packet
   __u32 drop;            // the segment must not leave
-  __u32 me;              // owner value: CPU + 1
+  __u32 me;              // ledger_conn.owner value: CPU + 1
   __u32 rec_new_taint;   // refs the pending record tainted, cleared if it is decided
   struct ledger_rec rec; // the record being decided
   struct ledger_slot slot; // a slot being adopted
@@ -220,6 +223,103 @@ struct {
 } ledger_pkt_scratch SEC(".maps");
 
 // ============================================================================
+// One chain per CPU (ledger_chain)
+//
+// A packet's chain (tc_egress_patch -> tc_ledger -> tc_ghash_stage ->
+// tc_ledger ...) keeps its state in per-CPU scratch: ledger_pkt_scratch,
+// and the GHASH stage's ghash_job and ghash_engine_scratch. That needs no
+// other chain to run on the CPU between its first stage and its last. tc
+// runs in softirq or with BH disabled (__netif_receive_skb_core and
+// __dev_queue_xmit under rcu_read_lock_bh, net/core/dev.c), which holds
+// that on a kernel without PREEMPT_RT, and on PREEMPT_RT up to 6.17 (BH
+// sections are preemptible there, but serialized per CPU by
+// softirq_ctrl.lock, kernel/softirq.c). It does not hold on PREEMPT_RT 6.18
+// and later without CONFIG_PREEMPT_RT_NEEDS_BH_LOCK (the default): that
+// per-CPU lock is gone and two softirq threads can interleave on a CPU,
+// migration disabled only. BPF_PROG_RUN does the same up to 6.2: there
+// bpf_test_run (net/bpf/test_run.c) runs a tc program under rcu_read_lock
+// and migrate_disable only; 6.3 added local_bh_disable around it.
+//
+// So a chain holds its CPU's ledger_chain from tc_egress_patch's hand-off to
+// its last stage, and carries the token in skb->cb[0]: another chain that
+// finds the CPU held drops a segment the ledger claims (TCP sends it again),
+// and every stage checks the token before it trusts the scratch. With one
+// chain per CPU, ledger_conn.owner == CPU + 1 means this CPU's previous
+// chain ended without releasing the ledger (ledger_own).
+// ============================================================================
+
+struct ledger_chain {
+  struct bpf_spin_lock lock;
+  __u32 holder; // token of the chain holding this CPU, 0 if none
+  __u32 seq;    // last token handed out on this CPU
+  __u32 _pad;
+  __u64 since;  // bpf_ktime_get_ns() when holder took it
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY); // not per-CPU: bpf_spin_lock
+  __uint(max_entries, 1024);        // the possible CPUs, set at load (uprobe.go)
+  __type(key, __u32);               // bpf_get_smp_processor_id()
+  __type(value, struct ledger_chain);
+} ledger_chain SEC(".maps");
+
+// ledger_age is now - since, 0 when since is later: a chain that read the
+// clock before another one took the lock must not see it as stale.
+static __always_inline __u64 ledger_age(__u64 now, __u64 since) {
+  return (__s64)(now - since) > 0 ? now - since : 0;
+}
+
+// ledger_chain_take takes this CPU for a chain, returning its token (never
+// 0), or 0 if another chain holds it.
+static __always_inline __u32 ledger_chain_take(__u64 now) {
+  __u32 cpu = bpf_get_smp_processor_id();
+  struct ledger_chain *c = bpf_map_lookup_elem(&ledger_chain, &cpu);
+  if (!c)
+    return 0;
+  __u32 token = 0;
+  int stale = 0;
+  bpf_spin_lock(&c->lock);
+  if (c->holder == 0 || ledger_age(now, c->since) > LEDGER_OWNER_STALE_NS) {
+    stale = c->holder != 0;
+    token = c->seq + 1;
+    if (token == 0)
+      token = 1;
+    c->seq = token;
+    c->holder = token;
+    c->since = now;
+  }
+  bpf_spin_unlock(&c->lock);
+  if (stale)
+    ldg_inc(LDG_STALE_CHAIN);
+  return token;
+}
+
+// ledger_chain_held reports whether the chain of token still holds this CPU.
+static __always_inline int ledger_chain_held(__u32 token) {
+  __u32 cpu = bpf_get_smp_processor_id();
+  struct ledger_chain *c = bpf_map_lookup_elem(&ledger_chain, &cpu);
+  return c && token != 0 && *(volatile __u32 *)&c->holder == token;
+}
+
+// ledger_chain_release ends the chain of token, reporting whether it still
+// held the CPU (if not, another chain took the scratch over and what this
+// one did to its segment cannot be trusted).
+static __always_inline int ledger_chain_release(__u32 token) {
+  __u32 cpu = bpf_get_smp_processor_id();
+  struct ledger_chain *c = bpf_map_lookup_elem(&ledger_chain, &cpu);
+  if (!c || token == 0)
+    return 0;
+  int held = 0;
+  bpf_spin_lock(&c->lock);
+  if (c->holder == token) {
+    c->holder = 0;
+    held = 1;
+  }
+  bpf_spin_unlock(&c->lock);
+  return held;
+}
+
+// ============================================================================
 // Ownership (ledger_types.h, ledger_conn)
 // ============================================================================
 
@@ -227,10 +327,11 @@ static __always_inline int ledger_own(struct ledger_conn *lc, __u32 me,
                                       __u64 now) {
   int got = 0, stale = 0;
   bpf_spin_lock(&lc->lock);
-  // owner == me: this CPU's last chain ended without releasing it (tc does
-  // not nest on a CPU).
+  // owner == me: this CPU's last chain ended without releasing it (one
+  // chain per CPU: ledger_chain). The age is 0 for an owner that took the
+  // ledger after p->now was read (on another CPU).
   if (lc->owner == 0 || lc->owner == me ||
-      now - lc->owner_since > LEDGER_OWNER_STALE_NS) {
+      ledger_age(now, lc->owner_since) > LEDGER_OWNER_STALE_NS) {
     stale = lc->owner != 0 && lc->owner != me;
     lc->owner = me;
     lc->owner_since = now;
@@ -1111,8 +1212,18 @@ static __always_inline int ledger_enter(struct __sk_buff *skb,
     payload_len = avail;
   if (payload_len == 0)
     return TC_PASS;
+  __u64 now = bpf_ktime_get_ns();
+  __u32 token = ledger_chain_take(now);
+  if (!token) {
+    // Another chain is between two stages on this CPU (PREEMPT_RT): the
+    // scratch is its. The connection has something to patch: hold the
+    // segment back.
+    ldg_inc(LDG_CHAIN_BUSY);
+    return TC_ACT_SHOT;
+  }
+  skb->cb[0] = token;
   ledger_key_of(&p->key, key, dst_port);
-  p->now = bpf_ktime_get_ns();
+  p->now = now;
   p->cookie = bpf_get_socket_cookie(skb);
   p->phase = LEDGER_PHASE_ENTRY;
   p->payload_off = payload_off;
@@ -1125,15 +1236,16 @@ static __always_inline int ledger_enter(struct __sk_buff *skb,
   ldg_inc(LDG_TAILCALL_FAIL);
   p->phase = LEDGER_PHASE_NONE;
   struct ledger_conn *lc = ledger_get(skb, &p->key);
-  return lc && (lc->w_count || ledger_has_recs(lc)) ? TC_ACT_SHOT : TC_PASS;
+  int v = lc && (lc->w_count || ledger_has_recs(lc)) ? TC_ACT_SHOT : TC_PASS;
+  ledger_chain_release(token);
+  skb->cb[0] = 0;
+  return v;
 }
 
-SEC("tc")
-int tc_ledger(struct __sk_buff *skb) {
-  __u32 z = 0;
-  struct ledger_pkt *p = bpf_map_lookup_elem(&ledger_pkt_scratch, &z);
-  if (!p)
-    return TC_PASS;
+// ledger_run is a tc_ledger stage, on the scratch its chain holds. It
+// returns the segment's verdict, or does not return when it tail-calls the
+// GHASH stage.
+static __always_inline int ledger_run(struct __sk_buff *skb, struct ledger_pkt *p) {
   __u32 phase = p->phase;
   p->phase = LEDGER_PHASE_NONE; // a chain that ends here leaves nothing to resume
   struct ledger_conn *lc = NULL;
@@ -1173,6 +1285,27 @@ int tc_ledger(struct __sk_buff *skb) {
   lc->last_used = p->now;
   ledger_release(lc, p->me);
   return p->drop ? TC_ACT_SHOT : TC_PASS;
+}
+
+SEC("tc")
+int tc_ledger(struct __sk_buff *skb) {
+  __u32 z = 0;
+  __u32 token = skb->cb[0];
+  struct ledger_pkt *p = bpf_map_lookup_elem(&ledger_pkt_scratch, &z);
+  if (!p || !ledger_chain_held(token)) {
+    // The scratch is another chain's: this one's state is gone.
+    ldg_inc(LDG_CHAIN_LOST);
+    return TC_ACT_SHOT;
+  }
+  int v = ledger_run(skb, p);
+  // The chain ends here: if another chain took the CPU over meanwhile
+  // (stale), what this one did to the segment cannot be trusted.
+  if (!ledger_chain_release(token)) {
+    ldg_inc(LDG_CHAIN_LOST);
+    v = TC_ACT_SHOT;
+  }
+  skb->cb[0] = 0; // not left to the programs after this one (a CNI's)
+  return v;
 }
 
 #endif // KLOAK_TC_LEDGER_H
