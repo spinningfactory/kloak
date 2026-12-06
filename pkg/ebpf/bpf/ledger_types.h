@@ -258,6 +258,7 @@ struct ledger_write {
 struct ledger_conn {
   struct bpf_spin_lock lock;
   __u32 owner;             // 0, or bpf_get_smp_processor_id() + 1 of the holder
+                           // (one chain per CPU at a time: ledger_chain)
   __u64 owner_since;       // bpf_ktime_get_ns(); a holder older than
                            // LEDGER_OWNER_STALE_NS is taken over (a failed tail call)
   __u64 inbox_epoch;       // ledger_inbox.epoch adopted_seq counts in
@@ -283,7 +284,13 @@ _Static_assert(sizeof(struct ledger_write) == 168, "ledger_write layout");
 _Static_assert(sizeof(struct ledger_conn) == 112 + 168 * LEDGER_MAX_WRITES,
                "ledger_conn layout (784 bytes)");
 
-#define LEDGER_OWNER_STALE_NS 10000000ULL // 10 ms: a tc chain takes microseconds
+// A holder older than this is taken over (ledger_conn.owner, ledger_chain):
+// only a chain that ended without releasing (the GHASH stage's tail call
+// back failed: a prog_array slot emptied) leaves one, never in steady state.
+// It is long because on PREEMPT_RT (6.18+ without PREEMPT_RT_NEEDS_BH_LOCK)
+// softirq is preemptible and a live chain can be scheduled out for a while:
+// taking it over then would let two chains change one ledger.
+#define LEDGER_OWNER_STALE_NS 1000000000ULL // 1 s: a tc chain takes microseconds
 #define LEDGER_STALL_NS 1000000000ULL     // 1 s waiting for a header: LEDGER_LOST
 #define LEDGER_MAX_HDRS_PER_SKB 32768     // headers followed per skb (bpf_loop bound):
                                           // 512 KiB BIG TCP skb / 22-byte records

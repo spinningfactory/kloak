@@ -31,6 +31,7 @@ var ledgerCounterNames = []string{
 	"ledger_patched_range", "ledger_patched_tag",
 	"ledger_chunk_missing", "ledger_pull_fail", "ledger_skb_fail",
 	"ledger_freed_acked", "ledger_freed_expired", "ledger_rec_gone", "ledger_apply_budget_drop",
+	"ledger_chain_busy", "ledger_chain_lost", "ledger_stale_chain",
 }
 
 // ledgerIdleSweep is LEDGER_IDLE_SWEEP_NS: a ledger_conns entry (tests only:
