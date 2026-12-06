@@ -225,7 +225,7 @@ func TestConnMatchOpenSSLThreads(t *testing.T) {
 	// EVP_CipherInit_ex hooks give the connection's H, before the handshake).
 	pid := cmd.Process.Pid
 	lib, crypto := mappedLib(t, pid, "libssl.so"), mappedLib(t, pid, "libcrypto.so")
-	_, offsets, err := DetectOpenSSLVersion(pid, crypto)
+	_, _, offsets, err := DetectOpenSSLVersion(pid, crypto)
 	if err != nil {
 		t.Skipf("%s: %v", crypto, err)
 	}
@@ -236,7 +236,7 @@ func TestConnMatchOpenSSLThreads(t *testing.T) {
 	val := bpfTLSOffsets{
 		SSLToWRL: offsets.SSLToWRL, WRLToEncCtx: offsets.WRLToEncCtx, EncCtxToAlgctx: offsets.EncCtxToAlgctx,
 		AlgctxToH: offsets.AlgctxToH, SSLToVersion: offsets.SSLToVersion, SSLToWBIO: offsets.SSLToWBIO,
-		TLSLib: bpfTLSLibOpenSSL,
+		TLSLib: bpfTLSLibOpenSSL, OsslEncCtxToEncrypt: offsets.EncCtxToEncrypt,
 	}
 	if err := f.objs.TlsOffsetConfig.Put(&tlsuprobeTlsBinaryKey{CgroupId: cgroupID}, &val); err != nil {
 		t.Fatal(err)
