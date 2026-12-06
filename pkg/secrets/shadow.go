@@ -289,11 +289,10 @@ const (
 // and is looked up otherwise: buildShadow leaves out every byte that would
 // make one start at any bit offset inside the code, other than its first
 // (the placeholder's own). One that starts in the code and ends after it,
-// in what follows the placeholder, depends on that text.
-//
-// TODO(kloak#383): once the data plane verifies whole placeholders (phase
-// 1), its prescan should also skip candidates inside a verified span: that
-// covers those, and placeholders minted before this check.
+// in what follows the placeholder, depends on that text. The prescan also
+// resumes past a verified placeholder (scan_resume in bpf/tls_uprobe.c), so
+// candidates inside one, as in placeholders minted before this check, take
+// no slot.
 type shadowCode struct {
 	reg uint64 // the code's last bits, the latest lowest
 	n   int    // the code's bits so far

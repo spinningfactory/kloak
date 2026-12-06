@@ -122,8 +122,8 @@ graph TD
         TP[Connect/Close Tracepoints]
         PROC[Process Tracepoints]
         TCP[tcp_sendmsg Kprobe]
-        TC[TC Patch - host-side veth]
-        GHASH[TC GHASH Update]
+        TC[TC Ledger - host-side veth]
+        GHASH[TC GHASH Stage]
     end
 
     subgraph App [Application]
@@ -137,10 +137,11 @@ graph TD
     UP -->|Tail call: libcrypto-hook processes| HX
     UP -->|Tail call| XOR
     HX -->|Tail call| XOR
-    XOR -->|Stores xor_pending| TCP
-    TCP -->|Stores tc_pending| TC
-    TC -->|Tail call| GHASH
-    GHASH -->|Patched ciphertext + tag| Internet
+    XOR -->|Stores references in xor_pending| TCP
+    TCP -->|Publishes ledger_inbox slots| TC
+    TC -->|Tail call: a record's tag delta| GHASH
+    GHASH -->|Tail call back| TC
+    TC -->|Patched ciphertext + tag, retransmissions too| Internet
     DNSR -->|Virtual IPs in DNS answers| P
     P -->|Connects to a virtual IP| CG
     CG -->|Redirects to a real address, records the host of the socket| TCP
@@ -156,7 +157,7 @@ graph TD
 | **Webhook** (Deployment) | Mutating admission webhook that intercepts Pod creation. Rewrites Secret volume mounts and environment variable references (`secretKeyRef`, `envFrom`) to point to shadow secrets. Evaluates enablement through pod labels or namespace labels. Rejects pods if the shadow secret has not been created yet (fail-closed). Two webhook entries ensure only kloak-enabled namespaces and pods are affected; non-kloak workloads are never impacted, even when the webhook is down. |
 | **TLS Uprobes** | Attach to `SSL_write` / `SSL_write_ex` (OpenSSL/BoringSSL), `crypto/tls.(*Conn).Write` (Go native), and `SSL_write` at a pre-computed file offset in symbol-stripped Bun binaries. Intercept outbound TLS writes and scan the plaintext for `kl::` placeholders. The plaintext buffer is only read, never modified. |
 | **H Extract** | Recovers the connection's AES-GCM GHASH key `H`, which is needed to fix the authentication tag after patching. For processes whose `libcrypto` exposes `EVP_CipherInit_ex`, a uprobe captures it at cipher init. Otherwise the `tcp_sendmsg` kprobe walks the library's TLS structs to it. BoringSSL keeps only the AES key schedule, so `H = AES_K(0)` is recomputed in-kernel. |
-| **XOR Path + TC Patch** | Used for every runtime. Computes `shadow XOR real` for each matched placeholder the pod may use. The `tcp_sendmsg` kprobe keeps only the patches whose host/IP/port policy matches the socket the record leaves on, and bridges them to a tc program on the host side of the pod's veth pair, which XOR-patches the AES-GCM ciphertext in the outgoing packet and recomputes the GHASH tag via a tail call to `tc_ghash_update`. The real secret is never written to user-space memory, and patching outside the pod's network namespace keeps the patched ciphertext out of reach of in-pod packet capture. |
+| **XOR Path + TC Ledger** | Used for every runtime. The uprobe verifies each placeholder against the node's secret store, byte for byte, and stages a reference to its entry (never its value) when the pod may use it; a placeholder cut at the end of a write is continued in the next. The `tcp_sendmsg` kprobe keeps only the references whose host/IP/port policy matches the socket the record leaves on, and publishes them with the connection's GHASH key `H` to the tc ledger, on the host side of the pod's veth pair. The ledger follows the connection's TLS records in TCP sequence space: it XOR-patches the AES-GCM ciphertext of every segment carrying a placeholder's bytes, retransmissions included, from the store's `shadow XOR real` deltas, and fixes the tag with the delta the GHASH stage (`tc_ghash_stage`, a tail call) computes. The real secret is never written to user-space memory, and patching outside the pod's network namespace keeps the patched ciphertext out of reach of in-pod packet capture. |
 | **DNS Rewrite** | A tc program inside the pod's network namespace. For a pod that references a secret restricted to a hostname, it replaces that host's A and AAAA records in answers from a trusted resolver with the host's virtual IPs, and records the real addresses. Other pods get the real answers. The controller attaches it while the container runtime creates the pod's sandbox (NRI), before its containers start. |
 | **Connect Redirect** | `cgroup/connect4` and `connect6` programs on the pods' cgroups. A connect to a virtual IP goes to one of the host's real addresses, and the socket records the host it is for; `getpeername` still reports the virtual IP. A connect to a virtual IP with no known address is refused. |
 | **Connect/Close Tracepoints** | Hooks `sys_enter/exit_connect` to track the TCP connections a process makes (fd to destination IP in `conn_ip_map`), which tells them apart from the connections it accepts. Hooks `sys_enter_close` to clean up stale entries. |
@@ -174,10 +175,13 @@ graph TD
 
 Secrets are patched into **AES-128-GCM and AES-256-GCM** records (TLS 1.2 and 1.3). Other ciphers (e.g. ChaCha20-Poly1305) and some libraries (GnuTLS, Go built with `GOEXPERIMENT=boringcrypto`) are not supported yet.
 
-A placeholder of any length is rewritten across TLS records, TCP segments (retransmissions included) and the application's writes (a buffered writer flushing in the middle of it), up to 4 placeholders per write. Where kloak cannot rewrite a placeholder it sends it as the application wrote it, never a partial value:
+A placeholder of any length is rewritten across TLS records, TCP segments (retransmissions included) and the application's writes (a buffered writer flushing in the middle of it), up to 4 placeholders per write. No real byte ever goes to a connection its secret's policy refuses. Where kloak cannot rewrite a placeholder, it sends it as the application wrote it. The exception is a placeholder spread over several writes or TLS records: if a later part cannot be rewritten (the next write does not continue it in time, or tc refuses a later record), the first part has already gone out rewritten. It then arrives half real, half placeholder, at the connection its policy allows, and is counted (`xor_cont_mismatch`, `xor_cont_expired`, `ledger_refused_*`; see [Metrics](#metrics)).
+
+Not rewritten (sent as written):
 
 - a memory-BIO write (Node.js, Bun) that the TLS library cuts into more than one record (a write over 16 KiB);
 - a TLS 1.3 connection whose library pads its records (none of the supported ones does by default);
+- a placeholder whose first 8 bytes (its lookup key) are cut across two writes: the first write's bytes can't be told from text, and leave before the next write shows the rest;
 - an HTTP/2 header value cut by a frame boundary (a header block over 16 KiB, sent as HEADERS + CONTINUATION), or an HTTP/1.1 body value cut by chunked encoding.
 
 ## Host Verification
@@ -295,7 +299,7 @@ Each event has a `class`. Alert on the first three:
 
 | Class | Meaning | Events |
 |---|---|---|
-| `unrewritten` | A placeholder went out without its real value because of a failure or a limit: kloak fails closed, and the request carrying it fails upstream. | `kprobe_bridge_h_fail` (no GCM key for the connection: the write's placeholders go out as they are), `vip_dns_unchanged` (a DNS answer for a watched host kept its real addresses: the pod's connections to it get no host-restricted secret), `xor_shadow_read_fail` / `xor_placeholder_cut` (a placeholder whose bytes could not be read, or that ran past the end of its write), `ledger_lost_misfit` / `ledger_refused_*` (tc could not fit a write's placeholders into its TLS records, or follow the connection's records, and left them as written), `ledger_chunk_missing` (the secret changed more than 30 s before its record left) |
+| `unrewritten` | A placeholder went out without its real value because of a failure or a limit: kloak fails closed, and the request carrying it fails upstream. | `kprobe_bridge_h_fail` (no GCM key for the connection: the write's placeholders go out as they are), `vip_dns_unchanged` (a DNS answer for a watched host kept its real addresses: the pod's connections to it get no host-restricted secret), `xor_shadow_read_fail` (a placeholder whose bytes could not be read), `xor_cont_mismatch` / `xor_cont_expired` (a placeholder cut across two writes whose next write did not continue it, or not in time: its first part went out rewritten, the rest as written), `ledger_lost_misfit` / `ledger_refused_*` (tc could not fit a write's placeholders into its TLS records, or follow the connection's records, and left them as written), `ledger_chunk_missing` (the secret changed more than 30 s before its record left) |
 | `dropped` | A packet the data plane dropped: TCP sends it again, so a few are harmless; a steady rate slows the pod's connections. | `ledger_busy_drop`, `ledger_chain_busy`, `ledger_chain_lost`, `ledger_hdr_wait_drop`, `ledger_budget_drop`, `ledger_apply_budget_drop` (tc could not patch the segment yet: another CPU held the connection, another chain held this CPU's scratch (PREEMPT_RT), a record header it carries bytes of has not passed, or the packet needs more work than one pass allows), `ledger_tailcall_fail`, `ledger_resume_lost`, `ledger_pull_fail`, `ledger_skb_fail` |
 | `refused` | The policy refused a rewrite, or a connect to a virtual IP: expected for a workload that uses a secret it should not, or sends it elsewhere. | `secret_binding_deny` (a pod redeemed a placeholder of a secret it does not reference; the controller logs which), `sni_deny` (the connection's SNI is not the secret's host), `vip_sock_host_deny` / `vip_sock_addr_deny` (the connection did not go to the secret's host, IP or port), `vip_connect_refused` (a connect to a virtual IP with no address known yet) |
 | `audit` | What `--secret-binding=audit` or `--sni-check=audit` let through, and enforcing would refuse. | `secret_binding_audit`, `sni_audit` |

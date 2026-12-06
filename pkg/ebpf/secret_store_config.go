@@ -44,13 +44,12 @@ const (
 //
 // So it must exceed the longest any data-plane reader holds a reference,
 // counted from its secret_map lookup, plus secretStoreGraceMargin:
-//   - today, a staged patch: XOR_PENDING_TTL_NS (2 s, the uprobe's entry
-//     until the kprobe takes it) then TC_PENDING_TTL_NS (10 s, from the
-//     kprobe), in bpf/helpers.h;
-//   - with the tc ledger (kloak#383 phase 2), a decided record re-applies
-//     its references' deltas to retransmissions until the lookup time
-//     (ledger_slot.created_at) plus LEDGER_REC_TTL_NS (25 s), and a
-//     published slot lives LEDGER_SLOT_TTL_NS, in bpf/ledger_types.h.
+//   - a staged reference: XOR_PENDING_TTL_NS (2 s, the uprobe's entry
+//     until the kprobe takes it), in bpf/helpers.h;
+//   - the tc ledger: a published slot lives LEDGER_SLOT_TTL_NS, and a
+//     decided record re-applies its references' deltas to retransmissions
+//     until the lookup time (ledger_slot.created_at) plus LEDGER_REC_TTL_NS
+//     (25 s), in bpf/ledger_types.h.
 //
 // TestSecretStoreGraceCoversReaders reads those constants from the headers
 // and checks this one against them: raising a reader's TTL means raising
