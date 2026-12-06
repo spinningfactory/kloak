@@ -5,6 +5,7 @@ package ebpf
 import (
 	"bytes"
 	"crypto/tls"
+	"debug/elf"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -251,11 +252,21 @@ func TestPrescanConfirmsSlots(t *testing.T) {
 	})
 }
 
-// goTLSWriteOffset returns this test binary's path and the file offset of its
-// crypto/tls.(*Conn).Write. go test strips the symbol table, so the uprobe is
-// attached by offset: the function's address, mapped back to the file
-// through /proc/self/maps.
+// goTLSWriteOffset returns this test binary's path and the file offset its
+// crypto/tls.(*Conn).Write uprobe attaches at: past the function's stack
+// check, as production attaches it (goFuncBodyOffset).
 func goTLSWriteOffset(t *testing.T) (string, uint64) {
+	t.Helper()
+	exe, _, body := goTLSWriteOffsets(t)
+	return exe, body
+}
+
+// goTLSWriteOffsets returns this test binary's path and the file offsets of
+// its crypto/tls.(*Conn).Write: its first instruction, and the first one
+// past its stack check (goStackCheckEnd). go test strips the symbol table,
+// so the function is found by its address, mapped back to the file through
+// /proc/self/maps, and its code read from the file.
+func goTLSWriteOffsets(t *testing.T) (exe string, entry, body uint64) {
 	t.Helper()
 	pc := uint64(reflect.ValueOf((*tls.Conn).Write).Pointer())
 	if fn := runtime.FuncForPC(uintptr(pc)); fn == nil || fn.Name() != "crypto/tls.(*Conn).Write" || uint64(fn.Entry()) != pc {
@@ -283,12 +294,30 @@ func goTLSWriteOffset(t *testing.T) (string, uint64) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if pc >= start && pc < end {
-			return exe, pc - start + fileOff
+		if pc < start || pc >= end {
+			continue
 		}
+		entry = pc - start + fileOff
+		// The function's code, up to the end of the mapping: its stack
+		// check and the morestack block at its end.
+		code := make([]byte, min(end-pc, 64<<10))
+		ef, err := os.Open(exe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ef.Close() }()
+		if _, err := ef.ReadAt(code, int64(entry)); err != nil {
+			t.Fatal(err)
+		}
+		machine := map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}[runtime.GOARCH]
+		n, err := goStackCheckEnd(machine, code)
+		if err != nil {
+			t.Fatalf("(*tls.Conn).Write: %v", err)
+		}
+		return exe, entry, entry + uint64(n)
 	}
 	t.Skipf("no mapping of %s holds %#x", exe, pc)
-	return "", 0
+	return "", 0, 0
 }
 
 // prescanWrite sends payload in one crypto/tls Write on a new connection to

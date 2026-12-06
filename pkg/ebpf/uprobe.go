@@ -1764,10 +1764,27 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 	pid := p.pid
 
 	// 1. Try Go crypto/tls (statically linked into the binary).
+	// The uprobe attaches past Write's stack check (goFuncBodyOffset): at its
+	// first instruction it would run twice for a call that grows the
+	// goroutine's stack (goStackCheckEnd). A check this does not recognize
+	// leaves it at the first instruction, as before, with a warning.
 	goWriteSym := "crypto/tls.(*Conn).Write"
-	if created, err := m.ensureUprobe(m.exeUprobe(p, goWriteSym, 0, progGoTLSWrite), cgroupID); err == nil {
+	goWriteAddr, err := goFuncBodyOffset(p.exePath, goWriteSym)
+	if errors.Is(err, errNoGoStackCheck) {
+		m.log.Warnw("Unrecognized stack check in Go crypto/tls Write: its uprobe attaches at the function's entry, "+
+			"where a Write that grows the goroutine's stack runs it twice (a placeholder continued from the "+
+			"previous Write may then go out unpatched)", "pid", pid, "error", err)
+	}
+	if created, err := m.ensureUprobe(m.exeUprobe(p, goWriteSym, goWriteAddr, progGoTLSWrite), cgroupID); err == nil {
 		if created {
-			m.log.Debugw("Attached Go uprobe", "pid", pid, "symbol", goWriteSym)
+			m.log.Debugw("Attached Go uprobe", "pid", pid, "symbol", goWriteSym, "file_offset", goWriteAddr)
+		}
+		if goWriteAddr != 0 {
+			// A previous controller's uprobe at Write's entry (before the
+			// stack check was skipped), adopted for this process: it would
+			// run each Write a second time until FinishAdopt.
+			entry := m.exeUprobe(p, goWriteSym, 0, progGoTLSWrite).key
+			m.detachAsync(m.registry.releaseAdopted(&entry), "adopted uprobe at Go crypto/tls Write's entry")
 		}
 
 		// Push Go-specific struct offsets for H extraction and attach tc egress

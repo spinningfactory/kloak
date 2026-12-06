@@ -229,6 +229,32 @@ func TestLinkRegistrySweepProcesses(t *testing.T) {
 	}
 }
 
+// TestLinkRegistryReleaseAdopted checks that an adopted uprobe a newer
+// attach replaces (Go's Write at its entry, now past its stack check) is
+// released at once, and that one a container claimed is not.
+func TestLinkRegistryReleaseAdopted(t *testing.T) {
+	var r linkRegistry
+	entry := uprobeLinkKey{pid: 7, start: 1, file: exeA, symbol: "crypto/tls.(*Conn).Write", prog: progGoTLSWrite}
+	body := entry
+	body.addr = 0x2fc230
+	attach, _, _ := fakeAttach(1)
+	adopted, _ := attach()
+	r.adopt(&entry, adopted)
+	mustEnsure(t, &r, body, 1, attach)
+	if got := r.releaseAdopted(&entry); len(got) != 1 {
+		t.Fatalf("releaseAdopted returned %d links, want the adopted one", len(got))
+	}
+	if got := r.releaseAdopted(&entry); got != nil {
+		t.Fatalf("released twice: %d links", len(got))
+	}
+	if n, _ := r.counts(); n != 1 {
+		t.Fatalf("%d uprobes left, want the one past the stack check", n)
+	}
+	if got := r.releaseAdopted(&body); got != nil {
+		t.Fatalf("released a claimed uprobe: %d links", len(got))
+	}
+}
+
 func TestLinkRegistryDrain(t *testing.T) {
 	var r linkRegistry
 	attach, _, _ := fakeAttach(2)
