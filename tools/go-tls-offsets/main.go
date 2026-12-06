@@ -21,6 +21,7 @@ import (
 	"debug/buildinfo"
 	"debug/dwarf"
 	"debug/elf"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -37,6 +38,13 @@ type OffsetResult struct {
 	H2LoOff      uint32 `json:"h2_lo_off"`      // GCM + off → low 64 bits of H×2
 	ConnVersOff  uint32 `json:"conn_vers_off"`  // Conn.vers (uint16 TLS version)
 	Notes        string `json:"notes,omitempty"`
+
+	// GoWrite is crypto/tls.(*Conn).Write's machine code, which kloak's
+	// uprobe attaches to past its stack-split check: the unit tests of
+	// pkg/ebpf run the stack-check decoder (go_stack_check.go) over it for
+	// every committed (Go version, arch), so a release whose check the
+	// decoder doesn't recognize fails CI instead of falling back at runtime.
+	GoWrite *FuncCode `json:"go_write,omitempty"`
 
 	// Raw offsets for debugging (not used by BPF).
 	Raw struct {
@@ -230,6 +238,14 @@ func main() {
 		missing = append(missing, "productTable")
 	}
 
+	const goWriteSym = "crypto/tls.(*Conn).Write"
+	if fc, err := funcCode(f, dw, goWriteSym); err == nil {
+		result.GoWrite = fc
+		fmt.Fprintf(os.Stderr, "GoWrite = %s, %d bytes, prologue_end %d\n", goWriteSym, len(fc.Code)/2, fc.PrologueEnd)
+	} else {
+		missing = append(missing, goWriteSym+" ("+err.Error()+")")
+	}
+
 	if len(missing) > 0 {
 		result.Notes = fmt.Sprintf("Missing: %s", strings.Join(missing, ", "))
 		fmt.Fprintf(os.Stderr, "\nWARNING: missing offsets: %s\n", result.Notes)
@@ -247,6 +263,76 @@ func main() {
 		os.Exit(1)
 	}
 	_ = f.Close()
+}
+
+// FuncCode is a function's machine code, as the uprobe sees it.
+type FuncCode struct {
+	Symbol string `json:"symbol"`
+	// Code is the function's bytes, from its first instruction to its end
+	// (the symbol's size), in hex.
+	Code string `json:"code"`
+	// PrologueEnd is the offset of the first instruction DWARF's line table
+	// marks prologue_end, which the Go compiler puts on the instruction
+	// that allocates the frame (after the stack check), or -1.
+	PrologueEnd int `json:"prologue_end"`
+}
+
+// funcCode reads symbol's machine code and prologue_end from f.
+func funcCode(f *elf.File, dw *dwarf.Data, symbol string) (*FuncCode, error) {
+	syms, err := f.Symbols()
+	if err != nil {
+		return nil, err
+	}
+	var sym *elf.Symbol
+	for i := range syms {
+		if syms[i].Name == symbol && elf.ST_TYPE(syms[i].Info) == elf.STT_FUNC {
+			sym = &syms[i]
+			break
+		}
+	}
+	if sym == nil || sym.Size == 0 {
+		return nil, fmt.Errorf("no function %s", symbol)
+	}
+	var code []byte
+	for _, sec := range f.Sections {
+		if sec.Type == elf.SHT_PROGBITS && sec.Flags&elf.SHF_EXECINSTR != 0 &&
+			sym.Value >= sec.Addr && sym.Value+sym.Size <= sec.Addr+sec.Size {
+			code = make([]byte, sym.Size)
+			if _, err := sec.ReadAt(code, int64(sym.Value-sec.Addr)); err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
+	if code == nil {
+		return nil, fmt.Errorf("no executable section holds %s", symbol)
+	}
+	fc := &FuncCode{Symbol: symbol, Code: hex.EncodeToString(code), PrologueEnd: -1}
+	r := dw.Reader()
+	for {
+		cu, err := r.Next()
+		if err != nil || cu == nil {
+			break
+		}
+		if cu.Tag != dwarf.TagCompileUnit {
+			r.SkipChildren()
+			continue
+		}
+		r.SkipChildren()
+		lr, err := dw.LineReader(cu)
+		if err != nil || lr == nil {
+			continue
+		}
+		var le dwarf.LineEntry
+		for lr.Next(&le) == nil {
+			if le.PrologueEnd && le.Address >= sym.Value && le.Address < sym.Value+sym.Size {
+				if off := int(le.Address - sym.Value); fc.PrologueEnd < 0 || off < fc.PrologueEnd {
+					fc.PrologueEnd = off
+				}
+			}
+		}
+	}
+	return fc, nil
 }
 
 func getField(structs map[string]map[string]uint32, structName, fieldName string) (uint32, bool) {
