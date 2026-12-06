@@ -82,6 +82,8 @@ if command -v g++ >/dev/null 2>&1 && command -v pahole >/dev/null 2>&1; then
   AEAD_TO_AES=$(jq '.AEADToAESKey' <<<"$CFG")
   SSL_TO_WBIO=$(jq '.SSLToWBIO' <<<"$CFG")
   BIO_TO_NUM=$(jq '.BIOToNum' <<<"$CFG")
+  S3_TO_CLIENT_RANDOM=$(jq '.S3ToClientRandom' <<<"$CFG")
+  SSL_TO_MAX_SEND_FRAGMENT=$(jq '.SSLToMaxSendFragment' <<<"$CFG")
 else
   echo "WARN: g++ or pahole missing — using the default BoringSSL struct offsets" >&2
 fi
@@ -97,9 +99,11 @@ OUT=$(jq -n \
   --argjson aead_to_aes "$AEAD_TO_AES" \
   --argjson ssl_to_wbio "$SSL_TO_WBIO" \
   --argjson bio_to_num "$BIO_TO_NUM" \
+  --argjson s3_to_client_random "$S3_TO_CLIENT_RANDOM" \
+  --argjson ssl_to_max_send_fragment "$SSL_TO_MAX_SEND_FRAGMENT" \
   '{version:$version, arch:$arch, chain:"bun",
     ssl_write_offset:$ssl_write_offset,
-    boringssl:{SSLToS3:$ssl_to_s3, S3ToAEAD:$s3_to_aead, S3ToVersion:$s3_to_version, AEADToAESKey:$aead_to_aes, SSLToWBIO:$ssl_to_wbio, BIOToNum:$bio_to_num}}')
+    boringssl:{SSLToS3:$ssl_to_s3, S3ToAEAD:$s3_to_aead, S3ToVersion:$s3_to_version, AEADToAESKey:$aead_to_aes, SSLToWBIO:$ssl_to_wbio, BIOToNum:$bio_to_num, S3ToClientRandom:$s3_to_client_random, SSLToMaxSendFragment:$ssl_to_max_send_fragment}}')
 
 mkdir -p "$RESULTS_DIR"
 OUT_FILE="$RESULTS_DIR/bun-${BUN_VERSION}-${ARCH}.json"

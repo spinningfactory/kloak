@@ -17,12 +17,14 @@ type boringSSLReferenceJSON struct {
 	Version     string `json:"version"`
 	Arch        string `json:"arch"`
 	KloakConfig struct {
-		SSLToS3      *uint32 `json:"SSLToS3"`
-		S3ToAEAD     *uint32 `json:"S3ToAEAD"`
-		S3ToVersion  *uint32 `json:"S3ToVersion"`
-		AEADToAESKey *uint32 `json:"AEADToAESKey"`
-		SSLToWBIO    *uint32 `json:"SSLToWBIO"`
-		BIOToNum     *uint32 `json:"BIOToNum"`
+		SSLToS3              *uint32 `json:"SSLToS3"`
+		S3ToAEAD             *uint32 `json:"S3ToAEAD"`
+		S3ToVersion          *uint32 `json:"S3ToVersion"`
+		AEADToAESKey         *uint32 `json:"AEADToAESKey"`
+		SSLToWBIO            *uint32 `json:"SSLToWBIO"`
+		BIOToNum             *uint32 `json:"BIOToNum"`
+		S3ToClientRandom     *uint32 `json:"S3ToClientRandom"`
+		SSLToMaxSendFragment *uint32 `json:"SSLToMaxSendFragment"`
 	} `json:"kloak_config"`
 }
 
@@ -82,7 +84,8 @@ func TestBoringSSLOffsets_AgainstReferenceJSON(t *testing.T) {
 				t.Fatalf("parse %s: %v", p, err)
 			}
 			if ref.KloakConfig.SSLToS3 == nil || ref.KloakConfig.S3ToAEAD == nil || ref.KloakConfig.S3ToVersion == nil ||
-				ref.KloakConfig.AEADToAESKey == nil || ref.KloakConfig.SSLToWBIO == nil || ref.KloakConfig.BIOToNum == nil {
+				ref.KloakConfig.AEADToAESKey == nil || ref.KloakConfig.SSLToWBIO == nil || ref.KloakConfig.BIOToNum == nil ||
+				ref.KloakConfig.S3ToClientRandom == nil || ref.KloakConfig.SSLToMaxSendFragment == nil {
 				t.Fatalf("one or more offsets are null/missing in %s — re-run discovery", base)
 			}
 			if def.SSLToS3 != *ref.KloakConfig.SSLToS3 {
@@ -103,6 +106,12 @@ func TestBoringSSLOffsets_AgainstReferenceJSON(t *testing.T) {
 			if def.BIOToNum != *ref.KloakConfig.BIOToNum {
 				t.Errorf("BIOToNum mismatch: table=%d ref=%d", def.BIOToNum, *ref.KloakConfig.BIOToNum)
 			}
+			if def.S3ToClientRandom != *ref.KloakConfig.S3ToClientRandom {
+				t.Errorf("S3ToClientRandom mismatch: table=%d ref=%d", def.S3ToClientRandom, *ref.KloakConfig.S3ToClientRandom)
+			}
+			if def.SSLToMaxSendFragment != *ref.KloakConfig.SSLToMaxSendFragment {
+				t.Errorf("SSLToMaxSendFragment mismatch: table=%d ref=%d", def.SSLToMaxSendFragment, *ref.KloakConfig.SSLToMaxSendFragment)
+			}
 		})
 	}
 }
@@ -114,7 +123,8 @@ func TestBoringSSLOffsetTable_Sane(t *testing.T) {
 	if !ok {
 		t.Fatalf("boringsslOffsetTable missing \"default\" row")
 	}
-	if def.SSLToS3 == 0 || def.S3ToAEAD == 0 || def.S3ToVersion == 0 || def.AEADToAESKey == 0 || def.SSLToWBIO == 0 || def.BIOToNum == 0 {
+	if def.SSLToS3 == 0 || def.S3ToAEAD == 0 || def.S3ToVersion == 0 || def.AEADToAESKey == 0 || def.SSLToWBIO == 0 || def.BIOToNum == 0 ||
+		def.S3ToClientRandom == 0 || def.SSLToMaxSendFragment == 0 {
 		t.Errorf("default row has a zero offset: %+v", def)
 	}
 }

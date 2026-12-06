@@ -22,7 +22,9 @@
     "gcm_aes_offset": 272,
     "aead_to_h": 16,
     "aead_to_aeskey": 288,
-    "bio_num_offset": 40
+    "bio_num_offset": 40,
+    "s3_to_client_random": 48,
+    "ssl_to_max_send_fragment": 16
   },
   "sizes": {
     "SSL": 168,
@@ -34,6 +36,8 @@
     "S3ToVersion": 208,
     "AEADToAESKey": 288,
     "SSLToWBIO": 32,
-    "BIOToNum": 40
+    "BIOToNum": 40,
+    "S3ToClientRandom": 48,
+    "SSLToMaxSendFragment": 16
   }
 }

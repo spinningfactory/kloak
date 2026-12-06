@@ -15,12 +15,14 @@ type bunReferenceJSON struct {
 	Arch           string `json:"arch"`
 	SSLWriteOffset uint64 `json:"ssl_write_offset"`
 	BoringSSL      struct {
-		SSLToS3      *uint32 `json:"SSLToS3"`
-		S3ToAEAD     *uint32 `json:"S3ToAEAD"`
-		S3ToVersion  *uint32 `json:"S3ToVersion"`
-		AEADToAESKey *uint32 `json:"AEADToAESKey"`
-		SSLToWBIO    *uint32 `json:"SSLToWBIO"`
-		BIOToNum     *uint32 `json:"BIOToNum"`
+		SSLToS3              *uint32 `json:"SSLToS3"`
+		S3ToAEAD             *uint32 `json:"S3ToAEAD"`
+		S3ToVersion          *uint32 `json:"S3ToVersion"`
+		AEADToAESKey         *uint32 `json:"AEADToAESKey"`
+		SSLToWBIO            *uint32 `json:"SSLToWBIO"`
+		BIOToNum             *uint32 `json:"BIOToNum"`
+		S3ToClientRandom     *uint32 `json:"S3ToClientRandom"`
+		SSLToMaxSendFragment *uint32 `json:"SSLToMaxSendFragment"`
 	} `json:"boringssl"`
 }
 
@@ -69,7 +71,8 @@ func TestBunOffsets_AgainstReferenceJSON(t *testing.T) {
 				t.Fatalf("ssl_write_offset is zero in %s — re-run discovery", base)
 			}
 			if ref.BoringSSL.SSLToS3 == nil || ref.BoringSSL.S3ToAEAD == nil || ref.BoringSSL.S3ToVersion == nil ||
-				ref.BoringSSL.AEADToAESKey == nil || ref.BoringSSL.SSLToWBIO == nil || ref.BoringSSL.BIOToNum == nil {
+				ref.BoringSSL.AEADToAESKey == nil || ref.BoringSSL.SSLToWBIO == nil || ref.BoringSSL.BIOToNum == nil ||
+				ref.BoringSSL.S3ToClientRandom == nil || ref.BoringSSL.SSLToMaxSendFragment == nil {
 				t.Fatalf("one or more BoringSSL offsets are null/missing in %s", base)
 			}
 
@@ -99,6 +102,12 @@ func TestBunOffsets_AgainstReferenceJSON(t *testing.T) {
 			if row.BoringSSL.BIOToNum != *ref.BoringSSL.BIOToNum {
 				t.Errorf("BIOToNum mismatch: table=%d ref=%d", row.BoringSSL.BIOToNum, *ref.BoringSSL.BIOToNum)
 			}
+			if row.BoringSSL.S3ToClientRandom != *ref.BoringSSL.S3ToClientRandom {
+				t.Errorf("S3ToClientRandom mismatch: table=%d ref=%d", row.BoringSSL.S3ToClientRandom, *ref.BoringSSL.S3ToClientRandom)
+			}
+			if row.BoringSSL.SSLToMaxSendFragment != *ref.BoringSSL.SSLToMaxSendFragment {
+				t.Errorf("SSLToMaxSendFragment mismatch: table=%d ref=%d", row.BoringSSL.SSLToMaxSendFragment, *ref.BoringSSL.SSLToMaxSendFragment)
+			}
 		})
 	}
 }
@@ -113,7 +122,8 @@ func TestBunOffsetTable_Sane(t *testing.T) {
 			t.Errorf("row %q: SSLWriteOffset is zero", key)
 		}
 		if row.BoringSSL.SSLToS3 == 0 || row.BoringSSL.S3ToAEAD == 0 || row.BoringSSL.S3ToVersion == 0 ||
-			row.BoringSSL.AEADToAESKey == 0 || row.BoringSSL.SSLToWBIO == 0 || row.BoringSSL.BIOToNum == 0 {
+			row.BoringSSL.AEADToAESKey == 0 || row.BoringSSL.SSLToWBIO == 0 || row.BoringSSL.BIOToNum == 0 ||
+			row.BoringSSL.S3ToClientRandom == 0 || row.BoringSSL.SSLToMaxSendFragment == 0 {
 			t.Errorf("row %q: BoringSSL offsets have a zero field: %+v", key, row.BoringSSL)
 		}
 	}

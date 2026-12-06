@@ -63,6 +63,17 @@ type TLSOffsets struct {
 	// would corrupt every tag. 16 in 3.x (after cipher and engine), 8 in 4.x
 	// (ENGINE removed). Never 0 for a calibrated row; 0 fails closed.
 	EncCtxToEncrypt uint32
+
+	// SSLToClientRandom is SSL_CONNECTION → s3.client_random, the
+	// connection's ClientHello random, and BIOToNumWrite is BIO → num_write,
+	// the bytes written to the BIO so far. A memory-BIO write (Node, Python's
+	// SSLObject) is published only on the socket whose first ClientHello
+	// carried that random, anchored at the ClientHello's sequence number plus
+	// the wbio's num_write when the write starts: its first record's place in
+	// the TLS stream. 0 = unknown: memory-BIO writes are then rewritten only
+	// when they fit one record.
+	SSLToClientRandom uint32
+	BIOToNumWrite     uint32
 }
 
 // opensslOffsetTable maps OpenSSL versions (major.minor.patch) to their TLS
@@ -101,26 +112,26 @@ var opensslOffsetTable = map[string]TLSOffsets{
 
 	// EncCtxToEncrypt: see TLSOffsets. 4.0 removed EVP_CIPHER_CTX.engine.
 
-	"4.1.1": {SSLToWRL: 3728, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8},
-	"4.1.0": {SSLToWRL: 3720, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8},
-	"4.0.1": {SSLToWRL: 3648, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8},
-	"3.6.3": {SSLToWRL: 3216, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
+	"4.1.1": {SSLToWRL: 3728, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8, SSLToClientRandom: 408, BIOToNumWrite: 104},
+	"4.1.0": {SSLToWRL: 3720, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8, SSLToClientRandom: 400, BIOToNumWrite: 104},
+	"4.0.1": {SSLToWRL: 3648, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8, SSLToClientRandom: 392, BIOToNumWrite: 104},
+	"3.6.3": {SSLToWRL: 3216, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 392, BIOToNumWrite: 104},
 	// OpenSSL 3.5.x — SSLToWRL grew due to new fields in SSL_CONNECTION.
 	// SSLToVersion=72: ssl_connection_st.version (after 64-byte embedded ssl_st).
-	"3.5.0": {SSLToWRL: 3208, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
+	"3.5.0": {SSLToWRL: 3208, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 392, BIOToNumWrite: 104},
 
 	// OpenSSL 3.2.x–3.4.x — identical offsets across these versions.
 	// SSLToVersion=72: verified via pahole on aarch64 and x86_64 (openssl-offsets workflow).
-	"3.4.1": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
-	"3.3.3": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
-	"3.2.4": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
+	"3.4.1": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104},
+	"3.3.3": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104},
+	"3.2.4": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104},
 
 	// OpenSSL 3.0.x–3.1.x — 3-hop chain (no record layer indirection).
 	// SSLToWRL stores enc_write_ctx=2168; WRLToEncCtx=0 signals 3-hop to BPF.
 	// SSLToVersion=0: ssl_st.version is at offset 0 (verified via pahole on Debian bookworm).
 	// SSLToWBIO=24: empirically confirmed on Ubuntu 24.04's libssl3 (3.0.13).
-	"3.1.7":  {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
-	"3.0.16": {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 632, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 0, EncCtxToEncrypt: 16},
+	"3.1.7":  {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 352, BIOToNumWrite: 104},
+	"3.0.16": {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 632, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 0, EncCtxToEncrypt: 16, SSLToClientRandom: 352, BIOToNumWrite: 104},
 }
 
 // lookupOpenSSLOffsets returns the offsets for an OpenSSL version and the

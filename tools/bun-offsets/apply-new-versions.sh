@@ -42,8 +42,10 @@ for ver in "${VERSIONS[@]}"; do
     aead_to_aes=$(jq '.boringssl.AEADToAESKey' "$json")
     ssl_to_wbio=$(jq '.boringssl.SSLToWBIO' "$json")
     bio_to_num=$(jq '.boringssl.BIOToNum' "$json")
+    s3_to_client_random=$(jq '.boringssl.S3ToClientRandom' "$json")
+    ssl_to_max_send_fragment=$(jq '.boringssl.SSLToMaxSendFragment' "$json")
 
-    for f in ssl_write_offset ssl_to_s3 s3_to_aead s3_to_version aead_to_aes ssl_to_wbio bio_to_num; do
+    for f in ssl_write_offset ssl_to_s3 s3_to_aead s3_to_version aead_to_aes ssl_to_wbio bio_to_num s3_to_client_random ssl_to_max_send_fragment; do
       v="${!f}"
       if [[ -z "$v" || "$v" == "null" ]]; then
         echo "ERROR: $json missing field $f — re-run discover.sh" >&2
@@ -58,8 +60,8 @@ for ver in "${VERSIONS[@]}"; do
       continue
     fi
 
-    new_row=$(printf '\t"%s": {SSLWriteOffset: %s, BoringSSL: BoringSSLOffsets{SSLToS3: %s, S3ToAEAD: %s, S3ToVersion: %s, AEADToAESKey: %s, SSLToWBIO: %s, BIOToNum: %s}}, // discovered from bun-v%s profile build' \
-      "$key" "$ssl_write_offset" "$ssl_to_s3" "$s3_to_aead" "$s3_to_version" "$aead_to_aes" "$ssl_to_wbio" "$bio_to_num" "$ver")
+    new_row=$(printf '\t"%s": {SSLWriteOffset: %s, BoringSSL: BoringSSLOffsets{SSLToS3: %s, S3ToAEAD: %s, S3ToVersion: %s, AEADToAESKey: %s, SSLToWBIO: %s, BIOToNum: %s, S3ToClientRandom: %s, SSLToMaxSendFragment: %s}}, // discovered from bun-v%s profile build' \
+      "$key" "$ssl_write_offset" "$ssl_to_s3" "$s3_to_aead" "$s3_to_version" "$aead_to_aes" "$ssl_to_wbio" "$bio_to_num" "$s3_to_client_random" "$ssl_to_max_send_fragment" "$ver")
 
     # Insert before the closing brace of bunOffsetTable.
     awk -v row="$new_row" '

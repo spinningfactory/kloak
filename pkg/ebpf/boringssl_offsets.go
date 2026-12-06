@@ -59,6 +59,15 @@ type BoringSSLOffsets struct {
 	// tells a socket write (records anchored at its send) from a memory-BIO
 	// one (Bun: one-record writes only); BoringSSL's BIO is not OpenSSL's.
 	BIOToNum uint32
+	// S3ToClientRandom is SSL3_STATE.client_random's offset, the connection's
+	// ClientHello random: a memory-BIO write (Bun) is published only on the
+	// socket whose first ClientHello carried it. SSLToMaxSendFragment is the
+	// SSL's max_send_fragment (uint16_t): every record of a write but its last
+	// carries that many bytes, which places a memory-BIO write's records on
+	// the wire. 0 = unknown: memory-BIO writes are then rewritten only when
+	// they fit one record.
+	S3ToClientRandom     uint32
+	SSLToMaxSendFragment uint32
 }
 
 // AESKeyRoundsOff is the offset of AES_KEY.rounds past rd_key (rd_key is
@@ -82,7 +91,7 @@ var boringsslOffsetTable = map[string]BoringSSLOffsets{
 	//   SSLAEADContext.ctx_(8) + EVP_AEAD_CTX.state(8) + key(0) + gcm128_key.aes(272) = 288,
 	//   ssl_st.wbio = 32, SSL3_STATE.version = 208 (every tracked tag).
 	// The LP64 struct layout is architecture-independent (same on x86_64).
-	"default": {SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}, // verified against 0.20261105.0
+	"default": {SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40, S3ToClientRandom: 48, SSLToMaxSendFragment: 16}, // verified against 0.20261105.0
 }
 
 // boringSSLMarkers are .rodata strings that uniquely identify a BoringSSL

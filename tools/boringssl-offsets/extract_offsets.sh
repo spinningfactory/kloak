@@ -100,6 +100,18 @@ S3_TO_AEAD="${r%%|*}"; S3_STRUCT="${r##*|}"
 r=$(get_offset_multi "$SSL_OBJ" "version" "ssl3_state_st" "bssl::SSL3_STATE" "SSL3_STATE")
 S3_TO_VERSION="${r%%|*}"
 
+# SSL3_STATE -> client_random: the ClientHello random of the connection. The
+# data plane binds a memory-BIO write (Bun, whose BIO holds no socket) to the
+# socket whose first ClientHello carried the same random.
+r=$(get_offset_multi "$SSL_OBJ" "client_random" "ssl3_state_st" "bssl::SSL3_STATE" "SSL3_STATE")
+S3_TO_CLIENT_RANDOM="${r%%|*}"
+
+# SSL* -> max_send_fragment (uint16_t): the plaintext of every record of a
+# write but its last (tls_write_app_data), which the data plane needs to find
+# a memory-BIO write's records on the wire.
+r=$(get_offset_multi "$SSL_OBJ" "max_send_fragment" "ssl_st" "SSLImpl" "bssl::SSL" "SSL")
+SSL_TO_MAX_SEND_FRAGMENT="${r%%|*}"
+
 # SSLAEADContext -> ctx_ (EVP_AEAD_CTX)
 r=$(get_offset_multi "$SSL_OBJ" "ctx_" "bssl::SSLAEADContext" "SSLAEADContext")
 [ -z "${r%%|*}" ] && r=$(get_offset_multi "$SSL_OBJ" "ctx" "bssl::SSLAEADContext" "SSLAEADContext")
@@ -193,7 +205,9 @@ cat <<EOF
     "gcm_aes_offset": ${GCM_AES_OFF:-null},
     "aead_to_h": ${AEAD_TO_H:-null},
     "aead_to_aeskey": ${AEAD_TO_AESKEY:-null},
-    "bio_num_offset": ${BIO_NUM:-null}
+    "bio_num_offset": ${BIO_NUM:-null},
+    "s3_to_client_random": ${S3_TO_CLIENT_RANDOM:-null},
+    "ssl_to_max_send_fragment": ${SSL_TO_MAX_SEND_FRAGMENT:-null}
   },
   "sizes": {
     "SSL": ${SIZEOF_SSL:-null},
@@ -205,7 +219,9 @@ cat <<EOF
     "S3ToVersion": ${S3_TO_VERSION:-null},
     "AEADToAESKey": ${AEAD_TO_AESKEY:-null},
     "SSLToWBIO": ${SSL_TO_WBIO:-null},
-    "BIOToNum": ${BIO_NUM:-null}
+    "BIOToNum": ${BIO_NUM:-null},
+    "S3ToClientRandom": ${S3_TO_CLIENT_RANDOM:-null},
+    "SSLToMaxSendFragment": ${SSL_TO_MAX_SEND_FRAGMENT:-null}
   }
 }
 EOF

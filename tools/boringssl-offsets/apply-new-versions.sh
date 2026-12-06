@@ -55,8 +55,10 @@ s3_to_version=$(jq -r '.kloak_config.S3ToVersion' "$json")
 aead_to_aeskey=$(jq -r '.kloak_config.AEADToAESKey' "$json")
 ssl_to_wbio=$(jq -r '.kloak_config.SSLToWBIO' "$json")
 bio_to_num=$(jq -r '.kloak_config.BIOToNum' "$json")
+s3_to_client_random=$(jq -r '.kloak_config.S3ToClientRandom' "$json")
+ssl_to_max_send_fragment=$(jq -r '.kloak_config.SSLToMaxSendFragment' "$json")
 
-for f in ssl_to_s3 s3_to_aead s3_to_version aead_to_aeskey ssl_to_wbio bio_to_num; do
+for f in ssl_to_s3 s3_to_aead s3_to_version aead_to_aeskey ssl_to_wbio bio_to_num s3_to_client_random ssl_to_max_send_fragment; do
   v="${!f}"
   if [ -z "$v" ] || [ "$v" = "null" ]; then
     echo "ERROR: $json missing field $f — re-run discovery" >&2
@@ -64,8 +66,8 @@ for f in ssl_to_s3 s3_to_aead s3_to_version aead_to_aeskey ssl_to_wbio bio_to_nu
   fi
 done
 
-new_row=$(printf '\t"default": {SSLToS3: %s, S3ToAEAD: %s, S3ToVersion: %s, AEADToAESKey: %s, SSLToWBIO: %s, BIOToNum: %s}, // verified against %s' \
-  "$ssl_to_s3" "$s3_to_aead" "$s3_to_version" "$aead_to_aeskey" "$ssl_to_wbio" "$bio_to_num" "$NEWEST")
+new_row=$(printf '\t"default": {SSLToS3: %s, S3ToAEAD: %s, S3ToVersion: %s, AEADToAESKey: %s, SSLToWBIO: %s, BIOToNum: %s, S3ToClientRandom: %s, SSLToMaxSendFragment: %s}, // verified against %s' \
+  "$ssl_to_s3" "$s3_to_aead" "$s3_to_version" "$aead_to_aeskey" "$ssl_to_wbio" "$bio_to_num" "$s3_to_client_random" "$ssl_to_max_send_fragment" "$NEWEST")
 
 # Replace the existing "default" row in-place. Match the row regardless of its
 # trailing comment so re-runs are idempotent.
