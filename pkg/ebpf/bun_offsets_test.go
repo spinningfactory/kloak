@@ -17,6 +17,7 @@ type bunReferenceJSON struct {
 	BoringSSL      struct {
 		SSLToS3      *uint32 `json:"SSLToS3"`
 		S3ToAEAD     *uint32 `json:"S3ToAEAD"`
+		S3ToVersion  *uint32 `json:"S3ToVersion"`
 		AEADToAESKey *uint32 `json:"AEADToAESKey"`
 		SSLToWBIO    *uint32 `json:"SSLToWBIO"`
 	} `json:"boringssl"`
@@ -66,7 +67,7 @@ func TestBunOffsets_AgainstReferenceJSON(t *testing.T) {
 			if ref.SSLWriteOffset == 0 {
 				t.Fatalf("ssl_write_offset is zero in %s — re-run discovery", base)
 			}
-			if ref.BoringSSL.SSLToS3 == nil || ref.BoringSSL.S3ToAEAD == nil ||
+			if ref.BoringSSL.SSLToS3 == nil || ref.BoringSSL.S3ToAEAD == nil || ref.BoringSSL.S3ToVersion == nil ||
 				ref.BoringSSL.AEADToAESKey == nil || ref.BoringSSL.SSLToWBIO == nil {
 				t.Fatalf("one or more BoringSSL offsets are null/missing in %s", base)
 			}
@@ -84,6 +85,9 @@ func TestBunOffsets_AgainstReferenceJSON(t *testing.T) {
 			}
 			if row.BoringSSL.S3ToAEAD != *ref.BoringSSL.S3ToAEAD {
 				t.Errorf("S3ToAEAD mismatch: table=%d ref=%d", row.BoringSSL.S3ToAEAD, *ref.BoringSSL.S3ToAEAD)
+			}
+			if row.BoringSSL.S3ToVersion != *ref.BoringSSL.S3ToVersion {
+				t.Errorf("S3ToVersion mismatch: table=%d ref=%d", row.BoringSSL.S3ToVersion, *ref.BoringSSL.S3ToVersion)
 			}
 			if row.BoringSSL.AEADToAESKey != *ref.BoringSSL.AEADToAESKey {
 				t.Errorf("AEADToAESKey mismatch: table=%d ref=%d", row.BoringSSL.AEADToAESKey, *ref.BoringSSL.AEADToAESKey)
@@ -104,7 +108,7 @@ func TestBunOffsetTable_Sane(t *testing.T) {
 		if row.SSLWriteOffset == 0 {
 			t.Errorf("row %q: SSLWriteOffset is zero", key)
 		}
-		if row.BoringSSL.SSLToS3 == 0 || row.BoringSSL.S3ToAEAD == 0 ||
+		if row.BoringSSL.SSLToS3 == 0 || row.BoringSSL.S3ToAEAD == 0 || row.BoringSSL.S3ToVersion == 0 ||
 			row.BoringSSL.AEADToAESKey == 0 || row.BoringSSL.SSLToWBIO == 0 {
 			t.Errorf("row %q: BoringSSL offsets have a zero field: %+v", key, row.BoringSSL)
 		}

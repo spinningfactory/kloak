@@ -20,6 +20,8 @@ import (
 //	     + S3ToAEAD       → SSLAEADContext*   (pointer deref; UniquePtr aead_write_ctx)
 //	     + AEADToAESKey    → AES_KEY.rd_key   (direct read of the round-key schedule)
 //
+// and, for the records' layout, SSL3_STATE* + S3ToVersion → uint16_t version.
+//
 // AEADToAESKey collapses the embedded hops SSLAEADContext.ctx_ (EVP_AEAD_CTX,
 // an embedded ScopedEVP_AEAD_CTX) → EVP_AEAD_CTX.state (embedded union) →
 // aead_aes_gcm_ctx.key (GCM128_KEY) → gcm128_key_st.aes (AES_KEY). All hops
@@ -43,8 +45,14 @@ import (
 // to tools/boringssl-offsets/results/; TestBoringSSLOffsets_AgainstReferenceJSON
 // asserts this table matches them.
 type BoringSSLOffsets struct {
-	SSLToS3      uint32 // SSL* → SSL3_STATE* (pointer deref)
-	S3ToAEAD     uint32 // SSL3_STATE* → SSLAEADContext* (pointer deref, aead_write_ctx)
+	SSLToS3  uint32 // SSL* → SSL3_STATE* (pointer deref)
+	S3ToAEAD uint32 // SSL3_STATE* → SSLAEADContext* (pointer deref, aead_write_ctx)
+	// S3ToVersion is SSL3_STATE.version's offset: the connection's protocol
+	// version (uint16_t, 0x0303 / 0x0304, 0 until negotiated). The data plane
+	// reads it at each write for the records' layout (explicit nonce, inner
+	// content type), without which a write can only be rewritten when it
+	// fits one record. 0 = unknown: such writes then go out as written.
+	S3ToVersion  uint32
 	AEADToAESKey uint32 // SSLAEADContext* → AES_KEY.rd_key (direct read)
 	SSLToWBIO    uint32 // SSL* → wbio BIO* (socket fd recovery, same role as OpenSSL)
 }
@@ -68,9 +76,9 @@ var boringsslOffsetTable = map[string]BoringSSLOffsets{
 	// (tools/boringssl-offsets/results/boringssl-0.20260616.0-arm64.json):
 	//   ssl_st.s3 = 48, SSL3_STATE.aead_write_ctx = 272,
 	//   SSLAEADContext.ctx_(8) + EVP_AEAD_CTX.state(8) + key(0) + gcm128_key.aes(272) = 288,
-	//   ssl_st.wbio = 32.
+	//   ssl_st.wbio = 32, SSL3_STATE.version = 208 (every tracked tag).
 	// The LP64 struct layout is architecture-independent (same on x86_64).
-	"default": {SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}, // verified against 0.20261105.0
+	"default": {SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32}, // verified against 0.20261105.0
 }
 
 // boringSSLMarkers are .rodata strings that uniquely identify a BoringSSL

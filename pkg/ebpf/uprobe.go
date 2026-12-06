@@ -1819,6 +1819,7 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 				BsslSSLToS3:      bunOff.BoringSSL.SSLToS3,
 				BsslS3ToAEAD:     bunOff.BoringSSL.S3ToAEAD,
 				BsslAEADToAESKey: bunOff.BoringSSL.AEADToAESKey,
+				BsslS3ToVersion:  bunOff.BoringSSL.S3ToVersion,
 			}
 			m.pushOffsetVal(val, cgroupID, p.exeFile.ino)
 			m.log.Debugw("Pushed BoringSSL offsets for Bun process",
@@ -2051,10 +2052,10 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 
 		// BoringSSL: no resolvable version and no persisted raw H. Push the
 		// SSL→s3→aead_write_ctx→AES_KEY chain; the BPF kprobe recomputes
-		// H = AES_encrypt(0) from the round-key schedule. SSLToVersion is left
-		// as 0xFFFFFFFF (BoringSSL keeps the TLS version in SSL3_STATE, not at a
-		// fixed SSL offset), so the data plane falls back to its nonce_len
-		// heuristic.
+		// H = AES_encrypt(0) from the round-key schedule. BoringSSL keeps the
+		// connection's TLS version in SSL3_STATE, not at a fixed SSL offset:
+		// SSLToVersion stays 0xFFFFFFFF and the kprobe reads it through
+		// BsslS3ToVersion (SSL→s3→version) instead.
 		if key, boff, err := DetectBoringSSL(pid, libPath); err == nil {
 			val := bpfTLSOffsets{
 				SSLToVersion:     0xFFFFFFFF,
@@ -2063,6 +2064,7 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 				BsslSSLToS3:      boff.SSLToS3,
 				BsslS3ToAEAD:     boff.S3ToAEAD,
 				BsslAEADToAESKey: boff.AEADToAESKey,
+				BsslS3ToVersion:  boff.S3ToVersion,
 			}
 			m.pushOffsetVal(val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
@@ -2100,6 +2102,8 @@ type bpfTLSOffsets struct {
 	OsslAlgctxToGCMKey    uint32
 	OsslAlgctxToKS        uint32
 	OsslAlgctxToVAESHKey1 uint32
+	// BoringSSL: SSL3_STATE → version (0 = unknown; see bssl_nonce_len).
+	BsslS3ToVersion uint32
 }
 
 // pushOffsetVal writes the offsets for this binary (keyed by exe inode) plus a

@@ -19,6 +19,7 @@ type boringSSLReferenceJSON struct {
 	KloakConfig struct {
 		SSLToS3      *uint32 `json:"SSLToS3"`
 		S3ToAEAD     *uint32 `json:"S3ToAEAD"`
+		S3ToVersion  *uint32 `json:"S3ToVersion"`
 		AEADToAESKey *uint32 `json:"AEADToAESKey"`
 		SSLToWBIO    *uint32 `json:"SSLToWBIO"`
 	} `json:"kloak_config"`
@@ -79,7 +80,7 @@ func TestBoringSSLOffsets_AgainstReferenceJSON(t *testing.T) {
 			if err := json.Unmarshal(data, &ref); err != nil {
 				t.Fatalf("parse %s: %v", p, err)
 			}
-			if ref.KloakConfig.SSLToS3 == nil || ref.KloakConfig.S3ToAEAD == nil ||
+			if ref.KloakConfig.SSLToS3 == nil || ref.KloakConfig.S3ToAEAD == nil || ref.KloakConfig.S3ToVersion == nil ||
 				ref.KloakConfig.AEADToAESKey == nil || ref.KloakConfig.SSLToWBIO == nil {
 				t.Fatalf("one or more offsets are null/missing in %s — re-run discovery", base)
 			}
@@ -88,6 +89,9 @@ func TestBoringSSLOffsets_AgainstReferenceJSON(t *testing.T) {
 			}
 			if def.S3ToAEAD != *ref.KloakConfig.S3ToAEAD {
 				t.Errorf("S3ToAEAD mismatch: table=%d ref=%d", def.S3ToAEAD, *ref.KloakConfig.S3ToAEAD)
+			}
+			if def.S3ToVersion != *ref.KloakConfig.S3ToVersion {
+				t.Errorf("S3ToVersion mismatch: table=%d ref=%d", def.S3ToVersion, *ref.KloakConfig.S3ToVersion)
 			}
 			if def.AEADToAESKey != *ref.KloakConfig.AEADToAESKey {
 				t.Errorf("AEADToAESKey mismatch: table=%d ref=%d", def.AEADToAESKey, *ref.KloakConfig.AEADToAESKey)
@@ -106,7 +110,7 @@ func TestBoringSSLOffsetTable_Sane(t *testing.T) {
 	if !ok {
 		t.Fatalf("boringsslOffsetTable missing \"default\" row")
 	}
-	if def.SSLToS3 == 0 || def.S3ToAEAD == 0 || def.AEADToAESKey == 0 || def.SSLToWBIO == 0 {
+	if def.SSLToS3 == 0 || def.S3ToAEAD == 0 || def.S3ToVersion == 0 || def.AEADToAESKey == 0 || def.SSLToWBIO == 0 {
 		t.Errorf("default row has a zero offset: %+v", def)
 	}
 }

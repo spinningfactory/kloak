@@ -603,13 +603,11 @@ static int ledger_follow_step(__u32 i, struct ledger_follow_ctx *c) {
   }
   lc->stall_since = 0;
 
-  // A write of unknown version (no TLS-version offset for its library) is
-  // patched only when its first record is exactly the write, under one of
-  // the two layouts.
-  // TODO(kloak#383, producer): set slot.version for BoringSSL and Bun (the
-  // tcp_sendmsg kprobe reads it from tls_conn_state.nonce_len today, which
-  // their offsets leave unknown), so their multi-record writes are patched
-  // too. Nothing to change here: a known version takes the path below.
+  // A write of unknown version (no TLS-version offset for its library
+  // build, or the producer's version read failed) is patched only when its
+  // first record is exactly the write, under one of the two layouts. The
+  // producer reads the version for OpenSSL, BoringSSL and Bun (SSL3_STATE),
+  // Go crypto/tls and the libcrypto hook.
   if (w->slot.version == 0) {
     __u32 rec_len = 0, nonce = 0;
     if (tls_record_hdr_kind(lc->acc.b, &rec_len) != TLS_REC_APPDATA ||

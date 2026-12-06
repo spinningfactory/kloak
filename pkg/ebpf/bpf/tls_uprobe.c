@@ -930,6 +930,12 @@ struct tls_offsets {
   __u32 ossl_algctx_to_gcm_key;
   __u32 ossl_algctx_to_ks;
   __u32 ossl_algctx_to_vaes_hkey1;
+
+  // BoringSSL: SSL3_STATE* + bssl_s3_to_version → uint16_t version, the
+  // connection's protocol version (BoringSSL keeps it in SSL3_STATE, not at
+  // a fixed SSL offset, so ssl_to_version can't serve). Appended last like
+  // the fields above; 0 = unknown (bssl_nonce_len).
+  __u32 bssl_s3_to_version;
 };
 
 #define TLS_LIB_OPENSSL 0
@@ -1043,6 +1049,30 @@ struct {
   __type(key, __u32);
   __type(value, struct bssl_probe_val);
 } bssl_probe SEC(".maps");
+
+// bssl_nonce_len reads a BoringSSL connection's protocol version
+// (SSL → s3 → version) and returns the explicit nonce length of its AES-GCM
+// records: 0 for TLS 1.3, 8 for TLS 1.2, 0xFF (unknown) for anything else:
+// no version offset for the build, a failed read, or a version not yet
+// negotiated (0). AES-GCM exists only in TLS 1.2 and 1.3, so any other
+// value is a wrong offset, and unknown keeps the write to what tc can check
+// without it (a record that is exactly the write).
+static __always_inline __u8 bssl_nonce_len(__u64 ssl_ptr, __u32 ssl_to_s3,
+                                          __u32 s3_to_version) {
+  __u64 s3 = 0;
+  __u16 ver = 0;
+  if (!s3_to_version)
+    return 0xFF;
+  if (bpf_probe_read_user(&s3, 8, (void *)(ssl_ptr + ssl_to_s3)) < 0 || !s3)
+    return 0xFF;
+  if (bpf_probe_read_user(&ver, 2, (void *)(s3 + s3_to_version)) < 0)
+    return 0xFF;
+  if (ver == TLS_VERSION_1_3)
+    return 0;
+  if (ver == TLS_VERSION_1_2)
+    return 8;
+  return 0xFF;
+}
 
 // bssl_recover_h walks the BoringSSL chain SSL → s3 → aead_write_ctx → AES_KEY
 // and recomputes the GHASH subkey H = AES_encrypt(0), writing 16 bytes to
@@ -2978,11 +3008,9 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
     sl->version = TLS_VERSION_1_2;
     sl->nonce_len = 8;
   } else {
-    // No TLS-version offset for the library (BoringSSL, Bun): tc infers
-    // the version from a record that is exactly the write.
-    // TODO(kloak#383): read BoringSSL's negotiated version (it lives in
-    // SSL3_STATE, which boringssl_offsets.go has no offset for), so its
-    // multi-record writes are patched too.
+    // The version is unknown (a library build with no version offset, or a
+    // version read that failed): tc patches the write only if its first
+    // record is exactly the write, under either layout.
     sl->version = 0;
     sl->nonce_len = TLS_NONCE_UNKNOWN;
   }
@@ -3267,13 +3295,10 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
       }
       dbg_inc(DBG_BSSL_H_OK);
       new_conn->cipher_type = KLOAK_CIPHER_AES_GCM;
-      if (offsets->ssl_to_version != 0xFFFFFFFF) {
-        __u32 ssl_ver = 0;
-        bpf_probe_read_user(&ssl_ver, 4, (void *)(ssl_ptr + offsets->ssl_to_version));
-        new_conn->nonce_len = (ssl_ver >= 0x0304) ? 0 : 8;
-      } else {
-        new_conn->nonce_len = 0xFF;
-      }
+      // The version is read at every write (not cached with H): it is what
+      // ledger_publish gives tc to map the write onto its records.
+      new_conn->nonce_len = bssl_nonce_len(ssl_ptr, offsets->bssl_ssl_to_s3,
+                                           offsets->bssl_s3_to_version);
       goto h_ready;
     }
 
