@@ -97,6 +97,11 @@ type TLSUprobeManager struct {
 	// virtual IP cgroup hooks), held until Close.
 	linksMu sync.Mutex
 	links   []io.Closer
+	// pendingExec holds, for the uprobes attached for a container's command
+	// before the container started (AttachContainerTLS), the process and
+	// executable they are for (procExe) and until when the lifecycle sweep
+	// keeps them while the process has not exec'd it yet (time.Time).
+	pendingExec sync.Map
 	// registry holds the uprobes attached for containers (links.go).
 	registry linkRegistry
 
@@ -1499,7 +1504,7 @@ func (m *TLSUprobeManager) AttachTLS(pid int, cgroupID uint64) error {
 	if m.stopped.Load() {
 		return errStopped
 	}
-	return m.attachTLS(pid, cgroupID, true)
+	return m.attachTLS(pid, cgroupID, true, nil)
 }
 
 // AttachContainerTLS is AttachTLS for the process of a container the
@@ -1507,23 +1512,57 @@ func (m *TLSUprobeManager) AttachTLS(pid int, cgroupID uint64) error {
 // container's command yet, and its executable is still the runtime's own. It
 // attaches the TLS libraries in the container's filesystem, which every
 // process of the container that loads them goes through (the command's, and
-// the processes it starts), and the pod's tc patch program. The command's
-// executable is attached on its exec event (PollExecEvents), with what
-// depends on it: the TLS linked into it, and its H-extraction strategy.
-func (m *TLSUprobeManager) AttachContainerTLS(pid int, cgroupID uint64) error {
+// the processes it starts), and the pod's tc patch program.
+//
+// args and env are the command and environment the runtime starts the
+// container with. The executable they name (looked up in the container's
+// filesystem, in its PATH) is attached as AttachTLS attaches a process's
+// own: the process keeps its PID and start time when it execs it, so its
+// process-scoped uprobes, and the per-binary offsets and strategy, are in
+// place before it runs (a Go or Bun client, or one statically linked with
+// OpenSSL, that writes at once has its first writes rewritten). When the
+// executable cannot be resolved (a relative path, an empty command), it is
+// attached on its exec event (PollExecEvents), after the process started.
+func (m *TLSUprobeManager) AttachContainerTLS(pid int, cgroupID uint64, args, env []string) error {
 	if m.stopped.Load() {
 		return errStopped
 	}
-	return m.attachTLS(pid, cgroupID, false)
+	cmd, err := openContainerCommand(pid, args, env)
+	if err != nil {
+		logging.Tracew(m.log, "container command not resolved before it starts; it is attached on its exec event",
+			"pid", pid, "cgroupID", cgroupID, "error", err)
+		return m.attachTLS(pid, cgroupID, false, nil)
+	}
+	defer cmd.close()
+	// Before the attach: a sweep in between must not take the uprobes for
+	// those of a process that exec'd away from the executable.
+	m.pendingExec.Store(procExe{pid: pid, start: cmd.start, exe: cmd.exeFile}, time.Now().Add(pendingExecGrace))
+	return m.attachTLS(pid, cgroupID, false, cmd)
 }
+
+// pendingExecGrace bounds how long the lifecycle sweep keeps the uprobes
+// attached for a container's command (AttachContainerTLS) while the process
+// still runs the container runtime's executable: the runtime starts the
+// container as soon as it is prepared.
+const pendingExecGrace = time.Minute
 
 // tlsProcess is a process whose executable an attach looks at.
 type tlsProcess struct {
 	pid     int
 	start   uint64 // procStartTime
-	exePath string // /proc/<pid>/exe
+	exePath string // /proc/<pid>/exe, or /proc/self/fd/<file> for a command not run yet
 	exe     *link.Executable
 	exeFile fileKey // exeFileKey; exeFile.ino is the exe_inode of the per-binary maps
+	// file is the executable of a container's command, open while it is
+	// attached (exePath names it); nil for a running process.
+	file *os.File
+}
+
+// close closes what p holds open.
+func (p *tlsProcess) close() {
+	if p.file != nil {
+		_ = p.file.Close()
+	}
 }
 
 // discoverProcess opens process pid's executable, and reads what its
@@ -1645,8 +1684,9 @@ func (m *TLSUprobeManager) retainProcess(pid int) {
 	m.detachAsync(m.registry.retainProcess(pid, start, exe), "uprobes of a process's previous executable", "pid", pid)
 }
 
-// attachTLS is AttachTLS, for the process's executable too when withExe.
-func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool) error {
+// attachTLS is AttachTLS, for the process's executable too when withExe, or
+// for the executable of the container's command cmd (AttachContainerTLS).
+func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool, cmd *tlsProcess) error {
 	// Register the process for DNS/connect tracking.
 	if err := m.TrackTGID(uint32(pid)); err != nil {
 		m.log.Errorw("failed to track TGID for DNS/connect", "error", err, "pid", pid)
@@ -1661,7 +1701,7 @@ func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool) err
 	attached := false
 
 	// 1-2. The TLS linked into the executable.
-	var proc *tlsProcess
+	proc := cmd
 	if withExe {
 		p, err := discoverProcess(pid)
 		if err != nil {
@@ -1669,6 +1709,8 @@ func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool) err
 		}
 		proc = p
 		defer m.retainProcess(pid)
+	}
+	if proc != nil {
 		done, exeAttached := m.attachExecutable(proc, cgroupID, tlsSymbols)
 		if done {
 			return nil
@@ -1709,7 +1751,7 @@ func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool) err
 		// Try to detect the OpenSSL version and push struct offsets for the
 		// XOR-patch path. Non-fatal: if detection fails, the XOR path simply
 		// won't activate and the shadow secret is sent as-is (fail-secure).
-		m.pushTLSOffsets(pid, cgroupID, containerLibs, withExe)
+		m.pushTLSOffsets(pid, cgroupID, containerLibs, proc)
 
 		// Attach the libcrypto EVP_CipherInit_ex hooks for the libcrypto-hook
 		// H-extraction strategy. If libcrypto.so is found and at least one of
@@ -1717,8 +1759,8 @@ func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool) err
 		// tls_strategy[(cgroup, exe)] = STRATEGY_LIBCRYPTO_HOOK so SSL_write
 		// routes through h_extract → cache lookup. Otherwise (BoringSSL,
 		// statically linked) leave strategy at 0 (default) — the binary stays
-		// on the kprobe-walks-chain path. Without the executable (the
-		// container runtime's own, until it runs the container's command),
+		// on the kprobe-walks-chain path. Without the executable (a
+		// container's command that could not be resolved before it starts),
 		// the hooks are attached but the strategy is left to the command's
 		// exec event, which knows what the command is (a Bun binary must
 		// stay on the kprobe walk).
@@ -1772,37 +1814,52 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 	// Write as every supported Go release compiles it (go_write_stack_check_test.go).
 	goWriteSym := "crypto/tls.(*Conn).Write"
 	goWriteAddr, goWriteErr := goFuncBodyOffset(p.exePath, goWriteSym)
-	if created, err := m.ensureUprobe(m.exeUprobe(p, goWriteSym, goWriteAddr, progGoTLSWrite), cgroupID); err == nil {
-		if created {
-			m.log.Debugw("Attached Go uprobe", "pid", pid, "symbol", goWriteSym, "file_offset", goWriteAddr)
-		}
-		if created && goWriteAddr == 0 {
-			reason := countGoWriteEntryFallback(goWriteErr)
-			m.log.Warnw("Go crypto/tls Write's uprobe attached at the function's entry: a Write that grows the "+
-				"goroutine's stack runs it twice (a placeholder continued from the previous Write may then go out "+
-				"partly unpatched)", "pid", pid, "exe", p.exePath, "reason", reason, "error", goWriteErr)
-		}
-		if goWriteAddr != 0 {
-			// A previous controller's uprobe at Write's entry (before the
-			// stack check was skipped), adopted for this process: it would
-			// run each Write a second time until FinishAdopt.
-			entry := m.exeUprobe(p, goWriteSym, 0, progGoTLSWrite).key
-			m.detachAsync(m.registry.releaseAdopted(&entry), "adopted uprobe at Go crypto/tls Write's entry")
-		}
+	// The Go-specific struct offsets for H extraction go into
+	// go_tls_offset_config before the uprobe is attached: once attached, it
+	// runs on the process's next Write, and the kprobe can take no H for a
+	// write without them (kprobe_bridge_h_fail): a process that writes at
+	// once (a one-shot client) would send its first writes as written for as
+	// long as reading the binary's DWARF takes. Keyed by (cgroup_id,
+	// exe_inode), not PID: the BPF kprobe sees root-NS PIDs and can't look
+	// up by our local-NS PID in nested deployments (kind/k3d).
+	goSpec := m.exeUprobe(p, goWriteSym, goWriteAddr, progGoTLSWrite)
+	goOffsetsPushed := false
+	goSpec.attach = pushingFirst(goSpec.attach, func() { goOffsetsPushed = m.pushGoTLSOffsets(p, cgroupID) })
+	// Not a Go executable, or one without crypto/tls: nothing to attach.
+	if !errors.Is(goWriteErr, errNotGoFunction) {
+		if created, err := m.ensureUprobe(goSpec, cgroupID); err == nil {
+			if created {
+				m.log.Debugw("Attached Go uprobe", "pid", pid, "symbol", goWriteSym, "file_offset", goWriteAddr)
+			}
+			if created && goWriteAddr == 0 {
+				reason := countGoWriteEntryFallback(goWriteErr)
+				m.log.Warnw("Go crypto/tls Write's uprobe attached at the function's entry: a Write that grows the "+
+					"goroutine's stack runs it twice (a placeholder continued from the previous Write may then go out "+
+					"partly unpatched)", "pid", pid, "exe", p.exePath, "reason", reason, "error", goWriteErr)
+			}
+			if goWriteAddr != 0 {
+				// A previous controller's uprobe at Write's entry (before the
+				// stack check was skipped), adopted for this process: it would
+				// run each Write a second time until FinishAdopt.
+				entry := m.exeUprobe(p, goWriteSym, 0, progGoTLSWrite).key
+				m.detachAsync(m.registry.releaseAdopted(&entry), "adopted uprobe at Go crypto/tls Write's entry")
+			}
 
-		// Push Go-specific struct offsets for H extraction and attach tc egress
-		// for ciphertext patching. Both are required for the XOR-patch path.
-		// Key by cgroup_id, not PID — the BPF kprobe sees root-NS PIDs and
-		// can't look up by our local-NS PID in nested deployments (kind/k3d).
-		// TODO(kloak#383): this needs the process, so a Go client writing
-		// at once beats it (no H and no socket for its first writes, seen
-		// in e2e go-http1-concurrent): push them when NRI prepares the
-		// container, from its root filesystem's executable.
-		m.pushGoTLSOffsets(pid, cgroupID)
-		if err := m.attachTCEgress(pid, cgroupID); err != nil {
-			m.log.Errorw("Failed to attach tc egress for Go TLS — secrets will not be rewritten", "error", err, "pid", pid)
+			// The uprobe was there already (attached before the container
+			// started, or adopted): its offsets may not be (the cgroup's
+			// entries are dropped with an exited container).
+			if !goOffsetsPushed {
+				m.pushGoTLSOffsets(p, cgroupID)
+			}
+			// Attach tc egress for ciphertext patching, required for the
+			// XOR-patch path.
+			if err := m.attachTCEgress(pid, cgroupID); err != nil {
+				m.log.Errorw("Failed to attach tc egress for Go TLS — secrets will not be rewritten", "error", err, "pid", pid)
+			}
+			return true, false
+		} else {
+			m.log.Debugw("Go crypto/tls Write uprobe not attached", "pid", pid, "exe", p.exePath, "error", err, "bodyOffsetError", goWriteErr)
 		}
-		return true, false
 	}
 
 	// 2. Bun single-executable (e.g. Claude Code): detect by version string
@@ -1811,26 +1868,32 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 	// symbol-scan below would fail. UprobeOptions.Address bypasses symbol
 	// resolution in cilium/ebpf when non-zero (link/uprobe.go:167-169).
 	if bunOff, bunVer, ok := DetectBun(p.exePath); ok && bunOff.SSLWriteOffset > 0 {
-		created, err := m.ensureUprobe(m.exeUprobe(p, "", bunOff.SSLWriteOffset, progSSLWrite), cgroupID)
+		// Push BoringSSL chain offsets — Bun statically links BoringSSL and
+		// uses the same SSL→s3→aead_write_ctx→AES_KEY walk. Before the uprobe
+		// is attached, as for Go above.
+		val := bpfTLSOffsets{
+			SSLToVersion:     0xFFFFFFFF,
+			SSLToWBIO:        bunOff.BoringSSL.SSLToWBIO,
+			TLSLib:           bpfTLSLibBoringSSL,
+			BsslSSLToS3:      bunOff.BoringSSL.SSLToS3,
+			BsslS3ToAEAD:     bunOff.BoringSSL.S3ToAEAD,
+			BsslAEADToAESKey: bunOff.BoringSSL.AEADToAESKey,
+			BsslS3ToVersion:  bunOff.BoringSSL.S3ToVersion,
+			BioToNum:         bunOff.BoringSSL.BIOToNum,
+		}
+		bunSpec := m.exeUprobe(p, "", bunOff.SSLWriteOffset, progSSLWrite)
+		bunOffsetsPushed := false
+		bunSpec.attach = pushingFirst(bunSpec.attach, func() { bunOffsetsPushed = m.pushOffsetVal(val, cgroupID, p.exeFile.ino) })
+		created, err := m.ensureUprobe(bunSpec, cgroupID)
 		if err == nil {
 			if created {
 				m.log.Infow("Bun single-executable detected — attached at SSL_write file offset",
 					"pid", pid, "version", bunVer,
 					"ssl_write_offset", fmt.Sprintf("0x%x", bunOff.SSLWriteOffset))
 			}
-			// Push BoringSSL chain offsets — Bun statically links BoringSSL and
-			// uses the same SSL→s3→aead_write_ctx→AES_KEY walk.
-			val := bpfTLSOffsets{
-				SSLToVersion:     0xFFFFFFFF,
-				SSLToWBIO:        bunOff.BoringSSL.SSLToWBIO,
-				TLSLib:           bpfTLSLibBoringSSL,
-				BsslSSLToS3:      bunOff.BoringSSL.SSLToS3,
-				BsslS3ToAEAD:     bunOff.BoringSSL.S3ToAEAD,
-				BsslAEADToAESKey: bunOff.BoringSSL.AEADToAESKey,
-				BsslS3ToVersion:  bunOff.BoringSSL.S3ToVersion,
-				BioToNum:         bunOff.BoringSSL.BIOToNum,
+			if !bunOffsetsPushed {
+				m.pushOffsetVal(val, cgroupID, p.exeFile.ino)
 			}
-			m.pushOffsetVal(val, cgroupID, p.exeFile.ino)
 			m.log.Debugw("Pushed BoringSSL offsets for Bun process",
 				"pid", pid, "cgroupID", cgroupID, "offsets", fmt.Sprintf("%+v", bunOff.BoringSSL))
 			if err := m.attachTCEgress(pid, cgroupID); err != nil {
@@ -1864,23 +1927,23 @@ const (
 )
 
 // processUsesBoringSSL reports whether any of the process's TLS libraries,
-// or its main exe when withExe, is BoringSSL. Used to keep BoringSSL on the
-// kprobe-walk H strategy (it must not take the OpenSSL libcrypto-hook path).
-func (m *TLSUprobeManager) processUsesBoringSSL(pid int, containerLibs []string, withExe bool) bool {
-	paths := containerLibs
-	if withExe {
-		paths = append([]string{fmt.Sprintf("/proc/%d/exe", pid)}, containerLibs...)
+// or its main exe (p, when the attach looks at it), is BoringSSL. Used to
+// keep BoringSSL on the kprobe-walk H strategy (it must not take the OpenSSL
+// libcrypto-hook path).
+func (m *TLSUprobeManager) processUsesBoringSSL(pid int, containerLibs []string, p *tlsProcess) bool {
+	if p != nil {
+		if _, _, err := DetectBoringSSL(pid, p.exePath); err == nil {
+			return true
+		}
 	}
-	for _, p := range paths {
-		base := filepath.Base(p)
-		// Only the exe and libssl/libcrypto objects can be BoringSSL; skip the
-		// rest (gnutls, etc.) to avoid needless ELF opens.
-		if !strings.HasPrefix(base, "libssl.so") &&
-			!strings.HasPrefix(base, "libcrypto.so") &&
-			!strings.HasSuffix(p, "/exe") {
+	for _, path := range containerLibs {
+		base := filepath.Base(path)
+		// Only libssl/libcrypto objects can be BoringSSL; skip the rest
+		// (gnutls, etc.) to avoid needless ELF opens.
+		if !strings.HasPrefix(base, "libssl.so") && !strings.HasPrefix(base, "libcrypto.so") {
 			continue
 		}
-		if _, _, err := DetectBoringSSL(pid, p); err == nil {
+		if _, _, err := DetectBoringSSL(pid, path); err == nil {
 			return true
 		}
 	}
@@ -1921,7 +1984,7 @@ func (m *TLSUprobeManager) attachLibcryptoCipherInit(pid int, p *tlsProcess, cgr
 	// STRATEGY_LIBCRYPTO_HOOK and route SSL_write to h_extract, which bails on
 	// ssl_to_wrl==0 — bypassing the kprobe BoringSSL H-walk entirely (the path
 	// that recomputes H from the AES round keys). So skip the hook for BoringSSL.
-	if m.processUsesBoringSSL(pid, containerLibs, p != nil) {
+	if m.processUsesBoringSSL(pid, containerLibs, p) {
 		m.log.Debugw("BoringSSL process — skipping EVP_CipherInit hook, staying on kprobe-walk",
 			"pid", pid)
 		return false
@@ -2010,12 +2073,11 @@ func (m *TLSUprobeManager) attachLibcryptoCipherInit(pid int, p *tlsProcess, cgr
 // or the main executable (for statically linked OpenSSL) and pushes struct
 // offsets to the tls_offset_config BPF map, keyed by (cgroup_id, exe_inode).
 // See the tls_binary_key commentary in tls_uprobe.c for why the composite key.
-// Without withExe (the executable is the container runtime's own), only the
-// container's libraries are read, and only the cgroup's fallback entry
-// (exe_inode 0) is written, which the container's processes use until their
-// own executable's is pushed.
-func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLibs []string, withExe bool) {
-	exePath := fmt.Sprintf("/proc/%d/exe", pid)
+// Without an executable (p nil: the container's command could not be
+// resolved before it starts), only the container's libraries are read, and
+// only the cgroup's fallback entry (exe_inode 0) is written, which the
+// container's processes use until their own executable's is pushed.
+func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLibs []string, p *tlsProcess) {
 
 	// Try the main executable FIRST — if the binary statically links OpenSSL
 	// (e.g., Node.js bundles OpenSSL 3.5), its struct offsets differ from the
@@ -2024,16 +2086,9 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 	// Fall back to shared libraries for dynamically linked apps.
 	var exeInode uint64
 	paths := containerLibs
-	if withExe {
-		// Resolve the exe's inode — stat follows the /proc/<pid>/exe symlink to
-		// the actual on-disk binary.
-		var st syscall.Stat_t
-		if err := syscall.Stat(exePath, &st); err != nil {
-			m.log.Errorw("Failed to stat exe for TLS offset push", "error", err, "pid", pid)
-			return
-		}
-		exeInode = st.Ino
-		paths = append([]string{exePath}, containerLibs...)
+	if p != nil {
+		exeInode = p.exeFile.ino
+		paths = append([]string{p.exePath}, containerLibs...)
 	}
 
 	for _, libPath := range paths {
@@ -2138,37 +2193,31 @@ var opensslNearestRowLogged sync.Map
 // pushOffsetVal writes the offsets for this binary (keyed by exe inode) plus a
 // per-cgroup fallback entry (ExeInode=0) for short-lived processes spawned into
 // the cgroup that fire SSL_write before their inode-specific push runs.
-func (m *TLSUprobeManager) pushOffsetVal(val bpfTLSOffsets, cgroupID, exeInode uint64) {
+// It reports whether the binary's entry was written.
+func (m *TLSUprobeManager) pushOffsetVal(val bpfTLSOffsets, cgroupID, exeInode uint64) bool {
 	key := tlsuprobeTlsBinaryKey{CgroupId: cgroupID, ExeInode: exeInode}
 	if err := m.objs.TlsOffsetConfig.Update(&key, &val, 0); err != nil {
 		m.log.Errorw("Failed to push TLS offsets to BPF map",
 			"error", err, "cgroupID", cgroupID, "exeInode", exeInode)
-		return
+		return false
 	}
 	fallbackKey := tlsuprobeTlsBinaryKey{CgroupId: cgroupID, ExeInode: 0}
 	_ = m.objs.TlsOffsetConfig.Update(&fallbackKey, &val, 0)
+	return true
 }
 
 // pushGoTLSOffsets detects Go struct offsets from the binary's DWARF or
 // buildinfo and pushes them to the go_tls_offset_config BPF map, keyed by
 // (cgroup_id, exe_inode). See goTLSKey for why this composite key is used.
-func (m *TLSUprobeManager) pushGoTLSOffsets(pid int, cgroupID uint64) {
-	exePath := fmt.Sprintf("/proc/%d/exe", pid)
-
-	// Resolve the exe's inode — stat follows the /proc/<pid>/exe symlink to
-	// the actual on-disk binary.
-	var st syscall.Stat_t
-	if err := syscall.Stat(exePath, &st); err != nil {
-		m.log.Errorw("Failed to stat exe for Go TLS offset push", "error", err, "pid", pid)
-		return
-	}
-	exeInode := st.Ino
+// It reports whether they were pushed.
+func (m *TLSUprobeManager) pushGoTLSOffsets(p *tlsProcess, cgroupID uint64) bool {
+	pid, exeInode := p.pid, p.exeFile.ino
 
 	// DetectGoTLSOffsets tries DWARF first, then falls back to version-based lookup.
-	version, offsets, err := DetectGoTLSOffsets(exePath)
+	version, offsets, err := DetectGoTLSOffsets(p.exePath)
 	if err != nil {
 		m.log.Errorw("Go TLS offset detection failed — Go secrets will NOT be rewritten", "error", err, "pid", pid)
-		return
+		return false
 	}
 
 	m.log.Debugw("Detected Go TLS offsets",
@@ -2182,11 +2231,23 @@ func (m *TLSUprobeManager) pushGoTLSOffsets(pid int, cgroupID uint64) {
 	if err := m.objs.GoTlsOffsetConfig.Update(&key, &offsets, 0); err != nil {
 		m.log.Errorw("Failed to push Go TLS offsets to BPF map",
 			"error", err, "pid", pid, "cgroupID", cgroupID, "exeInode", exeInode)
-		return
+		return false
 	}
 
 	m.log.Debugw("Pushed Go TLS offsets for XOR-patch path",
 		"pid", pid, "cgroupID", cgroupID, "exeInode", exeInode, "goVersion", version)
+	return true
+}
+
+// pushingFirst returns attach, which runs push before it: what a uprobe's
+// program needs from the per-binary maps is there before the uprobe can run.
+// The attach of a uprobe the link registry has already is not called, nor
+// push with it.
+func pushingFirst(attach func() ([]io.Closer, error), push func()) func() ([]io.Closer, error) {
+	return func() ([]io.Closer, error) {
+		push()
+		return attach()
+	}
 }
 
 // findContainerTLSLibraries scans well-known library directories in the
