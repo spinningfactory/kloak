@@ -87,7 +87,8 @@ jobs:
           # Write's machine code) is left out: its bytes move with every
           # patch release; the stack-check job decodes it instead.
           if ! diff <(jq -S 'del(.go_write)' "$existing") <(jq -S 'del(.go_write)' "$new"); then
-            echo "::warning::offsets drifted for Go ${{ matrix.go }} ${{ steps.arch.outputs.arch }} — review the artifact"
+            echo "::error::offsets drifted for Go ${{ matrix.go }} ${{ steps.arch.outputs.arch }} — review the artifact"
+            exit 1
           fi
 
       - name: Upload result
