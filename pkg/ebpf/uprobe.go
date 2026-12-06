@@ -1820,6 +1820,7 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 				BsslS3ToAEAD:     bunOff.BoringSSL.S3ToAEAD,
 				BsslAEADToAESKey: bunOff.BoringSSL.AEADToAESKey,
 				BsslS3ToVersion:  bunOff.BoringSSL.S3ToVersion,
+				BioToNum:         bunOff.BoringSSL.BIOToNum,
 			}
 			m.pushOffsetVal(val, cgroupID, p.exeFile.ino)
 			m.log.Debugw("Pushed BoringSSL offsets for Bun process",
@@ -2065,6 +2066,7 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 				BsslS3ToAEAD:     boff.S3ToAEAD,
 				BsslAEADToAESKey: boff.AEADToAESKey,
 				BsslS3ToVersion:  boff.S3ToVersion,
+				BioToNum:         boff.BIOToNum,
 			}
 			m.pushOffsetVal(val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
@@ -2104,6 +2106,8 @@ type bpfTLSOffsets struct {
 	OsslAlgctxToVAESHKey1 uint32
 	// BoringSSL: SSL3_STATE → version (0 = unknown; see bssl_nonce_len).
 	BsslS3ToVersion uint32
+	// BIO → num, the socket fd (0 = OpenSSL's offset; see ssl_read_fd).
+	BioToNum uint32
 }
 
 // pushOffsetVal writes the offsets for this binary (keyed by exe inode) plus a

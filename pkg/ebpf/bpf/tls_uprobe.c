@@ -936,6 +936,11 @@ struct tls_offsets {
   // a fixed SSL offset, so ssl_to_version can't serve). Appended last like
   // the fields above; 0 = unknown (bssl_nonce_len).
   __u32 bssl_s3_to_version;
+
+  // BIO* + bio_to_num → int num: a socket BIO's fd, 0 in a memory BIO
+  // (ssl_read_fd). BoringSSL's BIO is not OpenSSL's: 0 = OpenSSL's
+  // offset (BIO_NUM_OFFSET).
+  __u32 bio_to_num;
 };
 
 #define TLS_LIB_OPENSSL 0
@@ -1563,40 +1568,47 @@ int tp_enter_close(struct trace_event_raw_sys_enter *ctx) {
 // the fallback at 88 preserves the pre-fix behavior for callers that
 // happen to be on 3.2+ but raced the userspace push.
 #define SSL_WBIO_OFFSET_FALLBACK 88
-// offsetof(bio_st, num). Confirmed identical on OpenSSL 3.0.13 and 3.5
-// via pahole + empirical SSL_set_bio + pointer-scan; the bio_st layout
-// hasn't been reshuffled across 3.x. If a future release does move
-// `num`, lift this into tls_offsets the same way ssl_to_wbio is now.
+// offsetof(bio_st, num) in OpenSSL. Confirmed identical on OpenSSL 3.0.13
+// and 3.5 via pahole + empirical SSL_set_bio + pointer-scan; the bio_st
+// layout hasn't been reshuffled across 3.x. BoringSSL's differs: its
+// offset comes in tls_offsets.bio_to_num (tools/boringssl-offsets).
 #define BIO_NUM_OFFSET  56
 
-// resolve_wbio_offset returns the SSL → wbio field offset for the
-// calling process's libssl, derived from the per-binary tls_offset_config
-// pushed by pushTLSOffsets. Falls back to the hardcoded 3.2+ value if
-// the map has no entry yet (race with userspace push) so existing 3.2+
-// workloads keep working even on the cold path.
-static __always_inline __u32 resolve_wbio_offset(void) {
+// resolve_bio_offsets returns the SSL → wbio field offset for the calling
+// process's TLS library, and sets *num_off to the BIO → num offset, from
+// the per-binary tls_offset_config pushed by pushTLSOffsets. Falls back to
+// OpenSSL 3.2+'s values if the map has no entry yet (race with userspace
+// push) so existing 3.2+ workloads keep working even on the cold path.
+static __always_inline __u32 resolve_bio_offsets(__u32 *num_off) {
   struct tls_binary_key bk = {};
   bk.cgroup_id = bpf_get_current_cgroup_id();
   struct task_struct *task = (struct task_struct *)bpf_get_current_task();
   bk.exe_inode = BPF_CORE_READ(task, mm, exe_file, f_inode, i_ino);
   struct tls_offsets *off = bpf_map_lookup_elem(&tls_offset_config, &bk);
-  if (off && off->ssl_to_wbio != 0) return off->ssl_to_wbio;
-  bk.exe_inode = 0;
-  off = bpf_map_lookup_elem(&tls_offset_config, &bk);
-  if (off && off->ssl_to_wbio != 0) return off->ssl_to_wbio;
-  return SSL_WBIO_OFFSET_FALLBACK;
+  if (!off || off->ssl_to_wbio == 0) {
+    bk.exe_inode = 0;
+    off = bpf_map_lookup_elem(&tls_offset_config, &bk);
+  }
+  *num_off = BIO_NUM_OFFSET;
+  if (!off || off->ssl_to_wbio == 0)
+    return SSL_WBIO_OFFSET_FALLBACK;
+  if (off->bio_to_num)
+    *num_off = off->bio_to_num;
+  return off->ssl_to_wbio;
 }
 
 // Read the socket fd directly from the SSL struct's write BIO.
-// Returns the fd, or 0 if the read fails.
+// Returns the fd, or 0 if the read fails or the BIO holds none (a memory
+// BIO).
 static __always_inline __u32 ssl_read_fd(__u64 ssl_ptr) {
   if (!ssl_ptr) return 0;
-  __u32 wbio_off = resolve_wbio_offset();
+  __u32 num_off = BIO_NUM_OFFSET;
+  __u32 wbio_off = resolve_bio_offsets(&num_off);
   __u64 wbio = 0;
   if (bpf_probe_read_user(&wbio, 8, (void *)(ssl_ptr + wbio_off)) < 0 || !wbio)
     return 0;
   __u32 fd = 0;
-  if (bpf_probe_read_user(&fd, 4, (void *)(wbio + BIO_NUM_OFFSET)) < 0)
+  if (bpf_probe_read_user(&fd, 4, (void *)(wbio + num_off)) < 0)
     return 0;
   return fd;
 }
