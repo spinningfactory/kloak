@@ -5,6 +5,7 @@ name: Go Versions Nightly
 #   1. discover  — rebuild offset JSONs for every supported (Go, arch) cell
 #                  and diff against the committed `tools/go-tls-offsets/results/`.
 #                  Catches mid-week struct-layout drift in patch releases.
+#                  stack-check decodes crypto/tls Write's stack check in them.
 #   2. e2e       — exercise demo-go end-to-end against every supported Go.
 #                  Catches BPF-interaction regressions that the unit tests
 #                  (which only check offset arithmetic vs DWARF) cannot see.
@@ -82,8 +83,10 @@ jobs:
             echo "::warning::no committed reference for Go ${{ matrix.go }} ${{ steps.arch.outputs.arch }}"
             exit 0
           fi
-          # jq -S normalizes key order/whitespace.
-          if ! diff <(jq -S . "$existing") <(jq -S . "$new"); then
+          # jq -S normalizes key order/whitespace. go_write (crypto/tls
+          # Write's machine code) is left out: its bytes move with every
+          # patch release; the stack-check job decodes it instead.
+          if ! diff <(jq -S 'del(.go_write)' "$existing") <(jq -S 'del(.go_write)' "$new"); then
             echo "::warning::offsets drifted for Go ${{ matrix.go }} ${{ steps.arch.outputs.arch }} — review the artifact"
           fi
 
@@ -93,6 +96,46 @@ jobs:
           name: go-tls-offsets-${{ matrix.go }}-${{ steps.arch.outputs.arch }}
           path: out/go-${{ matrix.go }}-${{ steps.arch.outputs.arch }}.json
           retention-days: 30
+
+  # ────────────────────────────────────────────────────────────────────
+  # (1b) Go Write's stack check. kloak's Go uprobe attaches past
+  # crypto/tls.(*Conn).Write's stack-split check (pkg/ebpf/go_stack_check.go),
+  # or at its entry when the decoder doesn't recognize the check, where a
+  # Write that grows its stack runs the uprobe twice. The unit test that runs
+  # the decoder over the committed JSONs on every PR runs here over the code
+  # the discovery just read: the latest patch release of every supported
+  # minor, which the offsets diff above leaves out. A new minor's JSON comes
+  # with the watcher's PR, whose CI runs the same test.
+  stack-check:
+    name: Go Write stack check
+    runs-on: ubuntu-latest
+    needs: [discover]
+    # A failed discovery cell keeps its committed JSON: check the others.
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Install clang for eBPF generation
+        run: sudo apt-get update && sudo apt-get install -y clang llvm libbpf-dev
+
+      - name: Generate eBPF bindings
+        run: KLOAK_TARGET_ARCH=x86 go generate ./pkg/ebpf/
+
+      - name: Take the discovered JSONs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: go-tls-offsets-*
+          merge-multiple: true
+          path: tools/go-tls-offsets/results
+
+      - name: Decode Write's stack check for every (Go, arch)
+        run: go test -count=1 -v -run 'TestGoWriteStackCheckReleases' ./pkg/ebpf/
 
   # ────────────────────────────────────────────────────────────────────
   # (2) Multi-version e2e — exercises the real BPF rewrite path against a
@@ -360,4 +403,5 @@ jobs:
             ### Reviewer checklist
             - [ ] Diff the JSONs — offsets in expected ranges, no `notes:` field set.
             - [ ] `go test ./pkg/ebpf -run TestGoTLSOffsets` passes locally.
+            - [ ] `TestGoWriteStackCheckReleases` passes (CI's Test job): kloak decodes the new release's `crypto/tls.(*Conn).Write` stack check, so its uprobe attaches past it, not at the entry.
             - [ ] Spot-check that the on-demand `go-tls-offsets.yml` workflow's matrix matches.
