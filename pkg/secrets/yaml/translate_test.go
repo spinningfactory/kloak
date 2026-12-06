@@ -179,7 +179,7 @@ func TestTranslate_ValidationRules(t *testing.T) {
 				Name: "x", Value: strings.Repeat("x", maxRealLen+1),
 				Inject: injectSpec{Env: "X"},
 			}}},
-			wantSub: fmt.Sprintf("max is %d", secrets.DataPlaneMaxLen),
+			wantSub: fmt.Sprintf("max is %d", maxRealLen),
 		},
 	}
 	for _, tc := range cases {
@@ -242,9 +242,8 @@ func TestTranslate_PortWithProtocol(t *testing.T) {
 	}
 }
 
-// TestTranslate_LongValues checks entries longer than the data plane takes
-// today, with the maximum raised (as for a data plane that takes them):
-// shadowed whole and bit-exact up to 1 MiB, and refused past the maximum.
+// TestTranslate_LongValues checks long entries, with the maximum raised to
+// 1 MiB: shadowed whole and bit-exact up to it, and refused past it.
 func TestTranslate_LongValues(t *testing.T) {
 	saved := maxRealLen
 	maxRealLen = secrets.MaxLenLimit
@@ -258,7 +257,7 @@ func TestTranslate_LongValues(t *testing.T) {
 		}
 		return string(b)
 	}
-	for _, n := range []int{secrets.DataPlaneMaxLen + 1, 4 << 10, 64 << 10, secrets.MaxLenLimit} {
+	for _, n := range []int{129, 4 << 10, 64 << 10, secrets.MaxLenLimit} {
 		v := value(n)
 		out, err := translate(fileSpec{Secrets: []secretSpec{{Name: "x", Value: v, Inject: injectSpec{Env: "X"}}}}, newGen())
 		if err != nil {

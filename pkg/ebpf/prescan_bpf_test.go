@@ -37,6 +37,23 @@ type prescanPatch struct {
 	key    string
 }
 
+// refDelta returns the delta bytes a staged reference points at: its
+// entry's secret_chunks from DeltaOff, Len bytes. A missing chunk fails the
+// test.
+func refDelta(t *testing.T, objs *tlsuprobeObjects, r tlsuprobeXorRef) []byte {
+	t.Helper()
+	d := make([]byte, 0, r.Len)
+	for i := r.DeltaOff; i < r.DeltaOff+r.Len; i++ {
+		var c tlsuprobeSecretChunk
+		k := tlsuprobeSecretChunkKey{Key: r.Key, Gen: r.Gen, Idx: i / secretChunkLen}
+		if err := objs.SecretChunks.Lookup(&k, &c); err != nil {
+			t.Fatalf("chunk %d of the reference's entry (gen %d): %v", k.Idx, r.Gen, err)
+		}
+		d = append(d, c.Delta[i%secretChunkLen])
+	}
+	return d
+}
+
 // TestPrescanConfirmsSlots runs the Go crypto/tls Write uprobe, and the
 // bpf_xor_path tail call behind it, on this process's own TLS writes. A
 // placeholder candidate (kl::, or its HPACK Huffman prefix) takes one of the
@@ -241,12 +258,13 @@ func TestPrescanConfirmsSlots(t *testing.T) {
 			t.Fatal(err)
 		}
 		s := bound[3]
-		if v.PatchCount != 1 || v.Patches[0].SecretLen != uint32(len(s.Real)) {
-			t.Fatalf("patch count %d, len %d", v.PatchCount, v.Patches[0].SecretLen)
+		if v.RefCount != 1 || v.Refs[0].Len != uint32(len(s.Real)) || v.Refs[0].DeltaOff != 0 {
+			t.Fatalf("ref count %d, len %d, delta offset %d", v.RefCount, v.Refs[0].Len, v.Refs[0].DeltaOff)
 		}
+		d := refDelta(t, objs, v.Refs[0])
 		for i := range s.Real {
-			if v.Patches[0].XorDelta[i] != s.Shadow[i]^s.Real[i] {
-				t.Fatalf("delta byte %d is %#x, want %#x", i, v.Patches[0].XorDelta[i], s.Shadow[i]^s.Real[i])
+			if d[i] != s.Shadow[i]^s.Real[i] {
+				t.Fatalf("delta byte %d is %#x, want %#x", i, d[i], s.Shadow[i]^s.Real[i])
 			}
 		}
 	})
@@ -342,12 +360,12 @@ func prescanWrite(t *testing.T, objs *tlsuprobeObjects, addr string, payload []b
 		t.Fatal(err)
 	}
 	var patches []prescanPatch
-	for i := 0; i < int(v.PatchCount) && i < len(v.Patches); i++ {
+	for i := 0; i < int(v.RefCount) && i < len(v.Refs); i++ {
 		var k [secrets.ShadowPrefixLen]byte
-		for j, b := range v.Patches[i].Key.Prefix {
+		for j, b := range v.Refs[i].Key.Prefix {
 			k[j] = byte(b)
 		}
-		patches = append(patches, prescanPatch{v.Patches[i].SecretOffset, string(k[:])})
+		patches = append(patches, prescanPatch{v.Refs[i].WriteOff, string(k[:])})
 	}
 	return patches
 }
@@ -384,8 +402,9 @@ func readRefusedKeys(t *testing.T, events *ringbuf.Reader, n int) []string {
 }
 
 // prescanModel counts, as the prescan should, the candidates of payload whose
-// key is in secret_map (confirmed, up to four) and those whose key is not
-// (unconfirmed, up to the fourth confirmed one).
+// key is in secret_map (confirmed, up to four: every one of this test's
+// placeholders verifies, and the scan resumes after its end) and those whose
+// key is not (unconfirmed, up to the fourth confirmed one).
 func prescanModel(payload []byte, objs *tlsuprobeObjects) (confirmed, unconfirmed uint64) {
 	for p := 0; p+secrets.ShadowPrefixLen <= len(payload) && confirmed < 4; p++ {
 		w := payload[p:]
@@ -397,6 +416,7 @@ func prescanModel(payload []byte, objs *tlsuprobeObjects) (confirmed, unconfirme
 		var val secretValue
 		if objs.SecretMap.Lookup(&key, &val) == nil {
 			confirmed++
+			p += int(val.Len) - 1
 		} else {
 			unconfirmed++
 		}

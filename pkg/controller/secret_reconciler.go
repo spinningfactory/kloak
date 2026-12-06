@@ -43,10 +43,10 @@ type SecretReconciler struct {
 	Log    *zap.SugaredLogger
 	Scheme *runtime.Scheme
 	// MaxSecretLen is the longest value shadowed: the policy maximum
-	// (--max-secret-length) clamped to what the data plane rewrites
-	// (secrets.EffectiveMaxLen); 0 means secrets.EffectiveMaxLen of the
-	// default. A longer value is left out of the shadow, as the data plane
-	// would not rewrite its placeholder.
+	// (--max-secret-length, secrets.EffectiveMaxLen); 0 means
+	// secrets.EffectiveMaxLen of the default. A longer value is left out of
+	// the shadow, as the data plane's sync leaves it out too and would not
+	// rewrite its placeholder.
 	MaxSecretLen int
 	// Recorder reports, on the Secret, the keys left out of its shadow
 	// (nil: logged only).

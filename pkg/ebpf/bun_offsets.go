@@ -31,24 +31,24 @@ var bunOffsetTable = map[string]BunOffsets{
 	// linux-aarch64-profile) on 2026-06-28.
 	// SSL_write VA amd64: 0x3e62b50 → file offset 0x3c61b50 (63314768)
 	// SSL_write VA arm64: 0x3976c40 → file offset 0x3766c40 (58092608)
-	"1.3.14/amd64": {SSLWriteOffset: 63314768, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}},
-	"1.3.14/arm64": {SSLWriteOffset: 58092608, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}},
-	"1.3.12/amd64": {SSLWriteOffset: 78108592, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.3.12 profile build
-	"1.3.12/arm64": {SSLWriteOffset: 76482624, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.3.12 profile build
-	"1.3.13/amd64": {SSLWriteOffset: 79149632, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.3.13 profile build
-	"1.3.13/arm64": {SSLWriteOffset: 77478272, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.3.13 profile build
-	"1.4.0/amd64":  {SSLWriteOffset: 35821600, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.4.0 profile build
-	"1.4.0/arm64":  {SSLWriteOffset: 34985344, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.4.0 profile build
-	"1.4.1/amd64":  {SSLWriteOffset: 41201600, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.4.1 profile build
-	"1.4.1/arm64":  {SSLWriteOffset: 40102080, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.4.1 profile build
-	"1.4.2/amd64":  {SSLWriteOffset: 41104816, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.4.2 profile build
-	"1.4.2/arm64":  {SSLWriteOffset: 40058880, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.4.2 profile build
-	"1.4.3/amd64":  {SSLWriteOffset: 38792064, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.4.3 profile build
-	"1.4.3/arm64":  {SSLWriteOffset: 36898944, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.4.3 profile build
-	"1.4.4/amd64":  {SSLWriteOffset: 40879552, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.4.4 profile build
-	"1.4.4/arm64":  {SSLWriteOffset: 38568576, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.4.4 profile build
-	"1.4.5/amd64":  {SSLWriteOffset: 37776432, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.4.5 profile build
-	"1.4.5/arm64":  {SSLWriteOffset: 35260352, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, AEADToAESKey: 288, SSLToWBIO: 32}}, // discovered from bun-v1.4.5 profile build
+	"1.3.14/amd64": {SSLWriteOffset: 63314768, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}},
+	"1.3.14/arm64": {SSLWriteOffset: 58092608, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}},
+	"1.3.12/amd64": {SSLWriteOffset: 78108592, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 32}}, // discovered from bun-v1.3.12 profile build
+	"1.3.12/arm64": {SSLWriteOffset: 76482624, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 32}}, // discovered from bun-v1.3.12 profile build
+	"1.3.13/amd64": {SSLWriteOffset: 79149632, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.3.13 profile build
+	"1.3.13/arm64": {SSLWriteOffset: 77478272, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.3.13 profile build
+	"1.4.0/amd64":  {SSLWriteOffset: 35821600, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.4.0 profile build
+	"1.4.0/arm64":  {SSLWriteOffset: 34985344, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.4.0 profile build
+	"1.4.1/amd64":  {SSLWriteOffset: 41201600, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.4.1 profile build
+	"1.4.1/arm64":  {SSLWriteOffset: 40102080, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.4.1 profile build
+	"1.4.2/amd64":  {SSLWriteOffset: 41104816, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.4.2 profile build
+	"1.4.2/arm64":  {SSLWriteOffset: 40058880, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.4.2 profile build
+	"1.4.3/amd64":  {SSLWriteOffset: 38792064, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.4.3 profile build
+	"1.4.3/arm64":  {SSLWriteOffset: 36898944, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.4.3 profile build
+	"1.4.4/amd64":  {SSLWriteOffset: 40879552, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.4.4 profile build
+	"1.4.4/arm64":  {SSLWriteOffset: 38568576, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.4.4 profile build
+	"1.4.5/amd64":  {SSLWriteOffset: 37776432, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.4.5 profile build
+	"1.4.5/arm64":  {SSLWriteOffset: 35260352, BoringSSL: BoringSSLOffsets{SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40}}, // discovered from bun-v1.4.5 profile build
 }
 
 var bunVersionRe = regexp.MustCompile(`bun/(\d+\.\d+\.\d+)`)

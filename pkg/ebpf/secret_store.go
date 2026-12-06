@@ -516,10 +516,6 @@ func rawEntry(sec *secrets.Secret) storeEntry {
 
 	var val secretValue
 	val.Len = uint32(len(sec.Real))
-	// TODO(kloak#383): real_secret goes with the phase-1 switchover to the
-	// chunks; until then secrets.DataPlaneMaxLen (the longest value synced)
-	// is its size.
-	copy(val.RealSecret[:], sec.Real)
 
 	// Store the full prefix (up to 42 bytes) for post-lookup verification.
 	val.PrefixLen = uint32(copy(val.FullPrefix[:], sec.Shadow))

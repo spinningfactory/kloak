@@ -38,10 +38,13 @@ fi
 # -tags linux constrains the generated _bpfel.go / _bpfeb.go to linux builds
 # so macOS unit tests still compile (cilium/ebpf is Linux-only). See PR #217.
 CFLAGS="-O2 -g -Wall -Werror -D__TARGET_ARCH_${ARCH} ${DEBUG_DEFINE}"
+# -type: named Go types for the structs nested in map values that userspace
+# builds (the kprobe's pending-write slots: tests and the producer).
 go run github.com/cilium/ebpf/cmd/bpf2go \
     -cc clang \
     -cflags "$CFLAGS" \
     -tags linux \
+    -type ledger_slot -type xor_ref \
     tlsuprobe \
     bpf/tls_uprobe.c -- -I../ebpf
 # The uprobe trampolines (bpf/dispatch_v1.c, spinningfactory/kloak#107): a

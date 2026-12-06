@@ -51,7 +51,6 @@ type secretKey struct {
 type secretValue struct {
 	Len         uint32
 	Gen         uint32 // generation of the entry's secret_chunks (secret_store.go)
-	RealSecret  [128]byte
 	HostLen     uint32
 	AllowedHost [64]byte
 	IpLen       uint32
@@ -390,8 +389,9 @@ func parseBPFLogLevel(s string) ebpf.LogLevel {
 //
 // store sizes the secret store (secret_chunks is created with its budget:
 // pins of another budget are loaded again, not adopted) and bounds the
-// secrets synced.
-func NewTLSUprobeManager(secretSource secrets.Source, cgroupRoot, egressInterface string, hostRes *HostResolutionConfig, store SecretStoreConfig, persist bool, log *zap.SugaredLogger) (*TLSUprobeManager, error) {
+// secrets synced; ledger sizes the tc ledger's decided records (ledger_recs,
+// likewise).
+func NewTLSUprobeManager(secretSource secrets.Source, cgroupRoot, egressInterface string, hostRes *HostResolutionConfig, store SecretStoreConfig, ledger LedgerConfig, persist bool, log *zap.SugaredLogger) (*TLSUprobeManager, error) {
 	if hostRes == nil {
 		return nil, errors.New("no host resolution config")
 	}
@@ -403,11 +403,22 @@ func NewTLSUprobeManager(secretSource secrets.Source, cgroupRoot, egressInterfac
 	if err := store.Validate(); err != nil {
 		return nil, err
 	}
+	if err := ledger.Validate(); err != nil {
+		return nil, err
+	}
 	spec, err := loadTlsuprobe()
 	if err != nil {
 		return nil, fmt.Errorf("loading eBPF collection spec: %w", err)
 	}
 	spec.Maps[secretChunksMap].MaxEntries = store.chunkEntries()
+	spec.Maps[ledgerRecsMap].MaxEntries = ledger.recEntries()
+	// One ledger_chain entry per CPU (bpf/tc_ledger.h), indexed by
+	// bpf_get_smp_processor_id().
+	cpus, err := ebpf.PossibleCPU()
+	if err != nil {
+		return nil, fmt.Errorf("counting possible CPUs: %w", err)
+	}
+	spec.Maps[ledgerChainMap].MaxEntries = uint32(cpus)
 	if err := prepareVirtualIPPins(spec, hostRes.pinPath(), log); err != nil {
 		return nil, fmt.Errorf("preparing virtual IP map pins: %w", err)
 	}
@@ -478,7 +489,7 @@ func NewTLSUprobeManager(secretSource secrets.Source, cgroupRoot, egressInterfac
 		dnsRewriteFailed: make(map[string]bool),
 	}
 	mgr.store = newSecretStore(objs.SecretMap, objs.SecretChunks, store.maxLen(), log)
-	mgr.counters = debugCounterMap{objs.DebugCounters}
+	mgr.counters = debugCounterMap{m: objs.DebugCounters, ledger: objs.LedgerCounters}
 	dataplaneMetrics.setSource(mgr.counters)
 	if adopted {
 		// The adopted maps hold the secrets of the previous controller,
@@ -612,9 +623,10 @@ func wirePipeline(objs *tlsuprobeObjects, dispatch *dispatchObjects) error {
 		prog *ebpf.Program
 		what string
 	}{
-		{objs.ProgArray, 1, objs.BpfXorPath, "bpf_xor_path"},    // AES-GCM ciphertext patching
-		{objs.ProgArray, 2, objs.BpfH_extract, "bpf_h_extract"}, // GHASH key H extraction
-		{objs.TcProgArray, 0, objs.TcGhashUpdate, "tc_ghash_update"},
+		{objs.ProgArray, 1, objs.BpfXorPath, "bpf_xor_path"},       // AES-GCM ciphertext patching
+		{objs.ProgArray, 2, objs.BpfH_extract, "bpf_h_extract"},    // GHASH key H extraction
+		{objs.TcProgArray, 1, objs.TcGhashStage, "tc_ghash_stage"}, // the tc ledger's GHASH stage (TC_PROG_GHASH_STAGE)
+		{objs.TcProgArray, 2, objs.TcLedger, "tc_ledger"},          // the tc ledger (TC_PROG_LEDGER_RESUME)
 	} {
 		if err := w.m.Update(w.slot, uint32(w.prog.FD()), ebpf.UpdateAny); err != nil {
 			return fmt.Errorf("configuring tail call %s (index %d): %w", w.what, w.slot, err)
@@ -775,7 +787,8 @@ func (m *TLSUprobeManager) attachTracepoints() error {
 		m.log.Debugw("Attached tracepoint", "group", t.group, "name", t.name)
 	}
 
-	// Attach kprobe on tcp_sendmsg to bridge xor_pending → tc_pending.
+	// Attach kprobe on tcp_sendmsg to publish xor_pending's references to the
+	// tc ledger (ledger_inbox).
 	// This runs after SSL_write encrypts and calls write/send, giving us
 	// access to the struct sock (source port) for per-connection keying.
 	// The SNI check records each connection's ClientHello SNI with a second
@@ -819,8 +832,8 @@ func (m *TLSUprobeManager) SetTCAttachMode(mode TCAttachMode) {
 // Pod attribution is preserved: the skb keeps its socket across the veth
 // boundary (veth_forward_skb does not orphan it), so bpf_skb_cgroup_id() at
 // host-veth ingress still returns the container's cgroup ID and the
-// (dst_ip, src_port, cgroup_id) tc_pending key built by the tcp_sendmsg
-// kprobe matches unchanged. The host-veth ingress point is also pre-NAT, so
+// (dst_ip, src_port, dst_port, cgroup_id) ledger_inbox key built by the
+// tcp_sendmsg kprobe matches unchanged. The host-veth ingress point is also pre-NAT, so
 // dst_ip/src_port still hold the values the kprobe recorded.
 //
 // Loopback is intentionally no longer patched: lo traffic never crosses the
@@ -1810,6 +1823,8 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 				BsslSSLToS3:      bunOff.BoringSSL.SSLToS3,
 				BsslS3ToAEAD:     bunOff.BoringSSL.S3ToAEAD,
 				BsslAEADToAESKey: bunOff.BoringSSL.AEADToAESKey,
+				BsslS3ToVersion:  bunOff.BoringSSL.S3ToVersion,
+				BioToNum:         bunOff.BoringSSL.BIOToNum,
 			}
 			m.pushOffsetVal(val, cgroupID, p.exeFile.ino)
 			m.log.Debugw("Pushed BoringSSL offsets for Bun process",
@@ -2042,10 +2057,10 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 
 		// BoringSSL: no resolvable version and no persisted raw H. Push the
 		// SSL→s3→aead_write_ctx→AES_KEY chain; the BPF kprobe recomputes
-		// H = AES_encrypt(0) from the round-key schedule. SSLToVersion is left
-		// as 0xFFFFFFFF (BoringSSL keeps the TLS version in SSL3_STATE, not at a
-		// fixed SSL offset), so the data plane falls back to its nonce_len
-		// heuristic.
+		// H = AES_encrypt(0) from the round-key schedule. BoringSSL keeps the
+		// connection's TLS version in SSL3_STATE, not at a fixed SSL offset:
+		// SSLToVersion stays 0xFFFFFFFF and the kprobe reads it through
+		// BsslS3ToVersion (SSL→s3→version) instead.
 		if key, boff, err := DetectBoringSSL(pid, libPath); err == nil {
 			val := bpfTLSOffsets{
 				SSLToVersion:     0xFFFFFFFF,
@@ -2054,6 +2069,8 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 				BsslSSLToS3:      boff.SSLToS3,
 				BsslS3ToAEAD:     boff.S3ToAEAD,
 				BsslAEADToAESKey: boff.AEADToAESKey,
+				BsslS3ToVersion:  boff.S3ToVersion,
+				BioToNum:         boff.BIOToNum,
 			}
 			m.pushOffsetVal(val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
@@ -2091,6 +2108,10 @@ type bpfTLSOffsets struct {
 	OsslAlgctxToGCMKey    uint32
 	OsslAlgctxToKS        uint32
 	OsslAlgctxToVAESHKey1 uint32
+	// BoringSSL: SSL3_STATE → version (0 = unknown; see bssl_nonce_len).
+	BsslS3ToVersion uint32
+	// BIO → num, the socket fd (0 = OpenSSL's offset; see ssl_read_fd).
+	BioToNum uint32
 }
 
 // pushOffsetVal writes the offsets for this binary (keyed by exe inode) plus a
@@ -3045,14 +3066,14 @@ func (m *TLSUprobeManager) DumpDebugCounters() {
 	if m.objs.DebugCounters == nil {
 		return
 	}
-	totals, err := dataplaneTotals(debugCounterMap{m.objs.DebugCounters})
+	totals, err := dataplaneTotals(debugCounterMap{m: m.objs.DebugCounters, ledger: m.objs.LedgerCounters})
 	if err != nil {
 		logging.Tracew(m.log, "reading the eBPF debug counters", "error", err)
 		return
 	}
-	for _, name := range debugCounterNames {
-		if total := totals[name]; total > 0 {
-			logging.Tracew(m.log, "eBPF debug counter", "name", name, "count", total)
+	for _, e := range dataplaneEvents {
+		if total := totals[e.name]; total > 0 {
+			logging.Tracew(m.log, "eBPF debug counter", "name", e.name, "count", total)
 		}
 	}
 

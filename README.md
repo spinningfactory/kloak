@@ -122,8 +122,8 @@ graph TD
         TP[Connect/Close Tracepoints]
         PROC[Process Tracepoints]
         TCP[tcp_sendmsg Kprobe]
-        TC[TC Patch - host-side veth]
-        GHASH[TC GHASH Update]
+        TC[TC Ledger - host-side veth]
+        GHASH[TC GHASH Stage]
     end
 
     subgraph App [Application]
@@ -137,10 +137,11 @@ graph TD
     UP -->|Tail call: libcrypto-hook processes| HX
     UP -->|Tail call| XOR
     HX -->|Tail call| XOR
-    XOR -->|Stores xor_pending| TCP
-    TCP -->|Stores tc_pending| TC
-    TC -->|Tail call| GHASH
-    GHASH -->|Patched ciphertext + tag| Internet
+    XOR -->|Stores references in xor_pending| TCP
+    TCP -->|Publishes ledger_inbox slots| TC
+    TC -->|Tail call: a record's tag delta| GHASH
+    GHASH -->|Tail call back| TC
+    TC -->|Patched ciphertext + tag, retransmissions too| Internet
     DNSR -->|Virtual IPs in DNS answers| P
     P -->|Connects to a virtual IP| CG
     CG -->|Redirects to a real address, records the host of the socket| TCP
@@ -156,7 +157,7 @@ graph TD
 | **Webhook** (Deployment) | Mutating admission webhook that intercepts Pod creation. Rewrites Secret volume mounts and environment variable references (`secretKeyRef`, `envFrom`) to point to shadow secrets. Evaluates enablement through pod labels or namespace labels. Rejects pods if the shadow secret has not been created yet (fail-closed). Two webhook entries ensure only kloak-enabled namespaces and pods are affected; non-kloak workloads are never impacted, even when the webhook is down. |
 | **TLS Uprobes** | Attach to `SSL_write` / `SSL_write_ex` (OpenSSL/BoringSSL), `crypto/tls.(*Conn).Write` (Go native), and `SSL_write` at a pre-computed file offset in symbol-stripped Bun binaries. Intercept outbound TLS writes and scan the plaintext for `kl::` placeholders. The plaintext buffer is only read, never modified. |
 | **H Extract** | Recovers the connection's AES-GCM GHASH key `H`, which is needed to fix the authentication tag after patching. For processes whose `libcrypto` exposes `EVP_CipherInit_ex`, a uprobe captures it at cipher init. Otherwise the `tcp_sendmsg` kprobe walks the library's TLS structs to it. BoringSSL keeps only the AES key schedule, so `H = AES_K(0)` is recomputed in-kernel. |
-| **XOR Path + TC Patch** | Used for every runtime. Computes `shadow XOR real` for each matched placeholder the pod may use. The `tcp_sendmsg` kprobe keeps only the patches whose host/IP/port policy matches the socket the record leaves on, and bridges them to a tc program on the host side of the pod's veth pair, which XOR-patches the AES-GCM ciphertext in the outgoing packet and recomputes the GHASH tag via a tail call to `tc_ghash_update`. The real secret is never written to user-space memory, and patching outside the pod's network namespace keeps the patched ciphertext out of reach of in-pod packet capture. |
+| **XOR Path + TC Ledger** | Used for every runtime. The uprobe verifies each placeholder against the node's secret store, byte for byte, and stages a reference to its entry (never its value) when the pod may use it; a placeholder cut at the end of a write is continued in the next. The `tcp_sendmsg` kprobe keeps only the references whose host/IP/port policy matches the socket the record leaves on, and publishes them with the connection's GHASH key `H` to the tc ledger, on the host side of the pod's veth pair. The ledger follows the connection's TLS records in TCP sequence space: it XOR-patches the AES-GCM ciphertext of every segment carrying a placeholder's bytes, retransmissions included, from the store's `shadow XOR real` deltas, and fixes the tag with the delta the GHASH stage (`tc_ghash_stage`, a tail call) computes. The real secret is never written to user-space memory, and patching outside the pod's network namespace keeps the patched ciphertext out of reach of in-pod packet capture. |
 | **DNS Rewrite** | A tc program inside the pod's network namespace. For a pod that references a secret restricted to a hostname, it replaces that host's A and AAAA records in answers from a trusted resolver with the host's virtual IPs, and records the real addresses. Other pods get the real answers. The controller attaches it while the container runtime creates the pod's sandbox (NRI), before its containers start. |
 | **Connect Redirect** | `cgroup/connect4` and `connect6` programs on the pods' cgroups. A connect to a virtual IP goes to one of the host's real addresses, and the socket records the host it is for; `getpeername` still reports the virtual IP. A connect to a virtual IP with no known address is refused. |
 | **Connect/Close Tracepoints** | Hooks `sys_enter/exit_connect` to track the TCP connections a process makes (fd to destination IP in `conn_ip_map`), which tells them apart from the connections it accepts. Hooks `sys_enter_close` to clean up stale entries. |
@@ -173,6 +174,15 @@ graph TD
 | Go | crypto/tls (native) | `crypto/tls.(*Conn).Write` uprobe |
 
 Secrets are patched into **AES-128-GCM and AES-256-GCM** records (TLS 1.2 and 1.3). Other ciphers (e.g. ChaCha20-Poly1305) and some libraries (GnuTLS, Go built with `GOEXPERIMENT=boringcrypto`) are not supported yet.
+
+A placeholder of any length is rewritten across TLS records, TCP segments (retransmissions included) and the application's writes (a buffered writer flushing in the middle of it), up to 4 placeholders per write. No real byte ever goes to a connection its secret's policy refuses. Where kloak cannot rewrite a placeholder, it sends it as the application wrote it. The exception is a placeholder spread over several writes or TLS records: if a later part cannot be rewritten (the next write does not continue it in time, or tc refuses a later record), the first part has already gone out rewritten. It then arrives half real, half placeholder, at the connection its policy allows, and is counted (`xor_cont_mismatch`, `xor_cont_expired`, `ledger_refused_*`; see [Metrics](#metrics)).
+
+Not rewritten (sent as written):
+
+- a memory-BIO write (Node.js, Bun) that the TLS library cuts into more than one record (a write over 16 KiB);
+- a TLS 1.3 connection whose library pads its records (none of the supported ones does by default);
+- a placeholder whose first 8 bytes (its lookup key) are cut across two writes: the first write's bytes can't be told from text, and leave before the next write shows the rest;
+- an HTTP/2 header value cut by a frame boundary (a header block over 16 KiB, sent as HEADERS + CONTINUATION), or an HTTP/1.1 body value cut by chunked encoding.
 
 ## Host Verification
 
@@ -233,7 +243,7 @@ sequenceDiagram
 
 ### 1. Label and Annotate Your Secrets
 
-Add `getkloak.io/enabled=true` as a label to enable Kloak. Use annotations for host and port filtering. Kloak generates a shadow secret whose values are random `kl::…` placeholders of exactly the same length as the originals. Each value must be 8 to 128 bytes long today: the webhook rejects a Secret with a shorter or longer one (`secrets.maxLength` in the chart values sets a lower maximum). A value a pod reads as an environment variable (`env`, `envFrom`) is also bounded by the kernel: one `NAME=value` string can be at most 128 KiB (`MAX_ARG_STRLEN`), and a process's environment and arguments together at most a quarter of its stack limit (2 MiB with the usual 8 MiB). The placeholder the pod gets is exactly as long as the value, so a value that fits in an environment variable without kloak fits with it; mount longer ones as files.
+Add `getkloak.io/enabled=true` as a label to enable Kloak. Use annotations for host and port filtering. Kloak generates a shadow secret whose values are random `kl::…` placeholders of exactly the same length as the originals. Each value must be at least 8 bytes long and at most `secrets.maxLength` (default 64 KiB, up to 1 MiB, Kubernetes' limit on a whole Secret): the webhook rejects a Secret with a shorter or longer one. Each node's secret store (`controller.ebpf.secretStoreBytes`, default 16 MiB) holds the placeholders and patches of the secrets its pods use: a secret that does not fit goes out as its placeholder until there is room (counted in `kloak_secret_store_refused_entries`). A value a pod reads as an environment variable (`env`, `envFrom`) is also bounded by the kernel: one `NAME=value` string can be at most 128 KiB (`MAX_ARG_STRLEN`), and a process's environment and arguments together at most a quarter of its stack limit (2 MiB with the usual 8 MiB). The placeholder the pod gets is exactly as long as the value, so a value that fits in an environment variable without kloak fits with it; mount longer ones as files.
 
 ```yaml
 apiVersion: v1
@@ -262,7 +272,7 @@ Only the pods that reference a secret this way can use it. The controller binds 
 
 ### 3. Automatic In-Kernel Rewrite
 
-When the application makes an outbound HTTPS request, the eBPF uprobe reads the TLS write and stages a patch, which is kept only if the connection is to an allowed destination (see [Host Verification](#host-verification)). After the TLS library encrypts the record, a tc program on the host side of the pod's veth XOR-patches the ciphertext so that it decrypts to the real secret, and recomputes the AES-GCM tag. The real value never exists in the pod's memory.
+When the application makes an outbound HTTPS request, the eBPF uprobe reads the TLS write, verifies each placeholder against the node's secret store and stages a reference to its patch, which is kept only if the connection is to an allowed destination (see [Host Verification](#host-verification)). After the TLS library encrypts the records, a tc program on the host side of the pod's veth follows the connection's records, XOR-patches the ciphertext so that it decrypts to the real secret, and recomputes each AES-GCM tag, in every segment the records leave in, retransmissions included. The real value never exists in the pod's memory.
 
 ```
 # What the application writes (and what is in its memory):
@@ -281,7 +291,7 @@ Each controller pod serves Prometheus metrics for its node at `/metrics` on its 
 | `kloak_dataplane_events_total{event, class}` | counter | What the node's eBPF data plane counted, summed over CPUs: one series per event. |
 | `kloak_secret_store_capacity_chunks` | gauge | Chunks the node's secret store holds at most (`controller.ebpf.secretStoreBytes`). |
 | `kloak_secret_store_used_chunks` | gauge | Chunks in use, the previous values of changed secrets included for 30 s. |
-| `kloak_secret_store_refused_entries{reason}` | gauge | Secret entries the last sync left out of the data plane: `full` (no room), `too_long` (longer than `secrets.maxLength` or what the data plane takes). Their placeholders go out unchanged. |
+| `kloak_secret_store_refused_entries{reason}` | gauge | Secret entries the last sync left out of the data plane: `full` (no room), `too_long` (longer than `secrets.maxLength`). Their placeholders go out unchanged. |
 | `kloak_go_write_uprobe_entry_fallbacks_total{reason}` | counter | Go `crypto/tls.(*Conn).Write` uprobes attached at the function's entry instead of past its stack-split check: `stack_check_unrecognized` (a Go release or build mode whose check kloak does not decode), `function_unreadable` (the function's code could not be read). There, a Write that grows its goroutine's stack runs the uprobe twice, and a placeholder cut across two Writes may go out partly unpatched. kloak's tests decode Write as every supported Go release compiles it, so a fallback is a Go version or build mode they have not seen: please report it. |
 
 The data plane's counters live in a pinned BPF map: they carry on across controller restarts that keep the data plane, and start again at 0 when it is loaded again (an upgrade that changes the eBPF programs), which `rate()` and `increase()` take as a counter reset.
@@ -290,11 +300,11 @@ Each event has a `class`. Alert on the first three:
 
 | Class | Meaning | Events |
 |---|---|---|
-| `unrewritten` | A placeholder went out without its real value because of a failure or a limit: kloak fails closed, and the request carrying it fails upstream. | `kprobe_bridge_h_fail` (no GCM key for the connection: the write's placeholders go out as they are), `vip_dns_unchanged` (a DNS answer for a watched host kept its real addresses: the pod's connections to it get no host-restricted secret), `xor_shadow_read_fail` / `xor_placeholder_cut` (a placeholder whose bytes could not be read, or that ran past the end of its write), `tc_patch_out_of_record` (a patch that fell outside its TLS record's application data) |
-| `dropped` | A packet the data plane dropped. | none yet |
+| `unrewritten` | A placeholder went out without its real value because of a failure or a limit: kloak fails closed, and the request carrying it fails upstream. | `kprobe_bridge_h_fail` (no GCM key for the connection: the write's placeholders go out as they are), `vip_dns_unchanged` (a DNS answer for a watched host kept its real addresses: the pod's connections to it get no host-restricted secret), `xor_shadow_read_fail` (a placeholder whose bytes could not be read), `xor_cont_mismatch` / `xor_cont_expired` (a placeholder cut across two writes whose next write did not continue it, or not in time: its first part went out rewritten, the rest as written), `ledger_lost_misfit` / `ledger_refused_*` (tc could not fit a write's placeholders into its TLS records, or follow the connection's records, and left them as written), `ledger_chunk_missing` (the secret changed more than 30 s before its record left) |
+| `dropped` | A packet the data plane dropped: TCP sends it again, so a few are harmless; a steady rate slows the pod's connections. | `ledger_busy_drop`, `ledger_chain_busy`, `ledger_chain_lost`, `ledger_hdr_wait_drop`, `ledger_budget_drop`, `ledger_apply_budget_drop` (tc could not patch the segment yet: another CPU held the connection, another chain held this CPU's scratch (PREEMPT_RT), a record header it carries bytes of has not passed, or the packet needs more work than one pass allows), `ledger_tailcall_fail`, `ledger_resume_lost`, `ledger_pull_fail`, `ledger_skb_fail` |
 | `refused` | The policy refused a rewrite, or a connect to a virtual IP: expected for a workload that uses a secret it should not, or sends it elsewhere. | `secret_binding_deny` (a pod redeemed a placeholder of a secret it does not reference; the controller logs which), `sni_deny` (the connection's SNI is not the secret's host), `vip_sock_host_deny` / `vip_sock_addr_deny` (the connection did not go to the secret's host, IP or port), `vip_connect_refused` (a connect to a virtual IP with no address known yet) |
 | `audit` | What `--secret-binding=audit` or `--sni-check=audit` let through, and enforcing would refuse. | `secret_binding_audit`, `sni_audit` |
-| `info` | The data plane's normal work (`tc_patched`: records rewritten), and diagnostics of its steps. | the rest |
+| `info` | The data plane's normal work (`ledger_decided`: records rewritten), and diagnostics of its steps. | the rest |
 
 Select by class rather than by event: new failure modes join their class. Sample alerts (`pod` is the controller pod, one per node):
 

@@ -18,7 +18,7 @@ import (
 var updateFixtures = flag.Bool("update", false, "rewrite "+hpackTailFixtures)
 
 // hpackTailFixtures holds the HPACK-Huffman vectors of helpers_test.c's
-// patch_delta tests. TestHPACKTailFixtures checks that it is what Go's hpack
+// placeholder delta tests. TestHPACKTailFixtures checks that it is what Go's hpack
 // and huffmanEntry give today; regenerate it with
 //
 //	go test ./pkg/ebpf/ -run TestHPACKTailFixtures -update
@@ -132,7 +132,9 @@ static const struct hpack_tail_entry hpack_tail_entries[] = {
 		fmt.Fprintf(&b, "  {%q, %q,\n", p.real, p.shadow)
 		fmt.Fprintf(&b, "   %s,\n", cBytes(key.Prefix[:], "   "))
 		fmt.Fprintf(&b, "   %d, %d,\n", val.Len, val.PadBits)
-		fmt.Fprintf(&b, "   %s},\n", cBytes(val.RealSecret[:val.Len], "   "))
+		// Huffman(real), as long as Huffman(shadow): the value the
+		// entry's delta patches in (shadow ^ delta).
+		fmt.Fprintf(&b, "   %s},\n", cBytes(hpack.AppendHuffmanString(nil, p.real)[:val.Len], "   "))
 	}
 	b.WriteString(`};
 

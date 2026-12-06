@@ -18,9 +18,6 @@ typedef int64_t __s64;
 #ifndef MAX_HOST_LEN
 #define MAX_HOST_LEN 64
 #endif
-#ifndef SECRET_MAX_LEN
-#define SECRET_MAX_LEN 128
-#endif
 #ifndef MAX_DATA_SIZE
 #define MAX_DATA_SIZE 256
 #endif
@@ -29,6 +26,9 @@ typedef int64_t __s64;
 #endif
 #ifndef CHUNK_STRIDE
 #define CHUNK_STRIDE (MAX_DATA_SIZE - (SECRET_KEY_LEN - 1))
+#endif
+#ifndef SECRET_CHUNK_LEN
+#define SECRET_CHUNK_LEN 256
 #endif
 typedef uint16_t __u16;
 typedef int int32_t;
@@ -90,22 +90,6 @@ HELPER_INLINE int hosts_match(const char *a, const char *b) {
     if (va != vb) return 0;
   }
   return 1;
-}
-
-// SECRET_MAX_LEN bounds every patch, and the code masks offsets into a
-// patch with SECRET_MAX_LEN - 1 (clamp_write_len, patch_delta, the inline
-// window of ghash_block_delta64), which only bounds them for a power of two. A multiple
-// of 8 keeps the arrays sized by it 8-byte aligned in the structs they sit in.
-_Static_assert(SECRET_MAX_LEN > 0 && (SECRET_MAX_LEN & (SECRET_MAX_LEN - 1)) == 0,
-               "SECRET_MAX_LEN must be a power of two");
-_Static_assert(SECRET_MAX_LEN % 8 == 0, "SECRET_MAX_LEN must be a multiple of 8");
-
-// Clamp a secret value length to [1, SECRET_MAX_LEN] using bitwise arithmetic.
-// For val_len in [1, SECRET_MAX_LEN], returns val_len unchanged.
-// val_len == 0 returns SECRET_MAX_LEN (unsigned underflow wraps).
-// val_len > SECRET_MAX_LEN wraps modulo SECRET_MAX_LEN.
-HELPER_INLINE __u32 clamp_write_len(__u32 val_len) {
-  return ((val_len - 1) & (SECRET_MAX_LEN - 1)) + 1;
 }
 
 // Check if buffer starts with the 4-byte "kl::" prefix (HTTP/1.1 plaintext).
@@ -179,34 +163,27 @@ HELPER_INLINE __u8 patch_tail_mask(__u8 pad_bits) {
   return (__u8)(0xff << (pad_bits & 7));
 }
 
-// Turn the len wire bytes of a placeholder, in buf, into the patch's XOR
-// delta: buf ^ real over the placeholder's bits, 0 over the pad_bits bits
-// after it, so that the patched bytes are real followed by the wire's own
-// bits. len is in [1, SECRET_MAX_LEN] (clamp_write_len). Applied to the wire,
-// the delta gives real over the placeholder's bytes; for an HPACK-Huffman
-// entry, whose real is Huffman(real value) with EOS padding, that is the
-// real value's code followed by the next character's bits, unchanged.
-//
-// real is zero past len (sync copies only the secret), so the bytes of buf
-// past the placeholder are left as they are. They are never applied anyway:
-// tc stores back only len bytes, and the GHASH delta masks the rest
-// (ghash_block_delta64).
-//
-// The last byte is prepared before the loop rather than masked after it: its
-// bits after the placeholder are set to real's, which the loop's XOR then
-// clears. With the loop bounded by len, the verifier walked code after it
-// once per loop exit, which made a mask after it double bpf_xor_path's
-// verifier cost. The loop covers the whole buffer, a constant bound every
-// verifier can follow: bounded by len too, clang counts the loop down on a
-// second register whose range Linux 6.1's and 6.6's verifiers lose, and they
-// reject bpf_xor_path.
-HELPER_INLINE void patch_delta(__u8 buf[SECRET_MAX_LEN],
-                               const char real[SECRET_MAX_LEN], __u32 len,
-                               __u8 pad_bits) {
-  __u32 last = (len - 1) & (SECRET_MAX_LEN - 1);
-  buf[last] ^= (buf[last] ^ (__u8)real[last]) & (__u8)~patch_tail_mask(pad_bits);
-  for (__u32 j = 0; j < SECRET_MAX_LEN; j++)
-    buf[j] ^= real[j];
+// placeholder_tail_fill returns the last wire byte of a placeholder with its
+// pad_bits low bits set: for an HPACK-Huffman entry those bits are the first
+// bits of what follows the placeholder in the same string, and the stored
+// shadow (struct secret_chunk) holds the code's EOS padding, all 1s, there.
+// Filled, the byte compares equal to the stored one exactly when the
+// placeholder's own bits do. A raw entry (pad_bits 0) is unchanged.
+HELPER_INLINE __u8 placeholder_tail_fill(__u8 b, __u8 pad_bits) {
+  return b | (__u8)~patch_tail_mask(pad_bits);
+}
+
+// store_chunk_differs reports whether two SECRET_CHUNK_LEN-byte buffers (the
+// uprobe's copy of a store chunk with a piece of the write read over it, and
+// the chunk's stored shadow) differ: an OR of their words' XORs, without a
+// branch per word, so that the verifier walks it once. Both are 8-byte
+// aligned (map values).
+HELPER_INLINE __u64 store_chunk_differs(const __u8 *a, const __u8 *b) {
+  const __u64 *x = (const __u64 *)a, *y = (const __u64 *)b;
+  __u64 d = 0;
+  for (__u32 i = 0; i < SECRET_CHUNK_LEN / 8; i++)
+    d |= x[i] ^ y[i];
+  return d;
 }
 
 // ============================================================================
@@ -245,7 +222,7 @@ HELPER_INLINE void gf128_halve_to_h(__u64 lo, __u64 hi, __u8 out[16]) {
 
 // ============================================================================
 // GHASH engine: 4-bit table multiplication and per-span tag deltas
-// (tc_ghash_update).
+// (tc_ghash_stage).
 //
 // An element is two 64-bit words: hi is bytes 0..7 of its 16-byte GHASH
 // string read big-endian, lo bytes 8..15. The x^0 coefficient is hi's MSB and
@@ -458,7 +435,7 @@ HELPER_INLINE int ghash_span_plan(__u32 sec_off, __u32 len, __u32 ct_len,
 // The range check is arithmetic, not a comparison: BPF has no conditional
 // set, so a comparison is a branch, and 16 of them against bounds the
 // verifier doesn't know made Linux 7.2's verifier walk ~320K instructions of
-// tc_ghash_update. d is pos - sec_off in 64 bits, negative (top bit set)
+// the tag computation. d is pos - sec_off in 64 bits, negative (top bit set)
 // when pos is before the patch; the byte is in the patch when d's top bit is
 // clear and d - len's is set. The loop is unrolled so every shift is a
 // constant, and barrier_var keeps each byte's arithmetic in its own
@@ -467,12 +444,12 @@ HELPER_INLINE int ghash_span_plan(__u32 sec_off, __u32 len, __u32 ct_len,
 // to 248.
 //
 // The delta bytes come from win, a window of win_mask + 1 bytes (a power of
-// two, a constant): patch byte d (pos - sec_off) is win[d & win_mask]. The
-// patch's inline xor_delta is such a window of SECRET_MAX_LEN bytes, which
-// holds all of it; a ring of chunks, chunk c at (c * chunk length) &
-// win_mask, is another that does not need to.
+// two, a constant): patch byte d (pos - sec_off) is win[(win_off + d) &
+// win_mask]: a ring of secret store chunks holding the two a block needs
+// (GHASH_RING_LEN, win_off the span's offset in its entry's delta).
 HELPER_INLINE void ghash_block_delta64(const __u8 *win, __u32 win_mask,
-                                       __u32 block, __u32 sec_off, __u32 len,
+                                       __u32 win_off, __u32 block,
+                                       __u32 sec_off, __u32 len,
                                        struct gf128 *out) {
   __u64 start = (__u64)(block & GHASH_MAX_CT_BLOCKS) * 16 - sec_off;
   __u64 hi = 0, lo = 0;
@@ -481,7 +458,7 @@ HELPER_INLINE void ghash_block_delta64(const __u8 *win, __u32 win_mask,
     __u64 d = start + i;
     barrier_var(d);
     __u64 in = (~d & (d - len)) >> 63;
-    __u64 byte = win[d & win_mask] & -in;
+    __u64 byte = win[(win_off + d) & win_mask] & -in;
     if (i < 8)
       hi |= byte << (56 - 8 * i);
     else
@@ -489,6 +466,41 @@ HELPER_INLINE void ghash_block_delta64(const __u8 *win, __u32 win_mask,
   }
   out->hi = hi;
   out->lo = lo;
+}
+
+// ----------------------------------------------------------------------------
+// Store-backed deltas: a ring of two chunks.
+//
+// A span's delta is bytes [delta_off, delta_off + len) of its secret store
+// entry's delta (delta_off > 0 for a placeholder that an earlier write
+// began, or that an earlier record carried part of), in SECRET_CHUNK_LEN-byte
+// chunks (struct secret_chunk). The engine keeps the chunks it reads in a
+// ring of two: chunk c at (c * SECRET_CHUNK_LEN) & (GHASH_RING_LEN - 1). A
+// block's 16 bytes lie in at most two consecutive chunks, which the ring then
+// holds side by side, and every delta byte is read through the window rule of
+// ghash_block_delta64 with win_off = delta_off: entry byte e is
+// ring[e & (GHASH_RING_LEN - 1)].
+// ----------------------------------------------------------------------------
+
+#define GHASH_RING_LEN (2 * SECRET_CHUNK_LEN)
+_Static_assert((SECRET_CHUNK_LEN & (SECRET_CHUNK_LEN - 1)) == 0 &&
+                   SECRET_CHUNK_LEN >= 16,
+               "a 16-byte block must span at most two chunks");
+
+// ghash_block_chunks reports whether block `block` of a record holds bytes
+// of the span at ciphertext offset ct_off (len bytes, delta from entry offset
+// delta_off), and the chunks of the first and last of them: *lo and *hi,
+// equal or consecutive. The ring must hold both before the block is read.
+HELPER_INLINE int ghash_block_chunks(__u32 ct_off, __u32 len, __u32 delta_off,
+                                     __u32 block, __u32 *lo, __u32 *hi) {
+  __u64 b0 = (__u64)(block & GHASH_MAX_CT_BLOCKS) * 16, b1 = b0 + 16;
+  __u64 s0 = ct_off, s1 = (__u64)ct_off + len;
+  __u64 first = b0 > s0 ? b0 : s0, end = b1 < s1 ? b1 : s1;
+  if (first >= end)
+    return 0;
+  *lo = (__u32)((delta_off + (first - s0)) / SECRET_CHUNK_LEN);
+  *hi = (__u32)((delta_off + (end - 1 - s0)) / SECRET_CHUNK_LEN);
+  return 1;
 }
 
 // Kloak internal cipher type enum (not TLS cipher suite IDs).
@@ -502,7 +514,7 @@ HELPER_INLINE int is_aes_gcm(__u32 cipher_type) {
 }
 
 // ============================================================================
-// TLS record framing (tc_egress record selection)
+// TLS record framing (the tc ledger's record walk)
 // ============================================================================
 
 #define TLS_CT_CHANGE_CIPHER_SPEC 0x14
@@ -528,6 +540,23 @@ _Static_assert((TLS_MAX_RECORD_LEN + 15) / 16 <= GHASH_MAX_CT_BLOCKS,
 // sentinel stored in tls_conn_state.nonce_len.
 #define TLS_NONCE_UNKNOWN 0xFF
 
+// tls_send_holds_first_record reports whether a tcp_sendmsg of size bytes
+// can hold the first record of a write of write_len plaintext bytes: its
+// header (5), explicit nonce (TLS 1.2: 8) or inner content type (TLS 1.3: 1;
+// the smaller of the two when the version is unknown), tag (16), and at
+// least min(write_len, 64) plaintext bytes (a library may cut its first
+// record short of the write, not this short). A smaller send carries
+// something else the library writes ahead of the record, such as the
+// 27-byte KeyUpdate OpenSSL sends at the start of an SSL_write: the
+// tcp_sendmsg kprobe keeps the write for the next send instead of anchoring
+// it there.
+HELPER_INLINE int tls_send_holds_first_record(__u64 size, __u8 nonce_len,
+                                              __u32 write_len) {
+  __u64 over = nonce_len == 8 ? 8 : 1;
+  __u64 pt = write_len < 64 ? write_len : 64;
+  return size >= 5 + over + 16 + pt;
+}
+
 #define TLS_REC_INVALID 0   // not a record boundary (e.g. continuation bytes)
 #define TLS_REC_SKIPPABLE 1 // plausible CCS / alert / handshake record
 #define TLS_REC_APPDATA 2   // plausible application_data record
@@ -535,7 +564,7 @@ _Static_assert((TLS_MAX_RECORD_LEN + 15) / 16 <= GHASH_MAX_CT_BLOCKS,
 // tls_record_hdr_kind classifies the 5-byte TLS record header at hdr and, for
 // any valid header, stores the record body length in *rec_len.
 //
-// tc_egress uses it to walk records coalesced into one TCP segment. A TLS
+// The tc ledger uses it to follow records through the TCP stream. A TLS
 // stack may flush non-application records in the same write as the first
 // application_data record — e.g. a TLS 1.3 client's ChangeCipherSpec +
 // encrypted Finished + first application write (Bun >= 1.4.1 does this) — so
@@ -604,109 +633,19 @@ HELPER_INLINE int tls_appdata_reclen_match(__u32 rec_len, __u32 pt_len,
   return 0;
 }
 
-// tc_record_nonce decides whether tc_egress patches the application_data
-// record it chose for a staged SSL_write, and under which explicit nonce
-// length (written to *nonce_len, which holds the connection's known one, or
-// TLS_NONCE_UNKNOWN). matched: the record's length fits the write's
-// plaintext exactly, under matched_nonce. anchored: the staged write carries
-// the TCP sequence number its record starts at (a socket BIO write), so the
-// segment is the write's.
-//
-// A record that does not fit is patched only when anchored (an SSL_write
-// larger than one record: its first record is the one in the segment). A
-// memory-BIO write (Node.js, Bun) is matched to the record by its length
-// alone: another record of the connection, an earlier or later write, must
-// not get its deltas.
-HELPER_INLINE int tc_record_nonce(int matched, __u32 matched_nonce,
-                                  int anchored, __u32 *nonce_len) {
-  if (matched) {
-    *nonce_len = matched_nonce;
-    return 1;
-  }
-  if (!anchored)
-    return 0;
-  if (*nonce_len == TLS_NONCE_UNKNOWN)
-    *nonce_len = 8; // assume TLS 1.2, as for any record that does not fit
-  return 1;
-}
-
-// tc_patch_fits reports whether a patch of len bytes at offset off of a
-// write's plaintext lies inside the application data of the AES-GCM record
-// tc_egress chose for the write, whose encrypted part (between the explicit
-// nonce and the tag) is ct_len bytes long. In TLS 1.2 (nonce_len 8) all of
-// it is application data. In TLS 1.3 (nonce_len 0) it is TLSInnerPlaintext:
-// the data, the inner content type byte, then zero padding (RFC 8446 §5.2),
-// so the data is at most ct_len - 1 bytes.
-//
-// A patch past the data would XOR its delta into the content type, the tag
-// or the next record: a placeholder cut off at the end of the write, or past
-// the first record of a write larger than one record. It is refused.
-//
-// The padding's length is not known before decryption: this assumes none,
-// as the TLS stacks kloak supports send by default. A record that fits the
-// write's plaintext exactly (tls_appdata_reclen_match) has none; the first
-// record of an anchored write larger than one record (tc_record_nonce) could,
-// and a patch there could then still land on its content type or padding,
-// which the peer rejects.
-//
-// The content type is taken off without a branch on nonce_len: tc_egress
-// checks each of a write's patches in turn, and a branch there splits the
-// verifier's walk into a TLS 1.2 and a TLS 1.3 path that never merge again
-// (nonce_len stays live), which more than doubled tc_egress_patch's verifier
-// cost. barrier_var keeps clang from turning the arithmetic back into a
-// comparison (see ghash_block_delta). The sums are 64-bit: off + len cannot
-// wrap, and data_len is -1 for a TLS 1.3 record with no encrypted byte.
-HELPER_INLINE int tc_patch_fits(__u32 off, __u32 len, __u32 ct_len,
-                                __u32 nonce_len) {
-  __u64 nonzero = nonce_len | -nonce_len; // top bit set iff nonce_len != 0
-  barrier_var(nonzero);
-  __s64 data_len = (__s64)ct_len - (__s64)(((nonzero >> 31) & 1) ^ 1);
-  return len > 0 && (__s64)((__u64)off + len) <= data_len;
-}
-
-// Lifetimes of staged patches that no write or record used.
+// Lifetimes of staged writes that no kprobe used.
 //   XOR_PENDING_TTL_NS: a memory-BIO write's xor_pending entry (the app
-//     sends the record after the SSL_write, typically within 10 ms), and the
-//     tc_pending entries matched by record framing alone that it stages.
-//   TC_PENDING_TTL_NS: a tc_pending entry anchored to its record's TCP
-//     sequence number, and a tc_tag_pending entry: kept while TCP may hold
-//     the segment back (a full send window), longer than any record takes
-//     to leave in practice.
+//     sends the record after the SSL_write, typically within 10 ms).
+//   XOR_CONT_TTL_NS: the continuation of a placeholder cut at the end of a
+//     write (xor_continuation): the app writes the rest next, as a buffered
+//     writer flushes (Go's bufio, 4 KiB at a time), not seconds later.
 #define XOR_PENDING_TTL_NS 2000000000ULL
-#define TC_PENDING_TTL_NS 10000000000ULL
+#define XOR_CONT_TTL_NS 2000000000ULL
 
 // tc_entry_expired reports whether an entry created at created_at
 // (bpf_ktime_get_ns) is older than ttl at now.
 HELPER_INLINE int tc_entry_expired(__u64 now, __u64 created_at, __u64 ttl) {
   return now > created_at && now - created_at > ttl;
-}
-
-// What tc_egress does with a deferred tag patch (tc_tag_pending) on a TCP
-// segment of the connection.
-#define TC_TAG_WAIT 0  // the tag comes in a later segment: let this one by
-#define TC_TAG_PATCH 1 // the tag is in this segment, (tag_seq - pkt_seq) in
-#define TC_TAG_DROP 2  // the tag can no longer be patched: forget it
-
-// tc_tag_action decides it for a segment starting at TCP sequence number
-// pkt_seq with payload_len payload bytes, for a tag starting at tag_seq,
-// deferred at created_at. The tag cannot be patched any more once it
-// expired, once a segment starts past it (it left unpatched), or when it is
-// split across segments (it is patched whole). A forgotten tag fails the
-// record's authentication: the TLS library's tag no longer matches the
-// patched ciphertext. Kept, it would hold back every later patch of the
-// connection. Sequence numbers wrap: they are compared as serial numbers.
-HELPER_INLINE int tc_tag_action(__u32 pkt_seq, __u32 payload_len,
-                                __u32 tag_seq, __u64 now, __u64 created_at) {
-  if (tc_entry_expired(now, created_at, TC_PENDING_TTL_NS))
-    return TC_TAG_DROP;
-  __u32 off = tag_seq - pkt_seq;
-  if (off >= 0x80000000U)
-    return TC_TAG_DROP; // the segment starts past the tag
-  if (off >= payload_len)
-    return TC_TAG_WAIT;
-  if (payload_len - off < 16)
-    return TC_TAG_DROP; // split across segments
-  return TC_TAG_PATCH;
 }
 
 // ============================================================================

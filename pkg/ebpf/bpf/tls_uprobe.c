@@ -39,8 +39,6 @@
 // upper limit on the buffer size that can be scanned.
 // Requires kernel 5.17+ for bpf_loop().
 #define MAX_DATA_SIZE 256
-// Fixed secret rewrite size
-#define SECRET_MAX_LEN 128
 // Bytes of a placeholder one secret_chunks entry holds (see struct
 // secret_chunk). A power of two, so that a byte offset splits into a chunk
 // index and an in-chunk offset with a shift and a mask, and a multiple of 8.
@@ -64,10 +62,13 @@ struct secret_key {
   char prefix[SECRET_KEY_LEN];
 };
 
+// The phase 2 contract types (struct xor_ref, the kprobe's ledger_inbox, the
+// tc ledger's state): notes/ledger-design.md "Contracts".
+#include "ledger_types.h"
+
 struct secret_value {
   __u32 len;                           // placeholder bytes on the wire (raw, or its HPACK-Huffman code)
   __u32 gen;                           // generation of the entry's secret_chunks; never 0 for an entry sync wrote
-  char real_secret[SECRET_MAX_LEN];
   __u32 host_len;                      // 0 = wildcard (allow all hosts)
   char allowed_host[MAX_HOST_LEN];     // e.g. "httpbin.org"
   __u32 ip_len;                        // 0 = no IP filter, 16 = IPv4-mapped-IPv6
@@ -87,9 +88,8 @@ struct {
   __type(value, struct secret_value);
 } secret_map SEC(".maps");
 
-_Static_assert(offsetof(struct secret_value, gen) == 4 &&
-                   offsetof(struct secret_value, real_secret) == 8,
-               "secret_value: len and gen first, real_secret 8-byte aligned");
+_Static_assert(offsetof(struct secret_value, gen) == 4,
+               "secret_value: len and gen first");
 
 // The secret store (spinningfactory/kloak#383): a secret_map entry's
 // placeholder and patch, of any length, in SECRET_CHUNK_LEN-byte chunks.
@@ -102,18 +102,16 @@ _Static_assert(offsetof(struct secret_value, gen) == 4 &&
 // A change of an entry's placeholder or real value is a new generation:
 // sync writes every chunk of gen+1, then points the secret_map entry at it,
 // and deletes the previous generation's chunks only after a grace period
-// longer than anything in flight may still refer to them (a staged patch
-// lives TC_PENDING_TTL_NS). A reader that holds (key, gen) from an earlier
+// longer than anything in flight may still refer to them (a published
+// write's references live LEDGER_SLOT_TTL_NS, a decided record's
+// LEDGER_REC_TTL_NS). A reader that holds (key, gen) from an earlier
 // lookup therefore finds that generation's chunks whole, or, past the grace
 // period, none: a missing chunk means the patch is refused, never that
 // another generation's bytes are used. An unchanged entry keeps its
 // generation (host, IP or port changes are made in place). A changed entry
 // whose new generation can't be written is removed from secret_map, never
-// left on its previous one.
-//
-// TODO(kloak#383): the data plane still patches from
-// secret_value.real_secret; the phase-1 switchover reads the chunks instead,
-// and drops real_secret.
+// left on its previous one. The real value is nowhere else in the kernel:
+// the data plane patches from the chunks' deltas only.
 struct secret_chunk_key {
   struct secret_key key; // the secret_map key: raw placeholder, or its HPACK-Huffman entry
   __u32 gen;             // secret_value.gen of the entry these chunks belong to
@@ -149,8 +147,8 @@ _Static_assert(sizeof(struct secret_chunk) == 2 * SECRET_CHUNK_LEN &&
 // (--secret-store-bytes, secretStoreEntries in pkg/ebpf/secret_store.go); a
 // preallocated hash map, so the budget is reserved kernel memory. This value
 // is for loaders that don't size it: one chunk for every secret_map entry,
-// twice (a rotation keeps two generations for the grace period). No program
-// refers to it yet; it is still created and pinned with the others.
+// twice (a rotation keeps two generations for the grace period). Read by
+// tc_ghash_stage (the tc ledger's GHASH stage).
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(max_entries, 8192);
@@ -190,25 +188,25 @@ struct {
   __type(value, __u32);
 } secret_binding_mode SEC(".maps");
 
-// Per-CPU array used as scratch space for reading and scanning data.
+// Placeholders matched per write (SSL_write or Go Write). bpf_xor_path
+// processes one match per invocation and tail-calls back to itself.
+#define XOR_MAX_MATCHES 4
+
+_Static_assert(XOR_MAX_REFS == XOR_MAX_MATCHES,
+               "every verified match of a write is one of its references");
+
+// Per-CPU buffer the prescan reads the write into, one step at a time
+// (prescan_step). Used within one program run only, which may be preempted
+// (a uprobe program runs migrate-disabled, not preempt-disabled): another
+// task's uprobe can then read its own write into it. That only changes the
+// candidates the step sees: a candidate is verified against the store from
+// the write itself (placeholder_verify), so another task's bytes can't make
+// one pass, and a candidate they hide stays unrewritten (fail closed). The
+// state of the chain of programs is per thread (uprobe_chain).
 struct scratch_buf {
-  __u64 user_data_ptr;
-  __u64 ssl_ptr;        // SSL* or Go *tls.Conn pointer; used by XOR path tail call
-  __u32 read_len;       // bytes read into data[] (max 256, for host parsing)
-  __u32 total_data_len; // full TLS write length (for bpf_loop scanning)
-  __u8  chain_type;     // 0=OpenSSL/BoringSSL, CHAIN_GO_TLS=Go crypto/tls
-  __u8  h_fresh;        // 1: bpf_h_extract stored this write's H in tls_conn_state
-  __u8  memory_bio;     // 1: the TLS library writes to a memory BIO (see xor_pending_val)
-  // Multiple secret matches per SSL_write (up to 4).
-  // xor_path processes one match per invocation and tail-calls back to itself.
-  #define XOR_MAX_MATCHES 4
-  __u32 xor_match_count;   // placeholders the pre-scan confirmed in secret_map
-  __u32 xor_current_match; // index of the next match to process
-  struct {
-     __u32 pos;                    // byte offset of the placeholder in the write buffer
-     struct secret_key key;        // 8-byte key prefix
-   } xor_matches[XOR_MAX_MATCHES];
-   char data[MAX_DATA_SIZE];
+  __u32 read_len;       // bytes the entry uprobe read into data[] (debug traces)
+  __u32 _pad;
+  char data[MAX_DATA_SIZE];
 };
 
 struct {
@@ -230,10 +228,18 @@ struct {
 } prog_array SEC(".maps");
 
 // Tail-call array for tc programs:
-//   index 0 = tc_ghash_update (GHASH tag recomputation in kernel skb)
+//   index 0 = unused (tc_ghash_update's, before the tc ledger)
+//   index 1 = tc_ghash_stage (TC_PROG_GHASH_STAGE: the tc ledger's GHASH stage)
+//   index 2 = tc_ledger, the tc ledger (TC_PROG_LEDGER_RESUME): from
+//             tc_egress_patch, and from tc_ghash_stage with the job's result
+//   index 3 = spare
+// (notes/ledger-design.md, 1.4; the ledger's ledger_types.h defines the same
+// constants.)
+#define TC_PROG_LEDGER_RESUME 2
+#define TC_PROG_ARRAY_LEN 4
 struct {
   __uint(type, BPF_MAP_TYPE_PROG_ARRAY);
-  __uint(max_entries, 1);
+  __uint(max_entries, TC_PROG_ARRAY_LEN);
   __type(key, __u32);
   __type(value, __u32);
 } tc_prog_array SEC(".maps");
@@ -292,18 +298,16 @@ static __always_inline void report_secret_event(const struct secret_key *key,
 enum {
   DBG_XOR_CONN_CHECK = 0,         // entry uprobe checked tls_conn_state
   DBG_XOR_CONN_HIT,           // tls_conn_state found + AES-GCM confirmed
-  DBG_XOR_PRESCAN_MATCH,      // pre-scan confirmed a placeholder in secret_map: it took a match slot
+  DBG_XOR_PRESCAN_MATCH,      // pre-scan verified a placeholder against the store: it took a match slot
   DBG_XOR_PRESCAN_UNCONFIRMED, // pre-scan candidate (kl:: or its Huffman prefix) not in secret_map: skipped
   DBG_XOR_TAILCALL,           // tail-called to xor_path
   DBG_XOR_PATH_ENTERED,       // bpf_xor_path entered
   DBG_XOR_SECRET_FOUND,       // secret_map lookup succeeded in xor_path
-  DBG_XOR_DELTA_DONE,         // XOR delta computed and stored in tc_pending
+  DBG_XOR_DELTA_DONE,         // a write's verified references staged in xor_pending
   DBG_TC_ENTRY,               // tc egress program entered (any packet)
-  DBG_TC_MATCH,               // tc_pending lookup matched
-  DBG_TC_PATCHED,             // tc XOR patch applied to skb
-  DBG_KPROBE_BRIDGE,          // kprobe successfully bridged xor_pending → tc_pending
+  DBG_KPROBE_BRIDGE,          // kprobe published a write's references to ledger_inbox
   DBG_KPROBE_BRIDGE_NO_ENTRY, // kprobe found no xor_pending entry
-  DBG_KPROBE_BRIDGE_H_FAIL,   // kprobe H extraction failed (no tc_pending written)
+  DBG_KPROBE_BRIDGE_H_FAIL,   // kprobe H extraction failed (nothing published)
   DBG_EVP_INIT_ENTRY,         // EVP_CipherInit_ex entry uprobe fired (cipher init started)
   DBG_EVP_INIT_H_OK,          // EVP_CipherInit_ex uretprobe extracted non-zero H
   DBG_EVP_INIT_H_ZERO,        // EVP_CipherInit_ex uretprobe found no usable H (non-GCM / unkeyed ctx)
@@ -335,8 +339,21 @@ enum {
   DBG_VIP_SOCK_HOST_DENY,    // patch refused at tcp_sendmsg: the socket did not connect to the secret host's fake IP
   DBG_VIP_SOCK_ADDR_DENY,    // patch refused at tcp_sendmsg: the socket's real address or port is not the secret's
   DBG_XOR_SHADOW_READ_FAIL,  // bpf_xor_path could not read a placeholder's bytes: skipped
-  DBG_XOR_PLACEHOLDER_CUT,   // a placeholder runs past the end of its write: skipped
-  DBG_TC_PATCH_OUT_OF_RECORD, // tc refused a patch not inside its record's application data
+  DBG_XOR_PLACEHOLDER_CUT,   // a verified placeholder runs past the end of its write: continued in the next
+  DBG_XOR_VERIFY_MISMATCH,   // a confirmed placeholder's bytes are not the stored shadow: skipped
+  DBG_XOR_VERIFY_NO_CHUNK,   // a chunk of the entry's generation is missing: skipped
+  DBG_XOR_VERIFY_GEN0,       // the secret_map entry has no generation (gen 0): skipped
+  DBG_XOR_VERIFY_BUSY,       // the verification was overwritten by another task on the CPU: skipped
+  DBG_XOR_PRESCAN_BUDGET,    // a write confirmed PRESCAN_MAX_CONFIRMED candidates: the prescan stopped
+  DBG_XOR_CHAIN_UNAVAILABLE, // the thread's uprobe_chain could not be had: the write is not rewritten
+  DBG_KPROBE_SEND_TOO_SMALL, // a tcp_sendmsg can't hold the write's first record: kept for the next one
+  DBG_LEDGER_PUBLISH,        // the kprobe published a write in ledger_inbox
+  DBG_LEDGER_NO_COOKIE,      // the socket had no cookie: the write was not published
+  DBG_LEDGER_MEMBIO_DUP,     // a memory-BIO write already published on this connection: not again
+  DBG_LEDGER_PUBLISH_FAIL,   // the ledger_inbox update failed
+  DBG_XOR_CONT_MATCH,        // a write continued a cut placeholder: referenced
+  DBG_XOR_CONT_MISMATCH,     // a write did not continue a cut placeholder (or its entry changed): the rest goes out as it is
+  DBG_XOR_CONT_EXPIRED,      // a cut placeholder's continuation came after XOR_CONT_TTL_NS: the rest goes out as it is
   DBG_MAX,
 };
 
@@ -595,7 +612,7 @@ struct {
 } vip_sock SEC(".maps");
 
 // Socket cookie -> host of the fake IP the socket connected to. Written by
-// vip_connect4/6; read at tcp_sendmsg (socket_filter_patches), which decides
+// vip_connect4/6; read at tcp_sendmsg (socket_filter_refs), which decides
 // a host-restricted secret on it. Keyed by cookie, not in vip_sock: a kprobe
 // can't read socket storage, and cookies are never reused. An entry goes
 // when its socket connects anywhere else or closes; a socket whose entry is
@@ -616,7 +633,7 @@ struct {
 // connect hook further up the cgroup tree runs. A CNI's socket load balancer
 // there (Cilium's kube-proxy replacement, on the root cgroup) replaces a
 // Service's ClusterIP with a backend's, so the socket's own destination is
-// the backend. socket_filter_patches checks a secret's IP and port against
+// the backend. socket_filter_refs checks a secret's IP and port against
 // this instead, so that they mean the same with and without socket load
 // balancing: the address the app connected to, as kube-proxy (which DNATs
 // the packets, not the socket) leaves it. Removed when the socket closes;
@@ -715,9 +732,11 @@ struct kloak_proc_event {
 // TLS AES-GCM XOR-patch maps (post-encryption ciphertext patching)
 //
 // When the negotiated cipher is AES-GCM, the entry uprobe does NOT rewrite the
-// plaintext buffer. Instead it computes XOR deltas and stores them in tc_pending.
-// A tc egress program patches the ciphertext + GHASH auth tag entirely in kernel
-// skb memory. The real secret never exists in user-space memory.
+// plaintext buffer. It verifies each placeholder against the secret store and
+// passes references to the store's deltas (struct xor_ref) through the
+// tcp_sendmsg kprobe to the tc ledger, which patches the ciphertext and the
+// GHASH auth tag entirely in kernel skb memory. The real secret never exists
+// in user-space memory.
 // =============================================================================
 
 // Per-connection TLS state: GHASH key H and cipher suite.
@@ -743,27 +762,21 @@ struct {
   __type(value, struct tls_conn_state);
 } tls_conn_state SEC(".maps");
 
-// A single XOR patch entry (one secret match within a TLS record).
-struct xor_patch {
-  __u32 secret_offset;      // byte offset of secret in plaintext
-  __u32 secret_len;         // length of secret (1..128)
-  __u8  xor_delta[SECRET_MAX_LEN]; // shadow[i] ^ real[i]
-  struct secret_key key;    // placeholder key: tcp_sendmsg re-checks the secret's host against the SNI
-};
-
-// Per-thread pending XOR patches. Supports multiple secrets per SSL_write.
-#define XOR_MAX_PATCHES 4
+// A write's verified placeholders, per process, from the uprobe to the
+// tcp_sendmsg kprobe.
 struct xor_pending_val {
   __u64 ssl_ptr;
   __u32 tgid;
-  __u32 patch_count;        // number of valid patches (0..XOR_MAX_PATCHES)
-  struct xor_patch patches[XOR_MAX_PATCHES];
+  __u32 _tgid_pad;
   __u8  active;
   __u8  chain_type;         // 0=OpenSSL/BoringSSL, CHAIN_GO_TLS=Go crypto/tls
   __u8  memory_bio;         // 1=memory BIO (Node.js, Bun): the app sends the record later, maybe after other sends
   __u8  h_valid;            // 1 if ghash_h was populated at uprobe time (libcrypto-hook path)
   __u32 plaintext_len;      // SSL_write data length (for TLS version detection in tc)
-  __u64 created_at;         // bpf_ktime_get_ns() — for TTL-based cleanup (memory BIO)
+  __u64 created_at;         // bpf_ktime_get_ns() before the write's store lookups (prescan):
+                            // the TTL of a memory-BIO write, and the ledger's
+                            // (ledger_slot.created_at: a reference's gen stays whole
+                            // for a grace period from when secret_map stopped naming it)
   // GHASH H carried from uprobe to kprobe when the libcrypto cipher-init hook
   // populated evp_h_cache and bpf_h_extract found a hit. h_valid=0 means the
   // process is on STRATEGY_KPROBE_WALK (BoringSSL, statically-linked, or
@@ -772,11 +785,17 @@ struct xor_pending_val {
   __u16 cipher_type;        // KLOAK_CIPHER_AES_GCM if h_valid=1, else KLOAK_CIPHER_UNKNOWN
   __u8  nonce_len;          // 0=TLS 1.3, 8=TLS 1.2, 0xFF=unknown
   __u8  _pad[5];
+  // The write's verified placeholders, in write_off order, not overlapping:
+  // what the tcp_sendmsg kprobe's pending-write slots carry to the tc ledger
+  // (struct xor_ref, notes/ledger-design.md "Contracts").
+  __u32 ref_count;
+  __u32 _ref_pad;
+  struct xor_ref refs[XOR_MAX_REFS];
 };
 
-// Per-process pending XOR patches, keyed by tgid.
-// Written by the uprobe (xor_path), read by the tcp_sendmsg kprobe which
-// bridges to tc_pending with the per-connection (dst_ip, src_port) key.
+// Per-process pending writes, keyed by tgid. Written by the uprobe
+// (xor_path), read by the tcp_sendmsg kprobe, which publishes them for the
+// tc ledger under the connection's key (ledger_inbox).
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(max_entries, 4096);
@@ -785,36 +804,86 @@ struct {
   __type(value, struct xor_pending_val);
 } xor_pending SEC(".maps");
 
-// Per-CPU scratch of the uprobe tail-call chain (bpf_xor_path): the write's
-// patches as they accumulate, one match per tail call, until they are
-// committed to xor_pending, and the placeholder being turned into its delta.
+// The state of one write's chain of uprobe programs (entry uprobe ->
+// bpf_h_extract -> bpf_xor_path, once per match): the write, its verified
+// matches, the prescan's walk, and the xor_pending entry it builds until it
+// is committed.
 //
-// Each context has its own scratch: this one for the uprobes, kprobe_stage
-// for the tcp_sendmsg kprobe, ghash_scratch for tc. tc runs in softirq,
-// which can interrupt a uprobe or kprobe program on the same CPU (on the
-// return from a hardware interrupt), and on a preemptible kernel the uprobe
-// chain can be preempted (uprobe programs run with migration disabled, not
-// preemption: bpf_prog_run_array_uprobe) by a task whose tcp_sendmsg kprobe
-// then runs on the same CPU. A scratch shared with either would have its
-// staged patches overwritten between two tail calls, or between the delta's
-// read and its store, and commit another connection's patches as this
-// write's.
-//
-// TODO(kloak#383): a preempted uprobe chain can still be overwritten by
-// another task's uprobe chain on the same CPU (here and in scratch). Keep the
-// chain's state per thread instead of per CPU (phase 1, once it is a few
-// fixed-size references).
-struct uprobe_stage_buf {
+// Per thread (task local storage, freed with the thread), not per CPU: a
+// uprobe program runs migrate-disabled but preemptible (bpf_prog_run_array_uprobe),
+// so a thread preempted between two programs of its chain, or in one, could
+// find another thread's chain state in a per-CPU map when it resumes on the
+// same CPU, and commit that thread's references (offsets, deltas, a binding
+// checked in the other pod) as its own write's (TestUprobeChainPerThread).
+// The per-CPU maps the uprobes still use (scratch, verify_scratch) are read
+// buffers used within one program run, whose overwriting fails closed.
+// Each context has its own maps: kprobe_stage for the tcp_sendmsg kprobe,
+// ghash_engine_scratch and ghash_job for tc (softirq, which can interrupt
+// either).
+struct uprobe_chain {
+  __u64 user_data_ptr;  // the write's buffer
+  __u64 ssl_ptr;        // SSL* or Go *tls.Conn: the connection, for H and tls_conn_state
+  __u32 total_data_len; // the write's length
+  __u8  chain_type;     // 0=OpenSSL/BoringSSL, CHAIN_GO_TLS=Go crypto/tls
+  __u8  h_fresh;        // 1: bpf_h_extract stored this write's H in tls_conn_state
+  __u8  memory_bio;     // 1: the TLS library writes to a memory BIO (see xor_pending_val)
+  __u8  _pad;
+  __u64 started_at;        // bpf_ktime_get_ns() before the prescan's first store lookup
+  __u32 xor_match_count;   // placeholders the prescan verified (prescan_step)
+  __u32 xor_current_match; // index of the next match bpf_xor_path processes
+  struct xor_ref xor_matches[XOR_MAX_MATCHES]; // in write_off order, not overlapping
+  // prescan_step's walk: in a map value, not in its bpf_loop ctx (see
+  // struct verify_buf).
+  __u32 scan_resume;    // write offset the next scan step starts at
+  __u32 scan_cand;      // write offset of the candidate the next step verifies
+  __u32 scan_confirmed; // candidates confirmed in secret_map (PRESCAN_MAX_CONFIRMED)
+  __u8  scan_pending;   // 1: the next step verifies scan_cand
+  __u8  _scan_pad[3];
+  struct secret_key scan_key; // scan_cand's key
+  __u32 _pad2;
+  // The xor_pending entry being built (bpf_xor_path), committed whole.
   struct xor_pending_val pending;
-  __u8 delta[SECRET_MAX_LEN]; // the placeholder's wire bytes, then their XOR delta
 };
 
 struct {
-  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-  __uint(max_entries, 1);
-  __type(key, __u32);
-  __type(value, struct uprobe_stage_buf);
-} uprobe_stage SEC(".maps");
+  __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __type(key, int);
+  __type(value, struct uprobe_chain);
+} uprobe_chain SEC(".maps");
+
+// A placeholder cut at the end of a write, whose bytes there verified (they
+// got a reference): what the connection's next write must start with to
+// get one for the rest (prescan_continue). Keyed by the connection as the
+// uprobe sees it (tgid, SSL* or Go *tls.Conn; tls_conn_key): a TLS library
+// serializes a connection's writes, and an SSL object a later connection
+// reuses finds a continuation its first bytes must still verify against, in
+// XOR_CONT_TTL_NS. An LRU: one evicted leaves the rest unpatched.
+struct xor_cont_val {
+  struct secret_key key; // the placeholder's store entry
+  __u32 gen;             // the generation its first bytes verified against
+  __u32 len;             // the placeholder's length
+  __u32 next_off;        // entry offset of the next byte the next write must start with
+  __u8  pad_bits;        // secret_value.pad_bits: its last byte's tail mask
+  __u8  _pad[3];
+  __u64 created_at;      // bpf_ktime_get_ns() of the write that left it
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 4096);
+  __type(key, struct tls_conn_key);
+  __type(value, struct xor_cont_val);
+} xor_continuation SEC(".maps");
+
+// uprobe_chain_get returns this thread's chain state; with
+// BPF_LOCAL_STORAGE_GET_F_CREATE (the entry uprobes), a zeroed one if it has
+// none yet. NULL when it can't be allocated, or when another program on
+// this CPU is in a task storage helper: the write is then not rewritten.
+static __always_inline struct uprobe_chain *uprobe_chain_get(__u64 flags) {
+  return bpf_task_storage_get(&uprobe_chain, bpf_get_current_task_btf(), 0,
+                              flags);
+}
 
 // Userspace-configured struct offsets for extracting TLS key material.
 // Populated once per library at uprobe attach time after the controller
@@ -861,6 +930,17 @@ struct tls_offsets {
   __u32 ossl_algctx_to_gcm_key;
   __u32 ossl_algctx_to_ks;
   __u32 ossl_algctx_to_vaes_hkey1;
+
+  // BoringSSL: SSL3_STATE* + bssl_s3_to_version → uint16_t version, the
+  // connection's protocol version (BoringSSL keeps it in SSL3_STATE, not at
+  // a fixed SSL offset, so ssl_to_version can't serve). Appended last like
+  // the fields above; 0 = unknown (bssl_nonce_len).
+  __u32 bssl_s3_to_version;
+
+  // BIO* + bio_to_num → int num: a socket BIO's fd, 0 in a memory BIO
+  // (ssl_read_fd). BoringSSL's BIO is not OpenSSL's: 0 = OpenSSL's
+  // offset (BIO_NUM_OFFSET).
+  __u32 bio_to_num;
 };
 
 #define TLS_LIB_OPENSSL 0
@@ -974,6 +1054,30 @@ struct {
   __type(key, __u32);
   __type(value, struct bssl_probe_val);
 } bssl_probe SEC(".maps");
+
+// bssl_nonce_len reads a BoringSSL connection's protocol version
+// (SSL → s3 → version) and returns the explicit nonce length of its AES-GCM
+// records: 0 for TLS 1.3, 8 for TLS 1.2, 0xFF (unknown) for anything else:
+// no version offset for the build, a failed read, or a version not yet
+// negotiated (0). AES-GCM exists only in TLS 1.2 and 1.3, so any other
+// value is a wrong offset, and unknown keeps the write to what tc can check
+// without it (a record that is exactly the write).
+static __always_inline __u8 bssl_nonce_len(__u64 ssl_ptr, __u32 ssl_to_s3,
+                                          __u32 s3_to_version) {
+  __u64 s3 = 0;
+  __u16 ver = 0;
+  if (!s3_to_version)
+    return 0xFF;
+  if (bpf_probe_read_user(&s3, 8, (void *)(ssl_ptr + ssl_to_s3)) < 0 || !s3)
+    return 0xFF;
+  if (bpf_probe_read_user(&ver, 2, (void *)(s3 + s3_to_version)) < 0)
+    return 0xFF;
+  if (ver == TLS_VERSION_1_3)
+    return 0;
+  if (ver == TLS_VERSION_1_2)
+    return 8;
+  return 0xFF;
+}
 
 // bssl_recover_h walks the BoringSSL chain SSL → s3 → aead_write_ctx → AES_KEY
 // and recomputes the GHASH subkey H = AES_encrypt(0), writing 16 bytes to
@@ -1156,7 +1260,8 @@ struct {
   __type(value, struct go_tls_offsets);
 } go_tls_offset_config SEC(".maps");
 
-// tc egress struct definitions (needed by ghash_work below and tc maps further down).
+// A connection as the tcp_sendmsg kprobe and tc see it (the ledger's
+// struct ledger_key adds the destination port).
 struct tc_dest_key {
   __u8  dst_ip[16]; // IPv4-mapped-IPv6 or native IPv6
   __u16 src_port;   // source port (network byte order) — unique per connection
@@ -1164,50 +1269,117 @@ struct tc_dest_key {
   __u64 cgroup_id;  // per-container isolation
 };
 
-struct tc_pending_val {
-  __u32 tgid;
-  __u64 ssl_ptr;
-  __u32 patch_count;
-  struct xor_patch patches[XOR_MAX_PATCHES];
-  __u8  active;
+// Per-CPU scratch of the tcp_sendmsg kprobe (bpf_kprobe_tcp_sendmsg,
+// socket_filter_refs, ledger_publish): what it builds from a write's
+// xor_pending entry before storing it. Its own, not tc's: tc can
+// interrupt the kprobe on the same CPU (see uprobe_chain).
+struct kprobe_stage_buf {
+  __u32 plaintext_len;      // xor_pending_val.plaintext_len: the write's length
+  __u32 _pad0;
+  __u64 write_created_at;   // xor_pending_val.created_at
+  __u32 ref_count;          // refs that may leave on the socket (socket_filter_refs)
+  __u8  memory_bio;         // xor_pending_val.memory_bio
   __u8  _pad[3];
-  __u32 plaintext_len;      // SSL_write data length (for TLS version detection)
-  __u32 write_seq;          // TCP write_seq at time of tcp_sendmsg — identifies the exact segment
-  __u64 created_at;         // bpf_ktime_get_ns() at tcp_sendmsg: expires unused (tc_entry_expired)
+  struct xor_ref refs[XOR_MAX_REFS]; // the write's references, then those kept
+  struct ledger_inbox inbox;         // the connection's ledger_inbox entry, as published
 };
 
-// Per-CPU scratch of the tcp_sendmsg kprobe (bpf_kprobe_tcp_sendmsg and
-// socket_filter_patches): the tc_pending entry it builds from xor_pending
-// before storing it. Its own, not ghash_work: tc can interrupt the kprobe on
-// the same CPU (see uprobe_stage).
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
   __uint(max_entries, 1);
   __type(key, __u32);
-  __type(value, struct tc_pending_val);
+  __type(value, struct kprobe_stage_buf);
 } kprobe_stage SEC(".maps");
 
+// The writes waiting for the tc ledger, per connection (ledger_types.h,
+// notes/ledger-design.md "Pending writes"): the tcp_sendmsg kprobe publishes
+// each write that has references, with the H it is encrypted under and its
+// write_seq anchor, in the next of the entry's slots (ledger_publish), and
+// tc adopts them in publication order. The kprobe is the only writer (a TLS
+// library serializes the writes of a connection); tc only reads. Keyed by
+// struct ledger_key; the socket's cookie in the value tells a new connection
+// behind the same key from the old one. An LRU: an entry evicted under
+// pressure takes its unadopted writes with it (they go out unpatched),
+// and the next publication starts a new epoch.
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 4096);
+  __type(key, struct ledger_key);
+  __type(value, struct ledger_inbox);
+} ledger_inbox SEC(".maps");
+
 // The GHASH engine's state for one H (helpers.h, "GHASH engine"): H's 4-bit
-// table and its powers H^(2^i), built once per H and cached per connection
-// in ghash_key_cache. 448 bytes.
+// table and its powers H^(2^i), built once per H and cached in
+// ghash_key_cache. 448 bytes.
 struct ghash_key_state {
   struct gf128 h;                   // the H it was built for
   struct gf128_table ht;            // H's 4-bit table
   struct gf128 pow[GHASH_POW_BITS]; // pow[i] = H^(2^i)
 };
 
-// tc_ghash_update's GHASH engine: what its bpf_loop callbacks work on.
+// The GHASH stage's job (PLAN.md, Contracts, "GHASH stage"): the tc ledger
+// fills it and tail-calls tc_ghash_stage, which writes the result and
+// tail-calls next_prog. A span is the part of one placeholder that one record
+// carries, its delta read from the secret store.
+#define TC_PROG_GHASH_STAGE 1 // tc_prog_array slot of tc_ghash_stage
+#define GHASH_JOB_MAX_SPANS 4 // a piece of at most each of a write's placeholders
+_Static_assert(GHASH_JOB_MAX_SPANS == XOR_MAX_REFS &&
+                   (GHASH_JOB_MAX_SPANS & (GHASH_JOB_MAX_SPANS - 1)) == 0,
+               "a record carries at most XOR_MAX_REFS spans");
+
+struct ghash_job_span {
+  struct secret_key key; // the placeholder's store entry (secret_chunks key)
+  __u32 gen;             // its generation, from the reference (0: refused)
+  __u32 delta_off;       // offset in the entry's delta of the span's first byte
+  __u32 len;             // bytes, at least 1
+  __u32 ct_off;          // offset of that byte in the record's ciphertext
+};
+
+#define GHASH_JOB_PENDING 0       // not run (the ledger's value before the call)
+#define GHASH_JOB_OK 1
+#define GHASH_JOB_REFUSED_RANGE 2 // bad nspans or ct_len, or a span empty or outside the ciphertext
+#define GHASH_JOB_REFUSED_GEN 3   // a span's gen is 0
+#define GHASH_JOB_REFUSED_CHUNK 4 // a chunk (key, gen, idx) of a span is missing
+#define GHASH_JOB_REFUSED_KEY 5   // h is zero: no connection's H (a tag delta of 0 would break the record)
+
+struct ghash_job {
+  __u8 h[16];          // in: H of the record's write (tls_conn_state.ghash_h form)
+  __u32 ct_len;        // in: the record's ciphertext bytes (TLS 1.2 nonce and tag excluded)
+  __u32 nspans;        // in: 1 .. GHASH_JOB_MAX_SPANS
+  __u32 next_prog;     // in: the tc_prog_array slot tc_ghash_stage tail-calls when done
+  __u32 status;        // in: GHASH_JOB_PENDING; out: GHASH_JOB_*
+  __u32 refused_span;  // out: the span refused, for a refusal
+  __u32 _pad;
+  __u8 tag_delta[16];  // out: XOR into the record's tag, if GHASH_JOB_OK (0 otherwise)
+  struct ghash_job_span spans[GHASH_JOB_MAX_SPANS];
+};
+_Static_assert(sizeof(struct ghash_job_span) == 24 && sizeof(struct ghash_job) == 152,
+               "ghash_job is the PLAN.md contract's layout");
+
+// The GHASH engine: the state of tc_ghash_stage and its bpf_loop callbacks,
+// in its own per-CPU map (ghash_engine_scratch).
 struct ghash_engine {
-  struct ghash_key_state key;   // the record's connection's H state
+  struct ghash_key_state key;   // H's
   struct gf128_table pow_table; // the table of a power of H (ghash_pow_iter)
   __u64 rem[16];                // the reduction table (gf128_rem4_init)
-  struct gf128 acc;             // the patch being hashed: Horner's accumulator
-  struct gf128 tag_delta;       // the record's: the XOR of its patches'
-  struct ghash_span span;       // the patch's blocks and exponent
-  __u32 sec_off;                // the patch's offset in the ciphertext
+  struct gf128 acc;             // the span being hashed: Horner's accumulator
+  struct gf128 tag_delta;       // the record's: the XOR of its spans'
+  struct ghash_span span;       // the span's blocks and exponent
+  __u32 sec_off;                // the span's offset in the record's ciphertext
   __u32 len;                    // and its length
-  __u32 patches;                // patches hashed into tag_delta
-  __u8 delta[SECRET_MAX_LEN];   // the patch's delta (ghash_span_source)
+  __u32 spans;                  // spans hashed into tag_delta
+  __u32 status;                 // GHASH_JOB_OK, or why the record is refused
+  __u32 refused_span;           // which span was, then
+  // The delta source (ghash_span_block): win is the span's delta window,
+  // byte d of the span at win[(win_off + d) & (GHASH_RING_LEN - 1)]
+  // (ghash_block_delta64), the ring of the two store chunks a block reads
+  // (win_off the span's offset in its entry's delta), ring[h] holding chunk
+  // index + 1 in half h, 0 none.
+  __u32 win_off;
+  __u32 _win_pad;
+  struct secret_chunk_key chunk_key; // the span's entry and generation (idx: scratch)
+  __u32 ring[2];
+  __u8 win[GHASH_RING_LEN];
   // The multiply in progress (ghash_mul_iter): mul_z = mul_x * the element
   // of table mul_tab (GHASH_TABLE_H or GHASH_TABLE_POW).
   struct gf128 mul_x;
@@ -1215,41 +1387,23 @@ struct ghash_engine {
   __u32 mul_tab;
 };
 
-// tc's per-CPU scratch (tc_egress_patch, tc_ghash_update and their bpf_loop
-// callbacks): the large structs and buffers that would otherwise exceed the
-// 512-byte BPF stack limit, and the GHASH engine's state. tc only: see
-// uprobe_stage.
-struct ghash_work {
-  // The matched tc_pending entry's patches (only patch_count and patches
-  // are used).
-  struct xor_pending_val staged_pending;
-  // The patched ciphertext of each staged patch, which tc_egress_patch reads
-  // and XORs, and tc_ghash_update writes with the recomputed tag.
-  __u8 ct_patched[XOR_MAX_PATCHES][SECRET_MAX_LEN];
-  __u8 old_tag[16];            // Original auth tag from TLS record
-  __u8 tag_delta[16];          // Accumulated tag correction
-  __u8 new_tag[16];            // Patched auth tag
-  // Metadata for GHASH tag recomputation (tc egress path):
-  __u32 ghash_ct_len;          // ciphertext length (excluding tag)
-  __u32 ghash_tgid;            // tgid for tls_conn_state lookup
-  __u64 ghash_ssl_ptr;         // ssl_ptr for tls_conn_state lookup
-  __u32 ghash_nonce_len;       // TLS explicit nonce length (8 for TLS 1.2, 0 for TLS 1.3)
-  __u32 ghash_payload_off;     // TCP payload offset within skb
-  __u8  ghash_active;          // 1 = GHASH update needed
-  __u8  _ghash_pad[3];
-  struct ghash_engine engine;  // tc_ghash_update's tag delta computation
-  // Connection key + record position for deferred tag patching (multi-segment records).
-  struct tc_dest_key ghash_conn_key;
-  __u32 ghash_pkt_seq;           // TCP seq of this segment
-  __u32 ghash_record_tcp_off;    // TLS record start offset within TCP payload (0 if first record)
-};
-
+// The GHASH engine's per-CPU state. tc only (see uprobe_chain): tc_ghash_stage
+// runs in softirq, which does not nest on a CPU.
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
   __uint(max_entries, 1);
   __type(key, __u32);
-  __type(value, struct ghash_work);
-} ghash_scratch SEC(".maps");
+  __type(value, struct ghash_engine);
+} ghash_engine_scratch SEC(".maps");
+
+// The GHASH stage's job, one per CPU (PLAN.md): written by the tc ledger
+// before its tail call to tc_ghash_stage, for one packet's chain. tc only.
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct ghash_job);
+} ghash_job SEC(".maps");
 
 // Per-CPU scratch for the tls_conn_state that bpf_kprobe_tcp_sendmsg builds
 // before committing it to the tls_conn_state map. Kept off the kprobe's
@@ -1262,20 +1416,20 @@ struct {
   __type(value, struct tls_conn_state);
 } conn_state_scratch SEC(".maps");
 
-// Per-connection GHASH key state, keyed like tls_conn_state: tc_ghash_update
-// builds a connection's H table and powers the first time it patches one of
-// its records (a table and ten squarings, about as much work as hashing a
-// 128-byte patch), and copies them from here after. An entry whose H is not
-// the connection's current one (a TLS 1.3 KeyUpdate, an ssl_ptr reused by a
-// new connection) is rebuilt. LRU like tls_conn_state, with as many entries:
-// 4096 of 464 bytes (key and value), about 2 MB preallocated; a miss only
-// costs the rebuild. Entries outlive their process until evicted, as
-// tls_conn_state's do: should the lifecycle sweep ever prune tls_conn_state
-// by tgid, it should prune this map with it. tc only.
+// The GHASH key state of every H in use, keyed by H itself: the engine
+// builds an H's table and powers the first time it hashes a record under it
+// (a table and ten squarings, about as much work as hashing a 128-byte
+// patch), and copies them from here after (ghash_load_key). Keyed by H, as
+// the state is a function of H alone: it can't be stale for a connection
+// whose H changed (a TLS 1.3 KeyUpdate, an ssl_ptr reused), and tc needs no
+// connection identity for it (the tc ledger keys connections by socket). An
+// H no longer used ages out. LRU, as many entries as tls_conn_state: 4096 of
+// 464 bytes (key and value), about 2 MB preallocated; a miss only costs the
+// rebuild. tc only.
 struct {
   __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __uint(max_entries, 4096);
-  __type(key, struct tls_conn_key);
+  __type(key, struct gf128);
   __type(value, struct ghash_key_state);
 } ghash_key_cache SEC(".maps");
 
@@ -1286,33 +1440,6 @@ struct {
 // encrypted real secret never exists in user-space memory.
 // =============================================================================
 
-// tc_pending map: keyed by (dst_ip, src_port, cgroup_id, tcp_seq).
-// Each TLS record gets a unique entry (tcp_seq prevents keep-alive overwrites).
-// LRU evicts stale entries from connections that closed without consuming.
-struct {
-  __uint(type, BPF_MAP_TYPE_LRU_HASH);
-  __uint(max_entries, 4096);
-  __type(key, struct tc_dest_key);
-  __type(value, struct tc_pending_val);
-} tc_pending SEC(".maps");
-
-// Deferred GHASH tag delta for TLS records that span multiple TCP segments.
-// When the ciphertext is patched in segment 1 but the auth tag is in a later
-// segment, the precomputed tag correction is stored here and applied when the
-// segment containing the tag arrives.
-struct tc_tag_val {
-  __u8  tag_delta[16];    // precomputed GHASH correction: new_tag = old_tag ^ delta
-  __u32 tag_tcp_seq;      // TCP seq number of the byte where the auth tag starts
-  __u32 _pad;
-  __u64 created_at;       // bpf_ktime_get_ns() when deferred: expires (tc_tag_action)
-};
-
-struct {
-  __uint(type, BPF_MAP_TYPE_LRU_HASH);
-  __uint(max_entries, 4096);
-  __type(key, struct tc_dest_key);
-  __type(value, struct tc_tag_val);
-} tc_tag_pending SEC(".maps");
 
 // =============================================================================
 // Address helpers
@@ -1442,84 +1569,346 @@ int tp_enter_close(struct trace_event_raw_sys_enter *ctx) {
 // the fallback at 88 preserves the pre-fix behavior for callers that
 // happen to be on 3.2+ but raced the userspace push.
 #define SSL_WBIO_OFFSET_FALLBACK 88
-// offsetof(bio_st, num). Confirmed identical on OpenSSL 3.0.13 and 3.5
-// via pahole + empirical SSL_set_bio + pointer-scan; the bio_st layout
-// hasn't been reshuffled across 3.x. If a future release does move
-// `num`, lift this into tls_offsets the same way ssl_to_wbio is now.
+// offsetof(bio_st, num) in OpenSSL. Confirmed identical on OpenSSL 3.0.13
+// and 3.5 via pahole + empirical SSL_set_bio + pointer-scan; the bio_st
+// layout hasn't been reshuffled across 3.x. BoringSSL's differs: its
+// offset comes in tls_offsets.bio_to_num (tools/boringssl-offsets).
 #define BIO_NUM_OFFSET  56
 
-// resolve_wbio_offset returns the SSL → wbio field offset for the
-// calling process's libssl, derived from the per-binary tls_offset_config
-// pushed by pushTLSOffsets. Falls back to the hardcoded 3.2+ value if
-// the map has no entry yet (race with userspace push) so existing 3.2+
-// workloads keep working even on the cold path.
-static __always_inline __u32 resolve_wbio_offset(void) {
+// resolve_bio_offsets returns the SSL → wbio field offset for the calling
+// process's TLS library, and sets *num_off to the BIO → num offset, from
+// the per-binary tls_offset_config pushed by pushTLSOffsets. Falls back to
+// OpenSSL 3.2+'s values if the map has no entry yet (race with userspace
+// push) so existing 3.2+ workloads keep working even on the cold path.
+static __always_inline __u32 resolve_bio_offsets(__u32 *num_off) {
   struct tls_binary_key bk = {};
   bk.cgroup_id = bpf_get_current_cgroup_id();
   struct task_struct *task = (struct task_struct *)bpf_get_current_task();
   bk.exe_inode = BPF_CORE_READ(task, mm, exe_file, f_inode, i_ino);
   struct tls_offsets *off = bpf_map_lookup_elem(&tls_offset_config, &bk);
-  if (off && off->ssl_to_wbio != 0) return off->ssl_to_wbio;
-  bk.exe_inode = 0;
-  off = bpf_map_lookup_elem(&tls_offset_config, &bk);
-  if (off && off->ssl_to_wbio != 0) return off->ssl_to_wbio;
-  return SSL_WBIO_OFFSET_FALLBACK;
+  if (!off || off->ssl_to_wbio == 0) {
+    bk.exe_inode = 0;
+    off = bpf_map_lookup_elem(&tls_offset_config, &bk);
+  }
+  *num_off = BIO_NUM_OFFSET;
+  if (!off || off->ssl_to_wbio == 0)
+    return SSL_WBIO_OFFSET_FALLBACK;
+  if (off->bio_to_num)
+    *num_off = off->bio_to_num;
+  return off->ssl_to_wbio;
 }
 
 // Read the socket fd directly from the SSL struct's write BIO.
-// Returns the fd, or 0 if the read fails.
+// Returns the fd, or 0 if the read fails or the BIO holds none (a memory
+// BIO).
 static __always_inline __u32 ssl_read_fd(__u64 ssl_ptr) {
   if (!ssl_ptr) return 0;
-  __u32 wbio_off = resolve_wbio_offset();
+  __u32 num_off = BIO_NUM_OFFSET;
+  __u32 wbio_off = resolve_bio_offsets(&num_off);
   __u64 wbio = 0;
   if (bpf_probe_read_user(&wbio, 8, (void *)(ssl_ptr + wbio_off)) < 0 || !wbio)
     return 0;
   __u32 fd = 0;
-  if (bpf_probe_read_user(&fd, 4, (void *)(wbio + BIO_NUM_OFFSET)) < 0)
+  if (bpf_probe_read_user(&fd, 4, (void *)(wbio + num_off)) < 0)
     return 0;
   return fd;
 }
 
+// =============================================================================
+// Whole-placeholder verification (spinningfactory/kloak#383)
+//
+// A placeholder is rewritten only when every one of its bytes in the write is
+// the stored shadow (secret_chunks), not just its 8-byte key: a key followed
+// by other bytes (text that starts like a placeholder, a framing header
+// inside one, a placeholder the app cut and joined again) would otherwise get
+// the delta XORed over bytes that are not the shadow, under a valid tag. The
+// comparison walks the stored entry one chunk per bpf_loop call, so the
+// verifier's cost does not depend on the secret's length.
+// =============================================================================
+
+#define VERIFY_OK 0
+#define VERIFY_MISMATCH 1  // a byte differs from the stored shadow
+#define VERIFY_NO_CHUNK 2  // a chunk of the generation is missing: never use another
+#define VERIFY_READ_FAIL 3 // the write's bytes could not be read (a page not present)
+#define VERIFY_BUSY 4      // another task verified on this CPU meanwhile (see owner)
+
+// One verification's parameters, walk and result, and the buffer a piece of
+// the write is compared in. In a map value, not in the bpf_loop ctx on the
+// caller's stack: before Linux 6.7 the verifier walks a callback once, with
+// the caller's stack as it was at the call, so a constant there hides the
+// callback's branches on it (and the caller's on what the callback wrote).
+//
+// Per CPU, used within one program run. That run can still be preempted (a
+// uprobe program runs migrate-disabled, not preempt-disabled), and another
+// task's uprobe can verify on this CPU meanwhile and overwrite all of it:
+// owner, written before anything else and checked after the walk, catches
+// that, and the verification fails (fail closed) rather than pass on another
+// task's bytes.
+struct verify_buf {
+  __u64 owner;                // bpf_get_current_pid_tgid() of the verifying program
+  __u64 ptr;                  // user address of the first byte to verify
+  struct secret_chunk_key ck; // the entry's key and generation; idx per chunk
+  __u32 pos;                  // entry offset of the next byte to verify
+  __u32 left;                 // bytes still to verify
+  __u32 src;                  // offset from ptr of the byte at pos
+  __u32 len;                  // the entry's length: its last byte is compared under its tail mask
+  __u32 result;               // VERIFY_*
+  __u8 pad_bits;              // the entry's secret_value.pad_bits
+  __u8 _pad[3];
+  // A copy of the stored chunk with the write's piece read over it: room for
+  // a SECRET_CHUNK_LEN-byte read at any offset in the chunk, for the verifier.
+  __u8 buf[2 * SECRET_CHUNK_LEN];
+};
+
+_Static_assert(offsetof(struct verify_buf, buf) % 8 == 0,
+               "verify_buf.buf is compared as words");
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct verify_buf);
+} verify_scratch SEC(".maps");
+
+// bpf_loop callback: verify the piece of the entry that the chunk holding
+// verify_buf.pos holds (ledger_chunk_span). The chunk's shadow is copied
+// into buf and the write's bytes read over it, at the same offset, so that
+// the bytes outside the piece compare equal and the whole chunk is compared
+// as words (store_chunk_differs); the entry's last byte gets its pad bits
+// filled first (placeholder_tail_fill).
+static int verify_piece(__u32 k, void *_unused) {
+  __u32 zero = 0;
+  struct verify_buf *v = bpf_map_lookup_elem(&verify_scratch, &zero);
+  if (!v || v->left == 0)
+    return 1;
+
+  __u32 idx = 0, off = 0;
+  __u32 n = ledger_chunk_span(v->pos, v->left, &idx, &off);
+  struct secret_chunk_key ck = v->ck;
+  ck.idx = idx;
+  struct secret_chunk *c = bpf_map_lookup_elem(&secret_chunks, &ck);
+  if (!c) {
+    v->result = VERIFY_NO_CHUNK;
+    return 1;
+  }
+  __builtin_memcpy(v->buf, c->shadow, SECRET_CHUNK_LEN);
+
+  // n is in [1, SECRET_CHUNK_LEN - off]: masked in 64 bits behind
+  // barrier_var, so that clang neither drops the masks nor checks one copy
+  // of a value and uses another (notes/ledger-design.md, verifier findings).
+  __u64 o = off;
+  __u64 m = (__u64)n - 1;
+  barrier_var(o);
+  barrier_var(m);
+  o &= SECRET_CHUNK_LEN - 1;
+  m &= SECRET_CHUNK_LEN - 1;
+  if (bpf_probe_read_user(v->buf + o, m + 1, (void *)(v->ptr + v->src)) < 0) {
+    v->result = VERIFY_READ_FAIL;
+    return 1;
+  }
+  if ((__u64)v->pos + n == v->len) {
+    __u64 t = o + m;
+    barrier_var(t);
+    t &= 2 * SECRET_CHUNK_LEN - 1;
+    v->buf[t] = placeholder_tail_fill(v->buf[t], v->pad_bits);
+  }
+  if (store_chunk_differs(v->buf, c->shadow)) {
+    v->result = VERIFY_MISMATCH;
+    return 1;
+  }
+  v->pos += n;
+  v->src += n;
+  v->left -= n;
+  return 0;
+}
+
+// placeholder_verify reports (VERIFY_*) whether the n bytes at user address
+// ptr are bytes [doff, doff + n) of the shadow of store entry (key, gen),
+// len bytes long, whose last byte is compared under pad_bits' tail mask.
+static __always_inline __u32 placeholder_verify(__u64 ptr,
+                                                const struct secret_key *key,
+                                                __u32 gen, __u32 len,
+                                                __u8 pad_bits, __u32 doff,
+                                                __u32 n) {
+  __u32 zero = 0;
+  __u64 me = bpf_get_current_pid_tgid();
+  struct verify_buf *v = bpf_map_lookup_elem(&verify_scratch, &zero);
+  if (!v)
+    return VERIFY_BUSY;
+  v->owner = me;
+  v->ptr = ptr;
+  __builtin_memcpy(&v->ck.key, key, sizeof(*key));
+  v->ck.gen = gen;
+  v->ck.idx = 0;
+  v->pos = doff;
+  v->left = n;
+  v->src = 0;
+  v->len = len;
+  v->pad_bits = pad_bits;
+  v->result = VERIFY_OK;
+
+  // One call per chunk the bytes span; a failed bpf_loop (more calls than
+  // it takes) leaves bytes unverified, which fails below.
+  __u64 pieces = n ? ((__u64)doff + n - 1) / SECRET_CHUNK_LEN - doff / SECRET_CHUNK_LEN + 1 : 0;
+  bpf_loop(pieces, verify_piece, NULL, 0);
+
+  v = bpf_map_lookup_elem(&verify_scratch, &zero);
+  if (!v || v->owner != me)
+    return VERIFY_BUSY;
+  if (v->result != VERIFY_OK)
+    return v->result;
+  return v->left == 0 ? VERIFY_OK : VERIFY_BUSY;
+}
+
 // -----------------------------------------------------------------------------
 // Prescan: bpf_loop callback that finds the placeholders in the SSL_write (or
-// Go Write) buffer, one MAX_DATA_SIZE-byte chunk per call. The chunks overlap
-// by SECRET_KEY_LEN-1 bytes and try each start position of the write exactly
-// once, so a placeholder straddling two chunks is found once
-// (prescan_scan_len in helpers.h). Match positions are stored as global byte
-// offsets (relative to the start of the write buffer).
+// Go Write) buffer. Each call is one step: a scan step reads MAX_DATA_SIZE
+// bytes at scan_resume and tries the start positions whose SECRET_KEY_LEN-
+// byte key lies in them (prescan_scan_len in helpers.h), up to the first
+// candidate confirmed in secret_map; the next step verifies that candidate.
+// Scan steps advance by CHUNK_STRIDE, or past a candidate (prescan_verify_cand),
+// so each start position is tried at most once and a placeholder straddling
+// two reads is found once. Positions are global byte offsets in the write.
 //
 // A candidate (kl::, or its HPACK Huffman prefix) takes one of the
-// XOR_MAX_MATCHES slots only once its key is confirmed in secret_map: a stray
-// kl:: in a body, or the Huffman prefix in binary data (1 position in 2^24),
-// would otherwise use up the slots and hide the placeholders after it. A
-// placeholder in secret_map that the writer's pod is not bound to still takes
-// a slot: bpf_xor_path checks the pod binding and reports the refusal.
+// XOR_MAX_MATCHES slots only once its key is confirmed in secret_map and its
+// bytes verified against the store (placeholder_verify): a stray kl:: in a
+// body, the Huffman prefix in binary data (1 position in 2^24), or a key
+// followed by other bytes would otherwise use up the slots and hide the
+// placeholders after it. A placeholder that verifies but that the writer's
+// pod is not bound to still takes a slot: bpf_xor_path checks the pod binding
+// and reports the refusal.
+//
+// The verification is a step of its own rather than a call in the scan loop,
+// whose 249 exits the verifier walks one by one: the scan only records the
+// candidate in the map value, and the loop's exits converge.
 // -----------------------------------------------------------------------------
+
+// Most candidates of a write confirmed in secret_map (each costs a
+// verification). Past them the prescan stops: an app that writes many copies
+// of a key with other bytes after them only delays its own writes.
+#define PRESCAN_MAX_CONFIRMED 16
+
+// The number of prescan steps a write of total_len bytes takes at most: a
+// scan step per chunk, and for each confirmed candidate a verify step and the
+// scan step it cut short.
+#define PRESCAN_STEPS(total_len) \
+  (prescan_num_chunks(total_len) + 2 * PRESCAN_MAX_CONFIRMED)
 
 struct prescan_ctx {
   __u64 user_data_ptr;
   __u32 total_len;
 };
 
-static int prescan_chunk(__u32 chunk_idx, void *ctx) {
+// prescan_verify_cand verifies the candidate the last scan step confirmed
+// (uprobe_chain.scan_cand) and, verified, gives it a slot. The scan resumes after
+// a candidate that does not verify, and after the end of one that does: a
+// key inside a verified placeholder (another secret's, in a shadow minted
+// before the generator avoided them), or straddling its end with the text
+// after it, would take a slot for bytes the first reference already patches,
+// and the references of a write must not overlap (struct ledger_slot). A key
+// inside a placeholder that does not verify is still tried.
+static __always_inline void prescan_verify_cand(struct prescan_ctx *pctx) {
+  struct uprobe_chain *ch = uprobe_chain_get(0);
+  if (!ch)
+    return;
+  __u32 pos = ch->scan_cand;
+  struct secret_key key;
+  __builtin_memcpy(&key, &ch->scan_key, sizeof(key));
+  ch->scan_resume = pos + 1;
+
+  struct secret_value *val = bpf_map_lookup_elem(&secret_map, &key);
+  if (!val || val->len == 0)
+    return; // removed since the scan step
+  __u32 len = val->len, gen = val->gen;
+  __u8 pad_bits = val->pad_bits;
+  if (gen == 0) {
+    dbg_inc(DBG_XOR_VERIFY_GEN0); // no chunks to verify (or patch) against
+    return;
+  }
+  // A placeholder cut off at the write's end (its key is in the write, the
+  // rest in the app's next write: a buffered writer flushing) gets a
+  // reference for the bytes it has, if they verify, and leaves what the
+  // next write must start with (xor_continuation, prescan_continue). Its
+  // bytes are never patched past the write's plaintext: that would be over
+  // its record's inner content type and tag, or another write's record.
+  // A placeholder cut inside its key is not found at all (its bytes in this
+  // write can't be told from text, and leave before the next write shows
+  // the rest): it goes out as it is.
+  // TODO(kloak#383): carry the last SECRET_KEY_LEN - 1 bytes of a write per
+  // connection, so that a key cut across two writes is found in the next.
+  // n = min(len, the bytes from pos to the write's end: >= SECRET_KEY_LEN,
+  // the scan step found the key there), without a branch: the verifier
+  // would walk the verification below once per side (2x the entry
+  // uprobes' cost).
+  __s64 d = (__s64)len - (__s64)(pctx->total_len - pos);
+  barrier_var(d);
+  __u32 n = (__u32)((__s64)len - (d & ~(d >> 63)));
+
+  __u32 r = placeholder_verify(pctx->user_data_ptr + pos, &key, gen, len,
+                               pad_bits, 0, n);
+  if (r != VERIFY_OK) {
+    dbg_inc(r == VERIFY_MISMATCH  ? DBG_XOR_VERIFY_MISMATCH :
+            r == VERIFY_NO_CHUNK  ? DBG_XOR_VERIFY_NO_CHUNK :
+            r == VERIFY_READ_FAIL ? DBG_XOR_SHADOW_READ_FAIL :
+                                    DBG_XOR_VERIFY_BUSY);
+    return;
+  }
+
+  ch = uprobe_chain_get(0);
+  if (!ch)
+    return;
+  __u32 idx = ch->xor_match_count;
+  if (idx >= XOR_MAX_MATCHES)
+    return;
+  struct xor_ref *ref = &ch->xor_matches[idx & (XOR_MAX_MATCHES - 1)];
+  __builtin_memcpy(&ref->key, &key, sizeof(key));
+  ref->gen = gen;
+  ref->write_off = pos;
+  ref->delta_off = 0;
+  ref->len = n;
+  ch->xor_match_count = idx + 1;
+  ch->scan_resume = pos + n;
+  dbg_inc(DBG_XOR_PRESCAN_MATCH);
+
+  if (n < len) {
+    struct tls_conn_key ck = {};
+    ck.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    ck.ssl_ptr = ch->ssl_ptr;
+    struct xor_cont_val cv = {};
+    __builtin_memcpy(&cv.key, &key, sizeof(key));
+    cv.gen = gen;
+    cv.len = len;
+    cv.next_off = n;
+    cv.pad_bits = pad_bits;
+    cv.created_at = ch->started_at;
+    bpf_map_update_elem(&xor_continuation, &ck, &cv, BPF_ANY);
+    dbg_inc(DBG_XOR_PLACEHOLDER_CUT);
+  }
+}
+
+static int prescan_step(__u32 step, void *ctx) {
   struct prescan_ctx *pctx = (struct prescan_ctx *)ctx;
+  struct uprobe_chain *ch = uprobe_chain_get(0);
+  if (!ch || ch->xor_match_count >= XOR_MAX_MATCHES)
+    return 1; // all slots taken: stop scanning
 
-  __u32 offset = chunk_idx * CHUNK_STRIDE;
-  if (offset >= pctx->total_len)
-    return 1; // stop
+  if (ch->scan_pending) {
+    ch->scan_pending = 0;
+    prescan_verify_cand(pctx);
+    return 0;
+  }
 
+  __u32 offset = ch->scan_resume;
   __u32 zero = 0;
   struct scratch_buf *sd = bpf_map_lookup_elem(&scratch, &zero);
   if (!sd)
     return 1;
-
-  if (sd->xor_match_count >= XOR_MAX_MATCHES)
-    return 1; // already found max matches
-
+  if ((__u64)offset + SECRET_KEY_LEN > pctx->total_len)
+    return 1; // no key fits in the rest of the write
   __u32 read_len = pctx->total_len - offset;
   if (read_len > MAX_DATA_SIZE)
     read_len = MAX_DATA_SIZE;
-
   bpf_probe_read_user(sd->data, read_len,
                       (void *)(pctx->user_data_ptr + offset));
 
@@ -1534,34 +1923,123 @@ static int prescan_chunk(__u32 chunk_idx, void *ctx) {
       dbg_inc(DBG_XOR_PRESCAN_UNCONFIRMED);
       continue;
     }
-
-    __u32 idx = sd->xor_match_count;
-    if (idx >= XOR_MAX_MATCHES)
-      return 1;
-    sd->xor_matches[idx & (XOR_MAX_MATCHES - 1)].pos = offset + i;
-    __builtin_memcpy(sd->xor_matches[idx & (XOR_MAX_MATCHES - 1)].key.prefix,
-                     &sd->data[i], SECRET_KEY_LEN);
-    sd->xor_match_count = idx + 1;
-    dbg_inc(DBG_XOR_PRESCAN_MATCH);
-    if (idx + 1 >= XOR_MAX_MATCHES)
-      return 1; // all slots taken: stop scanning
+    ch->scan_cand = offset + i;
+    __builtin_memcpy(ch->scan_key.prefix, &sd->data[i], SECRET_KEY_LEN);
+    ch->scan_pending = 1;
+    break;
   }
 
+  if (ch->scan_pending) {
+    if (ch->scan_confirmed >= PRESCAN_MAX_CONFIRMED) {
+      dbg_inc(DBG_XOR_PRESCAN_BUDGET);
+      return 1;
+    }
+    ch->scan_confirmed++;
+    return 0;
+  }
+  ch->scan_resume = offset + scan_len;
   return 0;
+}
+
+// prescan_continue takes the continuation the connection's previous write
+// left (a placeholder cut at its end, xor_continuation): the write must
+// start with the placeholder's next bytes, still those of the generation in
+// secret_map, to get the first reference (write_off 0, delta_off the bytes
+// already written). A write that ends inside them too leaves the rest to
+// the next one. Anything else ends the continuation, and what the app
+// writes goes out as it is: the scan starts at the write's first byte.
+//
+// Deliberately __noinline: its own stack frame, away from the entry
+// uprobes'.
+static __attribute__((noinline)) void prescan_continue(struct uprobe_chain *ch) {
+  __u32 total = ch->total_data_len;
+  if (total == 0)
+    return; // nothing written: the next write continues
+  struct tls_conn_key ck = {};
+  ck.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+  ck.ssl_ptr = ch->ssl_ptr;
+  struct xor_cont_val *cvp = bpf_map_lookup_elem(&xor_continuation, &ck);
+  if (!cvp)
+    return;
+  struct xor_cont_val cv = *cvp;
+  bpf_map_delete_elem(&xor_continuation, &ck);
+  __u64 ptr = ch->user_data_ptr;
+  __u64 started_at = ch->started_at;
+
+  if (tc_entry_expired(started_at, cv.created_at, XOR_CONT_TTL_NS)) {
+    dbg_inc(DBG_XOR_CONT_EXPIRED);
+    return;
+  }
+  struct secret_value *val = bpf_map_lookup_elem(&secret_map, &cv.key);
+  if (!val || val->gen != cv.gen || val->len != cv.len ||
+      cv.next_off == 0 || cv.next_off >= cv.len) {
+    dbg_inc(DBG_XOR_CONT_MISMATCH); // the entry changed since
+    return;
+  }
+  __u32 rest = cv.len - cv.next_off;
+  __u32 n = rest < total ? rest : total;
+  if (placeholder_verify(ptr, &cv.key, cv.gen, cv.len, cv.pad_bits,
+                         cv.next_off, n) != VERIFY_OK) {
+    dbg_inc(DBG_XOR_CONT_MISMATCH);
+    return;
+  }
+
+  ch = uprobe_chain_get(0);
+  if (!ch)
+    return;
+  struct xor_ref *ref = &ch->xor_matches[0];
+  __builtin_memcpy(&ref->key, &cv.key, sizeof(cv.key));
+  ref->gen = cv.gen;
+  ref->write_off = 0;
+  ref->delta_off = cv.next_off;
+  ref->len = n;
+  ch->xor_match_count = 1;
+  ch->scan_resume = n;
+  dbg_inc(DBG_XOR_CONT_MATCH);
+
+  if (n < rest) {
+    cv.next_off += n;
+    cv.created_at = started_at;
+    bpf_map_update_elem(&xor_continuation, &ck, &cv, BPF_ANY);
+  }
+}
+
+// prescan_start resets the prescan's state in the thread's chain and runs it
+// over the write at user_data_ptr, after the continuation of a placeholder
+// the connection's previous write cut (prescan_continue).
+static __always_inline void prescan_start(struct uprobe_chain *ch) {
+  ch->started_at = bpf_ktime_get_ns();
+  ch->xor_match_count = 0;
+  ch->xor_current_match = 0;
+  ch->scan_resume = 0;
+  ch->scan_cand = 0;
+  ch->scan_confirmed = 0;
+  ch->scan_pending = 0;
+  prescan_continue(ch);
+  ch = uprobe_chain_get(0);
+  if (!ch)
+    return;
+  struct prescan_ctx pctx = {
+      .user_data_ptr = ch->user_data_ptr,
+      .total_len = ch->total_data_len,
+  };
+  bpf_loop(PRESCAN_STEPS(pctx.total_len), prescan_step, &pctx, 0);
 }
 
 // =============================================================================
 // TLS 1.3 AES-GCM XOR-patch path
 //
 // When the connection uses AES-GCM, the entry uprobe does NOT write the real
-// secret to user memory. Instead it computes XOR deltas and stores them in
-// tc_pending. A tc egress program patches the ciphertext and recomputes the
-// GHASH auth tag entirely in kernel skb memory.
+// secret to user memory. It stages references to the secret store's deltas
+// in xor_pending, which the tcp_sendmsg kprobe publishes to the tc ledger
+// (ledger_inbox); tc patches the ciphertext and recomputes the GHASH auth tag
+// entirely in kernel skb memory.
 // =============================================================================
 
 // Tail-called XOR-path program (index 1 in prog_array).
-// Reads ssl_ptr from scratch_buf, checks for AES-GCM, computes the XOR delta,
-// and stores patches in tc_pending for the tc egress program.
+// Reads ssl_ptr from scratch_buf, checks for AES-GCM, verifies each
+// placeholder against the secret store, and stages its references in
+// xor_pending for the tcp_sendmsg kprobe.
 // Has its own verifier budget and 512-byte stack (separate from the entry uprobe).
 
 // =============================================================================
@@ -1668,12 +2146,11 @@ int bpf_uretprobe_evp_cipher_init(void *ctx) {
 
 SEC("uprobe/h_extract")
 int bpf_h_extract(void *ctx) {
-  __u32 zero = 0;
-  struct scratch_buf *sd = bpf_map_lookup_elem(&scratch, &zero);
-  if (!sd)
+  struct uprobe_chain *ch = uprobe_chain_get(0);
+  if (!ch)
     return 0;
 
-  __u64 ssl_ptr = sd->ssl_ptr;
+  __u64 ssl_ptr = ch->ssl_ptr;
   if (!ssl_ptr)
     return 0;
 
@@ -1792,37 +2269,34 @@ int bpf_h_extract(void *ctx) {
   // CACHE_HIT / LIVE_WALK already counted above per H source.
   dbg_inc(DBG_XOR_CONN_HIT);
 
-  sd = bpf_map_lookup_elem(&scratch, &zero);
-  if (!sd)
+  ch = uprobe_chain_get(0);
+  if (!ch)
     return 0;
-  sd->h_fresh = 1;
+  ch->h_fresh = 1;
   bpf_tail_call(ctx, &prog_array, 1);
   return 0;
 }
 
 SEC("uprobe/xor_path")
 int bpf_xor_path(void *ctx) {
-  __u32 zero = 0;
-  struct scratch_buf *sd = bpf_map_lookup_elem(&scratch, &zero);
-  if (!sd)
+  struct uprobe_chain *ch = uprobe_chain_get(0);
+  if (!ch)
     return 0;
 
-  __u32 mi = sd->xor_current_match;
-  if (mi >= sd->xor_match_count || mi >= XOR_MAX_MATCHES)
+  __u32 mi = ch->xor_current_match;
+  if (mi >= ch->xor_match_count || mi >= XOR_MAX_MATCHES)
     return 0; // No matches to process — bail without touching a stale staged entry.
 
   // Initialize the staged xor_pending entry on first invocation.
   if (mi == 0) {
-    struct uprobe_stage_buf *si = bpf_map_lookup_elem(&uprobe_stage, &zero);
-    if (!si) return 0;
-    __builtin_memset(&si->pending, 0, sizeof(si->pending));
-    si->pending.ssl_ptr = sd->ssl_ptr;
-    si->pending.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
-    si->pending.active = 1;
-    si->pending.chain_type = sd->chain_type;
-    si->pending.plaintext_len = sd->total_data_len;
-    si->pending.memory_bio = sd->memory_bio;
-    si->pending.created_at = bpf_ktime_get_ns();
+    __builtin_memset(&ch->pending, 0, sizeof(ch->pending));
+    ch->pending.ssl_ptr = ch->ssl_ptr;
+    ch->pending.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    ch->pending.active = 1;
+    ch->pending.chain_type = ch->chain_type;
+    ch->pending.plaintext_len = ch->total_data_len;
+    ch->pending.memory_bio = ch->memory_bio;
+    ch->pending.created_at = ch->started_at;
 
     // For OpenSSL/BoringSSL, if h_extract just populated tls_conn_state
     // (libcrypto-hook path), carry H through xor_pending so the kprobe
@@ -1831,111 +2305,54 @@ int bpf_xor_path(void *ctx) {
     // may belong to an earlier connection, whose SSL object this one reuses
     // (same ssl_ptr, another key). Go's H derivation is shaped differently
     // and stays in the kprobe.
-    if (sd->chain_type != CHAIN_GO_TLS && sd->h_fresh) {
+    if (ch->chain_type != CHAIN_GO_TLS && ch->h_fresh) {
       struct tls_conn_key ck = {};
-      ck.tgid = si->pending.tgid;
-      ck.ssl_ptr = sd->ssl_ptr;
+      ck.tgid = ch->pending.tgid;
+      ck.ssl_ptr = ch->ssl_ptr;
       struct tls_conn_state *conn = bpf_map_lookup_elem(&tls_conn_state, &ck);
       if (conn && conn->cipher_type == KLOAK_CIPHER_AES_GCM) {
-        __builtin_memcpy(si->pending.ghash_h, conn->ghash_h, 16);
-        si->pending.cipher_type = conn->cipher_type;
-        si->pending.nonce_len = conn->nonce_len;
-        si->pending.h_valid = 1;
+        __builtin_memcpy(ch->pending.ghash_h, conn->ghash_h, 16);
+        ch->pending.cipher_type = conn->cipher_type;
+        ch->pending.nonce_len = conn->nonce_len;
+        ch->pending.h_valid = 1;
       }
     }
   }
 
   dbg_inc(DBG_XOR_PATH_ENTERED);
 
-  // Read the current match position + key. Use fixed index via bitmask for verifier.
-  __u32 local_i = sd->xor_matches[mi & (XOR_MAX_MATCHES - 1)].pos;
-  struct secret_key key;
-  __builtin_memcpy(&key,
-    &sd->xor_matches[mi & (XOR_MAX_MATCHES - 1)].key, sizeof(key));
+  // The current match: a placeholder the prescan verified against the
+  // store (prescan_verify_cand). Fixed index via bitmask for the verifier.
+  struct xor_ref ref;
+  __builtin_memcpy(&ref, &ch->xor_matches[mi & (XOR_MAX_MATCHES - 1)], sizeof(ref));
 
   // The host, IP and port restrictions are checked on the socket the record
-  // leaves on, at tcp_sendmsg (socket_filter_patches).
-  struct secret_value *val = bpf_map_lookup_elem(&secret_map, &key);
-  if (!val || val->len == 0 || val->len > SECRET_MAX_LEN)
-    goto next; // Skip this match.
-
-  __u32 val_len = val->len;
-
-  // The placeholder must lie in the write. One cut off at its end (the
-  // prescan found its key, the rest is in the app's next write) would be
-  // patched past the write's plaintext: over its record's inner content type
-  // and tag, or into another write's record. It goes out as it is.
-  // TODO(kloak#383): continuation across writes (phase 3).
-  if ((__u64)local_i + val_len > sd->total_data_len) {
-    dbg_inc(DBG_XOR_PLACEHOLDER_CUT);
+  // leaves on, at tcp_sendmsg (socket_filter_refs). An entry removed
+  // since the prescan is not rewritten.
+  if (!bpf_map_lookup_elem(&secret_map, &ref.key))
     goto next;
-  }
 
   // Pod binding last, so a violation is reported only when it is the sole
-  // reason this placeholder is not rewritten. sd, st and val are re-looked-up
-  // below, so the helper's map accesses don't matter here.
-  if (!secret_binding_allows(&key))
+  // reason this placeholder is not rewritten.
+  if (!secret_binding_allows(&ref.key))
     goto next;
 
   dbg_inc(DBG_XOR_SECRET_FOUND);
 
-  // Compute XOR delta: shadow bytes ^ real bytes, minus the bits after an
-  // HPACK-Huffman placeholder (patch_delta).
-  __u32 delta_len = clamp_write_len(val_len);
-
-  struct uprobe_stage_buf *st = bpf_map_lookup_elem(&uprobe_stage, &zero);
-  if (!st) return 0;
-  sd = bpf_map_lookup_elem(&scratch, &zero);
-  if (!sd) return 0;
-
-  // Read the placeholder's delta_len wire bytes directly from user memory:
-  // the prescan's chunk may hold only its start. Nothing past them: they
-  // need not be the write's, nor mapped.
-  //
-  // The rest of the buffer is zeroed first, and real is zero past its length
-  // (sync copies only the secret), so the delta is zero past the placeholder.
-  // Those bytes are never applied (tc stores back only the patch's length,
-  // and the GHASH delta masks the rest: ghash_block_delta), but they would
-  // otherwise carry the previous placeholder's delta, or the app's bytes
-  // after this one, into xor_pending and tc_pending.
-  //
-  // A read can fail though the prescan read the placeholder's start: its
-  // end may be on a page that is not present, which this program cannot
-  // fault in. On failure the helper zeroes the buffer, and the delta would
-  // be real itself: the peer would get shadow XOR real in its place. The
-  // placeholder is skipped instead, and goes out as it is.
-  __builtin_memset(st->delta, 0, SECRET_MAX_LEN);
-  if (bpf_probe_read_user(st->delta, delta_len,
-                          (void *)(sd->user_data_ptr + local_i)) < 0) {
-    dbg_inc(DBG_XOR_SHADOW_READ_FAIL);
+  ch = uprobe_chain_get(0);
+  if (!ch) return 0;
+  __u32 rc = ch->pending.ref_count;
+  if (rc >= XOR_MAX_REFS)
     goto next;
-  }
-
-  val = bpf_map_lookup_elem(&secret_map, &key);
-  if (!val) goto next;
-  patch_delta(st->delta, val->real_secret, delta_len, val->pad_bits);
-
-  // Store the patch in the staged xor_pending entry.
-  st = bpf_map_lookup_elem(&uprobe_stage, &zero);
-  if (!st) return 0;
-
-  __u32 pi = st->pending.patch_count;
-  if (pi < XOR_MAX_PATCHES) {
-    st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].secret_offset = local_i;
-    st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].secret_len = val_len;
-    __builtin_memcpy(st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].xor_delta,
-                     st->delta, SECRET_MAX_LEN);
-    __builtin_memcpy(&st->pending.patches[pi & (XOR_MAX_PATCHES - 1)].key,
-                     &key, sizeof(key));
-    st->pending.patch_count = pi + 1;
-  }
+  __builtin_memcpy(&ch->pending.refs[rc & (XOR_MAX_REFS - 1)], &ref, sizeof(ref));
+  ch->pending.ref_count = rc + 1;
 
 next:
   // Increment current match and tail-call back to process the next one.
-  sd = bpf_map_lookup_elem(&scratch, &zero);
-  if (!sd) return 0;
-  sd->xor_current_match = mi + 1;
-  if (mi + 1 < sd->xor_match_count && mi + 1 < XOR_MAX_MATCHES) {
+  ch = uprobe_chain_get(0);
+  if (!ch) return 0;
+  ch->xor_current_match = mi + 1;
+  if (mi + 1 < ch->xor_match_count && mi + 1 < XOR_MAX_MATCHES) {
     bpf_tail_call(ctx, &prog_array, 1); // Tail-call back to xor_path.
   }
 
@@ -1944,54 +2361,82 @@ next:
   // the socket write happens on a different thread (e.g., Node.js/libuv).
   __u32 store_tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
 
-  struct uprobe_stage_buf *sf = bpf_map_lookup_elem(&uprobe_stage, &zero);
-  if (!sf || sf->pending.patch_count == 0)
+  ch = uprobe_chain_get(0);
+  if (!ch || ch->pending.ref_count == 0)
     return 0;
 
   // ssl_ptr, tgid, active already set during mi=0 initialization.
-  bpf_map_update_elem(&xor_pending, &store_tgid, &sf->pending, BPF_ANY);
-  // bpf_printk("kloak [1-UPROBE] pid=%u patches=%u", (__u32)pid_tgid, sf->pending.patch_count);
+  bpf_map_update_elem(&xor_pending, &store_tgid, &ch->pending, BPF_ANY);
 
   dbg_inc(DBG_XOR_DELTA_DONE);
   return 0;
 }
 
 // =============================================================================
-// GHASH engine: tc_ghash_update's tag delta (helpers.h, "GHASH engine").
+// GHASH engine: a record's tag delta (helpers.h, "GHASH engine"), for
+// tc_ghash_stage (the tc ledger's jobs).
 //
-// A record's tag delta is the XOR of its patches'. Per patch, a bpf_loop over
+// A record's tag delta is the XOR of its spans'. Per span, a bpf_loop over
 // the blocks it changes (ghash_horner_iter: one table multiply each), then
 // one over the bits of the exponent of H that the blocks after it add
 // (ghash_pow_iter: one multiply per set bit). The verifier walks each
-// callback once whatever the patch length, so its cost does not grow with
+// callback once whatever the span length, so its cost does not grow with
 // it; the runtime is one multiply per block plus at most GHASH_POW_BITS per
-// patch. Each multiply is two iterations of ghash_mul_iter, 16 table steps
-// each. tc_ghash_update takes the connection's H table and powers from
-// ghash_key_cache, or builds them once per H (ghash_square_iter).
+// span. Each multiply is two iterations of ghash_mul_iter, 16 table steps
+// each. ghash_load_key takes H's table and powers from ghash_key_cache, or
+// builds them once per H (ghash_square_iter).
 //
-// The state is in ghash_scratch (struct ghash_engine), looked up again in
-// every callback.
+// The state is in ghash_engine_scratch (struct ghash_engine), looked up
+// again in every callback.
 // =============================================================================
 
-// The delta source: where the engine reads what a patch changes the
-// ciphertext by. ghash_span_source loads patch p's delta into the engine (its
-// inline xor_delta, which holds all of it), and ghash_span_block reads block
-// b's bytes from there. The engine reads deltas only through these two.
-// TODO(kloak#383): phase 1 references the secret store instead of carrying
-// the delta: ghash_span_source records the patch's (key, gen, delta offset),
-// and ghash_span_block reads secret_chunks through a ring of two chunks in
-// the engine (ghash_block_delta64 with win_mask 511), loading the next chunk
-// when a block reaches it.
-static __always_inline void ghash_span_source(struct ghash_work *w, __u32 p) {
-  __builtin_memcpy(w->engine.delta,
-                   w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].xor_delta,
-                   SECRET_MAX_LEN);
+// The delta source: the engine reads a span's delta only through
+// ghash_span_block, from the window e->win, which ghash_span_store fills:
+// the span's bytes of its secret store entry, read through a ring of the two
+// chunks a block reads (ghash_block_chunks), each loaded when a block first
+// needs it. A missing chunk refuses the
+//   record (GHASH_JOB_REFUSED_CHUNK): a generation's chunks are whole or
+//   gone, and never mixed with another's (PLAN.md, secret store).
+static __always_inline void ghash_span_store(struct ghash_engine *e,
+                                             const struct ghash_job_span *s) {
+  e->win_off = s->delta_off;
+  e->chunk_key.key = s->key;
+  e->chunk_key.gen = s->gen;
+  e->chunk_key.idx = 0;
+  e->ring[0] = 0;
+  e->ring[1] = 0;
 }
 
-static __always_inline void ghash_span_block(const struct ghash_work *w,
-                                             __u32 b, struct gf128 *out) {
-  ghash_block_delta64(w->engine.delta, SECRET_MAX_LEN - 1, b,
-                      w->engine.sec_off, w->engine.len, out);
+// ghash_ring_ensure loads chunk c of the span's entry into its half of the
+// ring (c & 1), unless that half holds it already. Returns 0 when the store
+// has no such chunk. The half is widened to 64 bits once, as the callback
+// indexes are (ghash_square_iter).
+static __always_inline int ghash_ring_ensure(struct ghash_engine *e, __u32 c) {
+  __u64 half = c & 1;
+  barrier_var(half);
+  if (e->ring[half] == c + 1)
+    return 1;
+  struct secret_chunk_key k = e->chunk_key;
+  k.idx = c;
+  struct secret_chunk *ch = bpf_map_lookup_elem(&secret_chunks, &k);
+  if (!ch)
+    return 0;
+  __builtin_memcpy(e->win + half * SECRET_CHUNK_LEN, ch->delta, SECRET_CHUNK_LEN);
+  e->ring[half] = c + 1;
+  return 1;
+}
+
+// ghash_span_block writes to out what block b of the record changes by
+// under the span. Returns 0 when a store chunk it needs is missing.
+static __always_inline int ghash_span_block(struct ghash_engine *e, __u32 b,
+                                            struct gf128 *out) {
+  __u32 lo, hi;
+  if (ghash_block_chunks(e->sec_off, e->len, e->win_off, b, &lo, &hi) &&
+      (!ghash_ring_ensure(e, lo) || !ghash_ring_ensure(e, hi)))
+    return 0;
+  ghash_block_delta64(e->win, GHASH_RING_LEN - 1, e->win_off, b, e->sec_off,
+                      e->len, out);
+  return 1;
 }
 
 // The tables a multiply reads (ghash_engine.mul_tab).
@@ -2001,36 +2446,35 @@ static __always_inline void ghash_span_block(const struct ghash_work *w,
 // bpf_loop callback: half of the table multiply in progress, the 16 nibbles
 // of word i (lo, then hi) of mul_x (gf128_table_mul). Two iterations of 16
 // unrolled steps rather than one of 32: the verifier walks the callback once
-// per call site, and half the code per multiply halved tc_ghash_update's
+// per call site, and half the code per multiply halved the tag computation's
 // verifier cost on Linux 7.2 (29807 -> 15027 instructions), for 15% and 10%
 // more on 6.1 and 6.6 (7760 -> 8907, 7154 -> 7869) and 5-12% more run time.
 static int ghash_mul_iter(__u32 i, void *_unused) {
   __u32 zero = 0;
-  struct ghash_work *w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
     return 1;
-  __u64 word = i == 0 ? w->engine.mul_x.lo : w->engine.mul_x.hi;
-  if (w->engine.mul_tab == GHASH_TABLE_POW)
-    gf128_table_mul_word(&w->engine.mul_z, word, &w->engine.pow_table, w->engine.rem);
+  __u64 word = i == 0 ? e->mul_x.lo : e->mul_x.hi;
+  if (e->mul_tab == GHASH_TABLE_POW)
+    gf128_table_mul_word(&e->mul_z, word, &e->pow_table, e->rem);
   else
-    gf128_table_mul_word(&w->engine.mul_z, word, &w->engine.key.ht, w->engine.rem);
+    gf128_table_mul_word(&e->mul_z, word, &e->key.ht, e->rem);
   return 0;
 }
 
 // ghash_mul sets up mul_z = x * table tab's element, runs it, and returns the
-// scratch again (the bpf_loop invalidates w), or NULL. The product is in
-// mul_z.
-static __always_inline struct ghash_work *ghash_mul(struct ghash_work *w,
-                                                    __u64 xhi, __u64 xlo,
-                                                    __u32 tab) {
+// engine again, or NULL. The product is in mul_z.
+static __always_inline struct ghash_engine *ghash_mul(struct ghash_engine *e,
+                                                      __u64 xhi, __u64 xlo,
+                                                      __u32 tab) {
   __u32 zero = 0;
-  w->engine.mul_x.hi = xhi;
-  w->engine.mul_x.lo = xlo;
-  w->engine.mul_z.hi = 0;
-  w->engine.mul_z.lo = 0;
-  w->engine.mul_tab = tab;
+  e->mul_x.hi = xhi;
+  e->mul_x.lo = xlo;
+  e->mul_z.hi = 0;
+  e->mul_z.lo = 0;
+  e->mul_tab = tab;
   bpf_loop(2, ghash_mul_iter, NULL, 0);
-  return bpf_map_lookup_elem(&ghash_scratch, &zero);
+  return bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
 }
 
 // bpf_loop callback: pow[i + 1] = pow[i]^2, for the H state being built.
@@ -2045,34 +2489,72 @@ static int ghash_square_iter(__u32 idx, void *_unused) {
   if (i >= GHASH_POW_BITS - 1)
     return 1;
   __u32 zero = 0;
-  struct ghash_work *w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
     return 1;
-  gf128_table_init(&w->engine.pow_table, &w->engine.key.pow[i]);
-  w = ghash_mul(w, w->engine.key.pow[i].hi, w->engine.key.pow[i].lo, GHASH_TABLE_POW);
-  if (!w)
+  gf128_table_init(&e->pow_table, &e->key.pow[i]);
+  e = ghash_mul(e, e->key.pow[i].hi, e->key.pow[i].lo, GHASH_TABLE_POW);
+  if (!e)
     return 1;
-  w->engine.key.pow[i + 1] = w->engine.mul_z;
+  e->key.pow[i + 1] = e->mul_z;
   return 0;
 }
 
-// bpf_loop callback: block span.first + i of the patch being hashed, one
-// Horner step: acc = (acc ^ D) * H.
+// ghash_load_key puts the H state of h in the engine: the cached one, or
+// built and cached. It also sets up the reduction table. Returns the engine
+// again, or NULL.
+static __always_inline struct ghash_engine *ghash_load_key(struct ghash_engine *e,
+                                                           const struct gf128 *h) {
+  __u32 zero = 0;
+  struct gf128 hk = *h;
+  gf128_rem4_init(e->rem);
+  int cached = 0;
+  struct ghash_key_state *ks = bpf_map_lookup_elem(&ghash_key_cache, &hk);
+  if (ks && ks->h.hi == hk.hi && ks->h.lo == hk.lo) {
+    __builtin_memcpy(&e->key, ks, sizeof(e->key));
+    // Another CPU adding a key may recycle this LRU element meanwhile: the
+    // H is checked again after the copy, which catches a recycle that wrote
+    // the element's H before then. One that races the copy byte for byte is
+    // not excluded; its torn table gives a wrong tag, which the peer
+    // rejects: the connection fails, it does not carry wrong data. The
+    // compiler barrier keeps the re-check a reload after the copy.
+    asm volatile("" ::: "memory");
+    cached = ks->h.hi == hk.hi && ks->h.lo == hk.lo;
+  }
+  if (cached)
+    return e;
+  e->key.h = hk;
+  gf128_table_init(&e->key.ht, &hk);
+  e->key.pow[0] = hk;
+  bpf_loop(GHASH_POW_BITS - 1, ghash_square_iter, NULL, 0);
+  e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
+    return NULL;
+  bpf_map_update_elem(&ghash_key_cache, &hk, &e->key, BPF_ANY);
+  return e;
+}
+
+// bpf_loop callback: block span.first + i of the span being hashed, one
+// Horner step: acc = (acc ^ D) * H. Stops, the record refused, when the
+// block's store chunk is missing.
 static int ghash_horner_iter(__u32 i, void *_unused) {
   __u32 zero = 0;
-  struct ghash_work *w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
     return 1;
   struct gf128 d;
-  ghash_span_block(w, w->engine.span.first + i, &d);
-  w = ghash_mul(w, w->engine.acc.hi ^ d.hi, w->engine.acc.lo ^ d.lo, GHASH_TABLE_H);
-  if (!w)
+  if (!ghash_span_block(e, e->span.first + i, &d)) {
+    e->status = GHASH_JOB_REFUSED_CHUNK;
     return 1;
-  w->engine.acc = w->engine.mul_z;
+  }
+  e = ghash_mul(e, e->acc.hi ^ d.hi, e->acc.lo ^ d.lo, GHASH_TABLE_H);
+  if (!e)
+    return 1;
+  e->acc = e->mul_z;
   return 0;
 }
 
-// bpf_loop callback: bit `bit` of the patch's exponent: acc = acc * H^(2^bit)
+// bpf_loop callback: bit `bit` of the span's exponent: acc = acc * H^(2^bit)
 // when it is set (the table of H^(2^bit) is built for it). Stops after the
 // exponent's top bit. The index is widened as in ghash_square_iter.
 static int ghash_pow_iter(__u32 idx, void *_unused) {
@@ -2081,56 +2563,69 @@ static int ghash_pow_iter(__u32 idx, void *_unused) {
   if (bit >= GHASH_POW_BITS)
     return 1;
   __u32 zero = 0;
-  struct ghash_work *w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
     return 1;
-  __u32 exp = w->engine.span.exp;
+  __u32 exp = e->span.exp;
   if ((exp >> bit) & 1) {
-    gf128_table_init(&w->engine.pow_table, &w->engine.key.pow[bit]);
-    w = ghash_mul(w, w->engine.acc.hi, w->engine.acc.lo, GHASH_TABLE_POW);
-    if (!w)
+    gf128_table_init(&e->pow_table, &e->key.pow[bit]);
+    e = ghash_mul(e, e->acc.hi, e->acc.lo, GHASH_TABLE_POW);
+    if (!e)
       return 1;
-    w->engine.acc = w->engine.mul_z;
+    e->acc = e->mul_z;
   }
   return (exp >> bit) <= 1;
 }
 
-// bpf_loop callback: patch p's tag delta, XORed into the record's.
-static int ghash_patch_iter(__u32 p, void *_unused) {
+// ghash_hash_span XORs the tag delta of the span set up in the engine
+// (span, sec_off, len, delta source) into tag_delta. Returns the engine
+// again, or NULL; e->status says whether the span was refused.
+static __always_inline struct ghash_engine *ghash_hash_span(struct ghash_engine *e) {
   __u32 zero = 0;
-  struct ghash_work *w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
-    return 1;
-
-  // Skip patches that tc_egress_patch could not stage (secret_len zeroed).
-  __u32 raw_len = w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].secret_len;
-  if (raw_len == 0)
-    return 0;
-  __u32 sec_off = w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].secret_offset;
-  // TODO(kloak#383): the clamp goes with the inline delta (phase 1): the
-  // engine itself takes any span inside the record.
-  __u32 sec_len = clamp_write_len(raw_len);
-  if (!ghash_span_plan(sec_off, sec_len, w->ghash_ct_len, &w->engine.span)) {
-    // Not inside the record's ciphertext: its tag delta can't be computed,
-    // so it is not written either (tc_ghash_update skips zeroed patches).
-    w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].secret_len = 0;
-    return 0;
-  }
-  w->engine.sec_off = sec_off;
-  w->engine.len = sec_len;
-  ghash_span_source(w, p);
-  w->engine.acc.hi = 0;
-  w->engine.acc.lo = 0;
-
-  bpf_loop(w->engine.span.count, ghash_horner_iter, NULL, 0);
+  e->acc.hi = 0;
+  e->acc.lo = 0;
+  bpf_loop(e->span.count, ghash_horner_iter, NULL, 0);
+  e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e || e->status != GHASH_JOB_OK)
+    return e;
   bpf_loop(GHASH_POW_BITS, ghash_pow_iter, NULL, 0);
+  e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
+    return NULL;
+  e->tag_delta.hi ^= e->acc.hi;
+  e->tag_delta.lo ^= e->acc.lo;
+  e->spans++;
+  return e;
+}
 
-  w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
+// bpf_loop callback: tc_ghash_stage's span p, hashed into the record's tag
+// delta. Stops at the first span refused, recording why in the engine.
+static int ghash_job_span_iter(__u32 p, void *_unused) {
+  __u32 zero = 0;
+  struct ghash_job *job = bpf_map_lookup_elem(&ghash_job, &zero);
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!job || !e || e->status != GHASH_JOB_OK)
     return 1;
-  w->engine.tag_delta.hi ^= w->engine.acc.hi;
-  w->engine.tag_delta.lo ^= w->engine.acc.lo;
-  w->engine.patches++;
+  const struct ghash_job_span *s = &job->spans[p & (GHASH_JOB_MAX_SPANS - 1)];
+  __u32 status = GHASH_JOB_OK;
+  if (s->gen == 0)
+    status = GHASH_JOB_REFUSED_GEN;
+  else if (!ghash_span_plan(s->ct_off, s->len, job->ct_len, &e->span))
+    status = GHASH_JOB_REFUSED_RANGE;
+  if (status == GHASH_JOB_OK) {
+    e->sec_off = s->ct_off;
+    e->len = s->len;
+    ghash_span_store(e, s);
+    e = ghash_hash_span(e);
+    if (!e)
+      return 1;
+    status = e->status;
+  }
+  if (status != GHASH_JOB_OK) {
+    e->status = status;
+    e->refused_span = p;
+    return 1;
+  }
   return 0;
 }
 
@@ -2354,24 +2849,22 @@ static __always_inline void sock_dst_addr(struct sock *sk, __u8 *out) {
   ipv4_to_mapped(out, (const __u8 *)&daddr);
 }
 
-// socket_filter_patches drops, from kprobe_stage, the patches
-// whose secret may not leave on `sk`, the socket the patched record will
-// leave on:
+// socket_filter_refs drops, from kprobe_stage, the references whose secret
+// may not leave on `sk`, the socket the write's records will leave on:
 //   - a secret restricted to a hostname that is not the socket's SNI;
 //   - a secret whose host, IP or port restriction the socket does not meet:
 //     the host of the fake IP it connected to (vip_sock_host), and the
 //     address and port it connected to (vip_sock_dst, else its own
 //     destination, sock_dst_addr). bpf_xor_path leaves these restrictions
 //     to this check.
-// Refused patches are removed, not zeroed: patch_count stays exact, and tc
-// would refuse a secret_len 0 patch itself (tc_patch_fits) and count it as
-// out of its record (tc_patch_out_of_record), a refusal that is not one.
-// Returns the number of patches kept.
+// Each reference is checked on its own: the write's others still go. Refused
+// references are removed, not zeroed (ledger_slot.n_refs counts the ones
+// there are). Returns the number of references kept.
 //
 // Deliberately __noinline: its own stack frame, away from the bridge
 // kprobe's, which is close to the 512-byte limit.
-static __attribute__((noinline)) __u32 socket_filter_patches(__u64 sk_key,
-                                                            __u8 memory_bio) {
+static __attribute__((noinline)) __u32 socket_filter_refs(__u64 sk_key,
+                                                         __u8 memory_bio) {
   __u32 zero = 0;
   __u32 *mode = bpf_map_lookup_elem(&sni_check_mode, &zero);
   __u8 audit = mode && *mode == SNI_CHECK_AUDIT;
@@ -2388,23 +2881,22 @@ static __attribute__((noinline)) __u32 socket_filter_patches(__u64 sk_key,
     dport = dst->port;
   }
 
-  struct tc_pending_val *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
+  struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
   if (!st)
     return 0;
-  __u32 pc = st->patch_count;
-  if (pc > XOR_MAX_PATCHES)
-    pc = XOR_MAX_PATCHES;
+  __u32 rc = st->ref_count;
+  if (rc > XOR_MAX_REFS)
+    rc = XOR_MAX_REFS;
 
   __u32 kept = 0;
-  for (__u32 p = 0; p < XOR_MAX_PATCHES; p++) {
-    if (p >= pc)
+  for (__u32 r = 0; r < XOR_MAX_REFS; r++) {
+    if (r >= rc)
       break;
     st = bpf_map_lookup_elem(&kprobe_stage, &zero);
     if (!st)
       return 0;
     struct secret_key key;
-    __builtin_memcpy(&key, &st->patches[p & (XOR_MAX_PATCHES - 1)].key,
-                     sizeof(key));
+    __builtin_memcpy(&key, &st->refs[r & (XOR_MAX_REFS - 1)].key, sizeof(key));
 
     int keep = 1;
     struct secret_value *val = bpf_map_lookup_elem(&secret_map, &key);
@@ -2424,14 +2916,14 @@ static __attribute__((noinline)) __u32 socket_filter_patches(__u64 sk_key,
       }
     }
     if (keep && val && val->host_len > 0 && val->host_len < MAX_HOST_LEN) {
-      struct sni_state_val *st = bpf_map_lookup_elem(&sni_state, &sk_key);
-      __u32 status = st ? st->status : SNI_STATUS_NONE;
-      if (status == SNI_STATUS_SEEN && !hosts_match(st->sni, val->allowed_host))
+      struct sni_state_val *ss = bpf_map_lookup_elem(&sni_state, &sk_key);
+      __u32 status = ss ? ss->status : SNI_STATUS_NONE;
+      if (status == SNI_STATUS_SEEN && !hosts_match(ss->sni, val->allowed_host))
         status = SNI_STATUS_MISMATCH;
       if (status != SNI_STATUS_SEEN) {
         dbg_inc(audit ? DBG_SNI_AUDIT : DBG_SNI_DENY);
         report_secret_event(&key, audit, SECRET_EVT_SNI, (__u8)status,
-                            memory_bio, st ? st->sni : NULL);
+                            memory_bio, ss ? ss->sni : NULL);
         keep = audit;
       }
     }
@@ -2441,29 +2933,130 @@ static __attribute__((noinline)) __u32 socket_filter_patches(__u64 sk_key,
     st = bpf_map_lookup_elem(&kprobe_stage, &zero);
     if (!st)
       return 0;
-    if (kept != p)
-      st->patches[kept & (XOR_MAX_PATCHES - 1)] =
-          st->patches[p & (XOR_MAX_PATCHES - 1)];
+    if (kept != r)
+      st->refs[kept & (XOR_MAX_REFS - 1)] = st->refs[r & (XOR_MAX_REFS - 1)];
     kept++;
   }
 
   st = bpf_map_lookup_elem(&kprobe_stage, &zero);
   if (!st)
     return 0;
-  st->patch_count = kept;
+  st->ref_count = kept;
   return kept;
 }
 
+// ledger_publish publishes the write staged in kprobe_stage (its references
+// kept by socket_filter_refs) in the connection's ledger_inbox entry, with
+// the H of conn_state_scratch (notes/ledger-design.md "Pending writes",
+// producer protocol): a copy of the entry, the write in the next slot
+// (zeroed, filled, its checksum last), the whole entry stored back at once.
+// No atomics: tc reads an entry the update replaces whole, and checks each
+// slot's seq and checksum against a copy torn by an element recycled under
+// it.
+//
+// Deliberately __noinline: its own stack frame (see socket_filter_refs).
+static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
+                                                     __u64 sk_key, __u32 wseq,
+                                                     __u32 tgid) {
+  struct sock *sk = (struct sock *)sk_key;
+  // tc checks the socket's cookie against the entry's (a new connection
+  // behind the same key starts a new one). tc creates every socket's
+  // cookie on its SYN, so a socket has one by its first write.
+  __u64 cookie = BPF_CORE_READ(sk, __sk_common.skc_cookie.counter);
+  if (!cookie) {
+    dbg_inc(DBG_LEDGER_NO_COOKIE);
+    return;
+  }
+
+  // The connection's tc_dest_key plus the destination port (ledger_types.h, struct
+  // ledger_key: two sockets of a container can share a source port).
+  struct ledger_key lk = {};
+  __builtin_memcpy(lk.dst_ip, tdk->dst_ip, sizeof(lk.dst_ip));
+  lk.src_port = tdk->src_port;
+  lk.dst_port = BPF_CORE_READ(sk, __sk_common.skc_dport);
+  lk.cgroup_id = tdk->cgroup_id;
+
+  __u32 zero = 0;
+  struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
+  struct tls_conn_state *conn = bpf_map_lookup_elem(&conn_state_scratch, &zero);
+  if (!st || !conn)
+    return;
+  struct ledger_inbox *in = &st->inbox;
+  struct ledger_inbox *cur = bpf_map_lookup_elem(&ledger_inbox, &lk);
+  if (cur && cur->cookie == cookie && cur->next_seq != 0) {
+    __builtin_memcpy(in, cur, sizeof(*in));
+  } else {
+    __builtin_memset(in, 0, sizeof(*in));
+    in->epoch = bpf_get_prandom_u32() | 1;
+    in->next_seq = 1;
+    in->cookie = cookie;
+  }
+
+  // A memory-BIO write is published on every connection the process sends
+  // on while it is pending (tc decides it on one: ledger_membio_done), once
+  // per connection. Its id is unique per write of the process: the time of
+  // its store lookups, as the TTLs count from it.
+  __u64 membio_id = 0;
+  if (st->memory_bio) {
+    membio_id = ((__u64)tgid << 32) | (__u32)st->write_created_at;
+    for (__u32 k = 0; k < LEDGER_INBOX_SLOTS; k++) {
+      if (in->slot[k].seq && in->slot[k].membio_id == membio_id) {
+        dbg_inc(DBG_LEDGER_MEMBIO_DUP);
+        return;
+      }
+    }
+  }
+
+  __u64 seq = in->next_seq;
+  struct ledger_slot *sl = &in->slot[seq & (LEDGER_INBOX_SLOTS - 1)];
+  __builtin_memset(sl, 0, sizeof(*sl));
+  sl->seq = seq;
+  sl->created_at = st->write_created_at;
+  sl->membio_id = membio_id;
+  __builtin_memcpy(sl->h, conn->ghash_h, 16);
+  sl->write_seq = wseq;
+  sl->write_len = st->plaintext_len;
+  if (conn->nonce_len == 0) {
+    sl->version = TLS_VERSION_1_3;
+    sl->nonce_len = 0;
+  } else if (conn->nonce_len == 8) {
+    sl->version = TLS_VERSION_1_2;
+    sl->nonce_len = 8;
+  } else {
+    // The version is unknown (a library build with no version offset, or a
+    // version read that failed): tc patches the write only if its first
+    // record is exactly the write, under either layout.
+    sl->version = 0;
+    sl->nonce_len = TLS_NONCE_UNKNOWN;
+  }
+  sl->flags = st->memory_bio ? LEDGER_SLOT_MEMBIO : 0;
+  __u32 n = st->ref_count;
+  if (n > XOR_MAX_REFS)
+    n = XOR_MAX_REFS;
+  sl->n_refs = n;
+  for (__u32 r = 0; r < XOR_MAX_REFS; r++)
+    if (r < n)
+      sl->refs[r] = st->refs[r];
+  sl->csum = ledger_slot_csum(sl);
+  in->next_seq = seq + 1;
+
+  if (bpf_map_update_elem(&ledger_inbox, &lk, in, BPF_ANY)) {
+    dbg_inc(DBG_LEDGER_PUBLISH_FAIL);
+    return;
+  }
+  dbg_inc(DBG_LEDGER_PUBLISH);
+}
+
 // -----------------------------------------------------------------------------
-// kprobe/tcp_sendmsg — Bridge xor_pending to tc_pending with per-connection key.
+// kprobe/tcp_sendmsg — publish a write's references to the tc ledger.
 //
 // SSL_write → encrypt → write()/send() → tcp_sendmsg (this kprobe) → kernel TCP
 //
-// The uprobe stores patches in xor_pending[pid_tgid]. This kprobe reads the
-// source port from struct sock (first arg) and copies the entry to
-// tc_pending[(dst_ip, src_port)] where tc egress can find it by packet headers.
-// This gives per-connection isolation: two connections to the same IP have
-// different source ports, so their entries don't collide.
+// The uprobe stages a write's references in xor_pending[tgid]. This kprobe
+// checks them against the socket the write leaves on (socket_filter_refs),
+// finds the connection's GHASH key H, and publishes them, anchored at the
+// socket's write_seq, in a slot of ledger_inbox[(dst_ip, src_port, dst_port,
+// cgroup_id)], where tc finds them by packet headers (ledger_publish).
 // -----------------------------------------------------------------------------
 
 SEC("kprobe/tcp_sendmsg")
@@ -2472,7 +3065,7 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   __u32 tgid = (__u32)(pid_tgid >> 32);
 
   struct xor_pending_val *pending = bpf_map_lookup_elem(&xor_pending, &tgid);
-  if (!pending || pending->patch_count == 0) {
+  if (!pending || pending->ref_count == 0) {
     dbg_inc(DBG_KPROBE_BRIDGE_NO_ENTRY);
     return 0;
   }
@@ -2487,17 +3080,20 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   }
 
 #ifdef KLOAK_DEBUG
-  bpf_printk("kloak [2-KPROBE] FOUND xor_pending tgid=%u patches=%u ssl=%llx",
-             tgid, pending->patch_count, pending->ssl_ptr);
+  bpf_printk("kloak [2-KPROBE] FOUND xor_pending tgid=%u refs=%u ssl=%llx",
+             tgid, pending->ref_count, pending->ssl_ptr);
 #endif
 
   // Read source port from struct sock (first argument of tcp_sendmsg).
   // tcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
   void *sk;
+  __u64 size = 0;
 #if defined(bpf_target_x86)
   bpf_probe_read_kernel(&sk, sizeof(void *), (char *)ctx + 112); // RDI
+  bpf_probe_read_kernel(&size, sizeof(size), (char *)ctx + 96);  // RDX
 #elif defined(bpf_target_arm64)
   bpf_probe_read_kernel(&sk, sizeof(void *), (char *)ctx + 0);   // X0
+  bpf_probe_read_kernel(&size, sizeof(size), (char *)ctx + 16);  // X2
 #else
   return 0;
 #endif
@@ -2508,9 +3104,10 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   bpf_probe_read_kernel(&src_port_h, sizeof(src_port_h),
                         (void *)sk + offsetof(struct sock, __sk_common.skc_num));
 
-  // Build tc_pending key: (dst_ip, src_port, cgroup_id).
+  // The connection: (dst_ip, src_port, cgroup_id); ledger_publish adds the
+  // destination port.
   // dst_ip is the socket's destination, IPv6 or IPv4-mapped.
-  // src_port is unique per connection within a container.
+  // src_port tells the container's connections to one address apart.
   // cgroup_id isolates containers.
   struct tc_dest_key tdk = {};
   sock_dst_addr((struct sock *)sk, tdk.dst_ip);
@@ -2527,11 +3124,11 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   __u32 plaintext_len = pending->plaintext_len;
   __u8 chain = pending->chain_type;
 
-  // Filter the patches first: a write none of whose patches may leave on
-  // this socket must not reach the H extraction below, which stores the
-  // connection's H in tls_conn_state for the next writes with this ssl_ptr
-  // (an SSL object reused by a later connection would inherit it).
-  struct tc_pending_val *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
+  // Filter the references first: a write none of whose references may
+  // leave on this socket must not reach the H extraction below, which stores
+  // the connection's H in tls_conn_state for the next writes with this
+  // ssl_ptr (an SSL object reused by a later connection would inherit it).
+  struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
   if (!st) return 0;
 
   pending = bpf_map_lookup_elem(&xor_pending, &tgid);
@@ -2546,22 +3143,21 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
 
   __u8 is_membio = pending->memory_bio;
 
-  __builtin_memset(st, 0, sizeof(*st));
-  st->tgid = tgid;
-  st->ssl_ptr = ssl_ptr;
-  st->active = 1;
+  // The inbox is not reset here: it is copied over in ledger_publish.
   st->plaintext_len = plaintext_len;
-  st->patch_count = pending->patch_count;
-  if (st->patch_count > XOR_MAX_PATCHES)
-    st->patch_count = XOR_MAX_PATCHES;
-  for (__u32 p = 0; p < XOR_MAX_PATCHES && p < st->patch_count; p++)
-    st->patches[p] = pending->patches[p];
+  st->write_created_at = pending->created_at;
+  st->memory_bio = is_membio;
+  st->ref_count = pending->ref_count;
+  if (st->ref_count > XOR_MAX_REFS)
+    st->ref_count = XOR_MAX_REFS;
+  for (__u32 r = 0; r < XOR_MAX_REFS; r++)
+    st->refs[r] = pending->refs[r];
 
-  // SNI and host / IP / port check: keep only patches
-  // whose secret may leave on this socket. xor_pending itself is untouched,
-  // so a memory-BIO write refused on another connection's tcp_sendmsg is
-  // still bridged on its own.
-  if (socket_filter_patches((__u64)sk, is_membio) == 0) {
+  // SNI and host / IP / port check: keep only the references whose secret
+  // may leave on this socket. xor_pending itself is
+  // untouched, so a memory-BIO write refused on another connection's
+  // tcp_sendmsg is still bridged on its own.
+  if (socket_filter_refs((__u64)sk, is_membio) == 0) {
     if (!is_membio)
       bpf_map_delete_elem(&xor_pending, &tgid);
     return 0;
@@ -2572,9 +3168,9 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   pending = bpf_map_lookup_elem(&xor_pending, &tgid);
   if (!pending) return 0;
 
-  // Extract H BEFORE creating tc_pending. If H extraction fails, we must NOT
-  // create tc_pending — otherwise tc_egress would XOR-patch the ciphertext
-  // without being able to recompute the GHASH tag, causing "bad record MAC".
+  // Extract H before publishing the write. If H extraction fails, the write
+  // must not be published: tc would patch the ciphertext without being able
+  // to recompute the GHASH tag, causing "bad record MAC".
   // new_conn lives in a per-CPU scratch map, not on the stack — see
   // conn_state_scratch. BPF programs run with preemption disabled, so the
   // per-CPU slot cannot be re-entered while this kprobe is executing.
@@ -2714,13 +3310,10 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
       }
       dbg_inc(DBG_BSSL_H_OK);
       new_conn->cipher_type = KLOAK_CIPHER_AES_GCM;
-      if (offsets->ssl_to_version != 0xFFFFFFFF) {
-        __u32 ssl_ver = 0;
-        bpf_probe_read_user(&ssl_ver, 4, (void *)(ssl_ptr + offsets->ssl_to_version));
-        new_conn->nonce_len = (ssl_ver >= 0x0304) ? 0 : 8;
-      } else {
-        new_conn->nonce_len = 0xFF;
-      }
+      // The version is read at every write (not cached with H): it is what
+      // ledger_publish gives tc to map the write onto its records.
+      new_conn->nonce_len = bssl_nonce_len(ssl_ptr, offsets->bssl_ssl_to_s3,
+                                           offsets->bssl_s3_to_version);
       goto h_ready;
     }
 
@@ -2782,6 +3375,14 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   }
 
 h_ready:;
+  // A send too small for the write's first record carries something the
+  // library writes ahead of it (OpenSSL's KeyUpdate): the write is left
+  // for the next send, which carries its record.
+  if (!tls_send_holds_first_record(size, new_conn->nonce_len, plaintext_len)) {
+    dbg_inc(DBG_KPROBE_SEND_TOO_SMALL);
+    return 0;
+  }
+
   // H extraction succeeded — store connection state (only if H changed).
   struct tls_conn_key ck = {};
   ck.tgid = tgid;
@@ -2793,19 +3394,11 @@ h_ready:;
     bpf_map_update_elem(&tls_conn_state, &ck, new_conn, BPF_ANY);
   }
 
-  // Now safe to create tc_pending — tc_egress can always find H.
-  st = bpf_map_lookup_elem(&kprobe_stage, &zero);
-  if (!st) return 0;
-
-  // For memory BIO apps: write_seq from this tcp_sendmsg may not match the
-  // segment that carries the TLS data (SSL_write and writev are decoupled).
-  // Disable seq check so tc_egress matches by TLS header + record validation.
-  // For socket BIO apps: write_seq is always correct (synchronous call chain).
-  st->write_seq = is_membio ? 0 : wseq;
-  st->created_at = bpf_ktime_get_ns();
-
-  bpf_map_update_elem(&tc_pending, &tdk, st, BPF_ANY);
+  // Publish the write for the tc ledger: every reference, H of this write,
+  // write_seq anchor (a memory-BIO write's is a candidate: tc matches its
+  // record by framing, as SSL_write and the send are decoupled).
   dbg_inc(DBG_KPROBE_BRIDGE);
+  ledger_publish(&tdk, (__u64)sk, wseq, tgid);
 #ifdef KLOAK_DEBUG
   bpf_printk("kloak [2-KPROBE] sport=%u cg=%x membio=%u", src_port_h, (__u32)tdk.cgroup_id, is_membio);
 #endif
@@ -2869,6 +3462,11 @@ int bpf_uprobe_go_tls_write(void *ctx) {
   struct scratch_buf *scratch_data = bpf_map_lookup_elem(&scratch, &zero);
   if (!scratch_data)
     return 0;
+  struct uprobe_chain *ch = uprobe_chain_get(BPF_LOCAL_STORAGE_GET_F_CREATE);
+  if (!ch) {
+    dbg_inc(DBG_XOR_CHAIN_UNAVAILABLE);
+    return 0;
+  }
 
   __u32 read_len = data_len;
   if (read_len > MAX_DATA_SIZE)
@@ -2881,31 +3479,21 @@ int bpf_uprobe_go_tls_write(void *ctx) {
              read_len, scratch_data->data);
 #endif
 
-  scratch_data->user_data_ptr = (__u64)data_ptr;
   scratch_data->read_len = read_len;
-  scratch_data->total_data_len = (__u32)data_len;
+  ch->user_data_ptr = (__u64)data_ptr;
+  ch->total_data_len = (__u32)data_len;
 
   // crypto/tls writes each record to its net.Conn within Write, so the
   // record leaves on the next tcp_sendmsg, as with a socket BIO.
-  scratch_data->memory_bio = 0;
+  ch->memory_bio = 0;
 
   // Pre-scan for kl:: prefix and tail-call to xor_path.
   // Same flow as SSL_write — the downstream pipeline is generic.
   dbg_inc(DBG_XOR_CONN_CHECK);
-  scratch_data->ssl_ptr = (__u64)conn_ptr; // reuse ssl_ptr field as connection ID
-  scratch_data->chain_type = CHAIN_GO_TLS;
-  scratch_data->h_fresh = 0;
-  scratch_data->xor_match_count = 0;
-  scratch_data->xor_current_match = 0;
-
-  {
-    struct prescan_ctx pctx = {
-      .user_data_ptr = scratch_data->user_data_ptr,
-      .total_len = scratch_data->total_data_len,
-    };
-    __u32 num_chunks = prescan_num_chunks(pctx.total_len);
-    bpf_loop(num_chunks, prescan_chunk, &pctx, 0);
-  }
+  ch->ssl_ptr = (__u64)conn_ptr; // reuse ssl_ptr field as connection ID
+  ch->chain_type = CHAIN_GO_TLS;
+  ch->h_fresh = 0;
+  prescan_start(ch);
 
   // H extraction is deferred to the tcp_sendmsg kprobe (same as OpenSSL).
   bpf_tail_call(ctx, &prog_array, 1);
@@ -2978,6 +3566,11 @@ int bpf_uprobe_ssl_write(void *ctx) {
   struct scratch_buf *scratch_data = bpf_map_lookup_elem(&scratch, &zero);
   if (!scratch_data)
     return 0;
+  struct uprobe_chain *ch = uprobe_chain_get(BPF_LOCAL_STORAGE_GET_F_CREATE);
+  if (!ch) {
+    dbg_inc(DBG_XOR_CHAIN_UNAVAILABLE);
+    return 0;
+  }
 
   __u32 read_len = num;
   if (read_len > MAX_DATA_SIZE)
@@ -2990,35 +3583,25 @@ int bpf_uprobe_ssl_write(void *ctx) {
              scratch_data->data);
 #endif
 
-  scratch_data->user_data_ptr = (__u64)data_ptr;
   scratch_data->read_len = read_len;
-  scratch_data->total_data_len = (__u32)num;
+  ch->user_data_ptr = (__u64)data_ptr;
+  ch->total_data_len = (__u32)num;
 
   // A socket BIO holds the connection's fd (a client socket, checked above);
   // a memory BIO (Node.js, Bun) holds none.
-  scratch_data->memory_bio = bio_fd == 0;
+  ch->memory_bio = bio_fd == 0;
 
   // Pre-scan for kl:: prefix BEFORE conn_state check, so both
-  // h_extract and xor_path have the match position in scratch_buf.
+  // h_extract and xor_path have the match positions in the thread's chain.
   dbg_inc(DBG_XOR_CONN_CHECK);
-  scratch_data->ssl_ptr = (__u64)ssl_ptr;
-  scratch_data->chain_type = 0; // OpenSSL/BoringSSL
-  scratch_data->h_fresh = 0;
-  scratch_data->xor_match_count = 0;
-  scratch_data->xor_current_match = 0;
+  ch->ssl_ptr = (__u64)ssl_ptr;
+  ch->chain_type = 0; // OpenSSL/BoringSSL
+  ch->h_fresh = 0;
 
-  // Scan the FULL SSL_write buffer for placeholders using bpf_loop
-  // (prescan_chunk): only those confirmed in secret_map take a match slot.
-  // Match positions are stored as global offsets relative to the SSL_write
-  // buffer start.
-  {
-    struct prescan_ctx pctx = {
-      .user_data_ptr = scratch_data->user_data_ptr,
-      .total_len = scratch_data->total_data_len,
-    };
-    __u32 num_chunks = prescan_num_chunks(pctx.total_len);
-    bpf_loop(num_chunks, prescan_chunk, &pctx, 0);
-  }
+  // Scan the FULL SSL_write buffer for placeholders (prescan_step): only
+  // those verified against the store take a match slot. Match positions are
+  // global offsets relative to the SSL_write buffer start.
+  prescan_start(ch);
 
   // Route by the binary's H-extraction strategy. STRATEGY_LIBCRYPTO_HOOK
   // (set by the controller when EVP_CipherInit_ex hooks attached for this
@@ -3112,14 +3695,9 @@ int tp_sched_process_exit(struct trace_event_raw_sched_process_template *ctx) {
 #endif
 #define TC_PASS TC_ACT_UNSPEC
 
-// Max non-application_data records (CCS / handshake / alert) skipped at the
-// start of a segment before the first application_data record. 4 covers a
-// TLS 1.2 client's ClientKeyExchange + CCS + Finished and a TLS 1.3 client's
-// CCS + Finished with headroom.
-#define TC_MAX_LEADING_RECORDS 4
-// Max records examined after the first application_data record when looking
-// for the one carrying the staged SSL_write.
-#define TC_MAX_SCAN_RECORDS 4
+// The tc ledger: records across segments and retransmissions, from the
+// writes the tcp_sendmsg kprobe publishes (spinningfactory/kloak#383).
+#include "tc_ledger.h"
 
 SEC("tc")
 int tc_egress_patch(struct __sk_buff *skb) {
@@ -3149,7 +3727,7 @@ int tc_egress_patch(struct __sk_buff *skb) {
   // destination, read from the socket rather than the packet: for cluster
   // services, iptables/kube-proxy DNATs the packet's destination to the pod
   // IP, but the socket still holds the service ClusterIP, which is what the
-  // kprobe stored in tc_pending (sock_dst_addr).
+  // kprobe keyed the write's ledger_inbox slot by (sock_dst_addr).
   // The packet's destination is read first and the socket's after the
   // bpf_sk_fullsock call: otherwise the compiler may merge the two loads into
   // one through a selected pointer, which the verifier refuses on a socket.
@@ -3170,9 +3748,15 @@ int tc_egress_patch(struct __sk_buff *skb) {
     __u32 daddr = ip->daddr; // fallback: the packet's
     if (bsk) {
       bsk = bpf_sk_fullsock(bsk);
-      // bpf_sock.dst_ip4 is the original connect() destination
-      if (bsk)
-        daddr = bsk->dst_ip4;
+      // bpf_sock.dst_ip4 is the original connect() destination. barrier_var
+      // keeps the load in this branch: clang would otherwise load from a
+      // pointer selected between the socket's field and daddr, pointer
+      // arithmetic on a socket that the verifier refuses.
+      if (bsk) {
+        __u32 sk_daddr = bsk->dst_ip4;
+        barrier_var(sk_daddr);
+        daddr = sk_daddr;
+      }
     }
     ipv4_to_mapped(key.dst_ip, (const __u8 *)&daddr);
   } else {
@@ -3209,7 +3793,9 @@ int tc_egress_patch(struct __sk_buff *skb) {
 
   // Save header fields to locals before helper calls invalidate direct pointers.
   __u16 sport = tcp->source;
+  __u16 dport = tcp->dest;
   __u32 pkt_seq = __bpf_ntohl(tcp->seq);
+  __u8 syn = tcp->syn;
 
   // Key: destination IP + source port (per-connection isolation).
   key.src_port = sport;
@@ -3218,423 +3804,89 @@ int tc_egress_patch(struct __sk_buff *skb) {
   __u32 payload_off = l3_off + ip_hdr_len + tcp_hdr_len;
   __u32 payload_len = l4_len - tcp_hdr_len;
 
-  // --- Deferred tag patching for multi-segment TLS records ---
-  // When a TLS record spans multiple TCP segments, the ciphertext is patched
-  // in the first segment but the auth tag (last 16 bytes) is in a later one.
-  // Check if this segment contains a deferred tag patch.
-  {
-    struct tc_tag_val *tag = bpf_map_lookup_elem(&tc_tag_pending, &key);
-    if (tag) {
-      __u32 tag_seq = tag->tag_tcp_seq;
-      int action = tc_tag_action(pkt_seq, payload_len, tag_seq,
-                                 bpf_ktime_get_ns(), tag->created_at);
-      if (action == TC_TAG_PATCH) {
-        __u32 tag_off = payload_off + (tag_seq - pkt_seq);
-        __u8 old_tag[16], new_tag[16];
-        if (bpf_skb_load_bytes(skb, tag_off, old_tag, 16) >= 0) {
-          for (__u32 i = 0; i < 16; i++)
-            new_tag[i] = old_tag[i] ^ tag->tag_delta[i];
-          bpf_skb_store_bytes(skb, tag_off, new_tag, 16, 0);
-#ifdef KLOAK_DEBUG
-          bpf_printk("kloak [5-TAG-DEFERRED] seq=%u off=%u", tag_seq, tag_off);
-#endif
-        }
-        bpf_map_delete_elem(&tc_tag_pending, &key);
-        return TC_PASS;
-      }
-      if (action == TC_TAG_WAIT)
-        // A continuation of the record, not a new one: don't process it
-        // further.
-        return TC_PASS;
-      // TC_TAG_DROP: the tag can no longer be patched. Forget it, so that
-      // the connection's next records are patched, and look at this
-      // segment as any other.
-      bpf_map_delete_elem(&tc_tag_pending, &key);
-#ifdef KLOAK_DEBUG
-      bpf_printk("kloak [5-TAG-DROPPED] seq=%u pkt=%u", tag_seq, pkt_seq);
-#endif
-    }
-  }
-
-  // Check TLS record framing (cheap, no map lookup).
-  if (payload_len < 5)
-    return TC_PASS;
-
-  // Offset of the TCP payload; ghash_record_tcp_off below is relative to it.
-  __u32 tcp_payload_start = payload_off;
-
-  // Locate the first application_data record in the segment. A TLS stack may
-  // flush non-application records in the same write as the first
-  // application_data record — a TLS 1.3 client sends ChangeCipherSpec +
-  // encrypted Finished + its first application write as one segment (Bun
-  // >= 1.4.1 does this) — so skip leading CCS / handshake / alert records.
-  // Every header must still validate as a record boundary (version + per-type
-  // length bounds, see tls_record_hdr_kind), which rejects TCP continuation
-  // segments whose ciphertext bytes happen to resemble a header.
-  __u8 tls_hdr[5];
-  __u32 record_len = 0;
-  int rec_kind = TLS_REC_INVALID;
-  for (__u32 i = 0; i <= TC_MAX_LEADING_RECORDS; i++) {
-    if (bpf_skb_load_bytes(skb, payload_off, tls_hdr, 5) < 0)
-      return TC_PASS;
-#ifdef KLOAK_DEBUG
-    bpf_printk("kloak tc tls_hdr=%x ver=%x%x plen=%u", tls_hdr[0], tls_hdr[1], tls_hdr[2], payload_len);
-#endif
-    rec_kind = tls_record_hdr_kind(tls_hdr, &record_len);
-    if (rec_kind != TLS_REC_SKIPPABLE)
-      break;
-    payload_off += 5 + record_len;
-  }
-  if (rec_kind != TLS_REC_APPDATA)
-    return TC_PASS;
-
-  // Now that we know this is a valid TLS application_data record, look up
-  // the pending entry. This avoids map lookups on non-TLS packets.
-  struct tc_pending_val *pending = bpf_map_lookup_elem(&tc_pending, &key);
-  if (!pending || !pending->active) {
-#ifdef KLOAK_DEBUG
-    bpf_printk("kloak [3-TC] MISS sport=%u cg=%x", __bpf_ntohs(sport), (__u32)key.cgroup_id);
-#endif
-    return TC_PASS;
-  }
-  // An entry anchored to its record's TCP sequence number (socket BIO) can
-  // only match that record; one matched by framing alone (memory BIO) could
-  // match a later record of the same length, so it lives no longer than the
-  // xor_pending entry that staged it.
-  int anchored = pending->write_seq > 0;
-  if (tc_entry_expired(bpf_ktime_get_ns(), pending->created_at,
-                       anchored ? TC_PENDING_TTL_NS : XOR_PENDING_TTL_NS)) {
-    bpf_map_delete_elem(&tc_pending, &key);
-    return TC_PASS;
-  }
-
-  // TCP sequence check: only patch the segment that contains the password data.
-  // write_seq was captured in the kprobe at the moment the password was queued
-  // into the TCP send buffer. Skip segments from earlier writes (e.g., TLS
-  // Finished, StartupMessage) that share the same connection key.
-  if (anchored) {
-    __u32 pkt_end = pkt_seq + payload_len;
-    // write_seq points to the START of the password TLS record in the stream.
-    // The segment must contain this offset: pkt_seq <= write_seq < pkt_end.
-    if (pkt_seq > pending->write_seq || pkt_end <= pending->write_seq) {
-#ifdef KLOAK_DEBUG
-      bpf_printk("kloak [3-TC] SEQ-SKIP pkt=%u ws=%u", pkt_seq, pending->write_seq);
-#endif
-      return TC_PASS; // wrong segment — keep tc_pending active
-    }
-  }
-
-#ifdef KLOAK_DEBUG
-  bpf_printk("kloak [3-TC] HIT sport=%u cg=%x", __bpf_ntohs(sport), (__u32)key.cgroup_id);
-#endif
-
-  dbg_inc(DBG_TC_MATCH);
-
-#ifdef KLOAK_DEBUG
-  bpf_printk("kloak [3-TC] DIAG plen=%u rlen=%u skblen=%u po=%u", payload_len, record_len, skb->len, payload_off);
-#endif
-
-  // --- Determine nonce_len from tls_conn_state (authoritative) ---
-  // TLS 1.3 has no explicit nonce (nonce_len=0); TLS 1.2 has 8-byte nonce.
-  // The nonce_len was set during H extraction from the connection struct
-  // (Go Conn.vers or OpenSSL SSL_CONNECTION.version). TLS libraries without a
-  // known version offset (OpenSSL versions without ssl_to_version, BoringSSL
-  // in Bun) store 0xFF; the record-length match below then decides.
-  __u32 nonce_len = TLS_NONCE_UNKNOWN;
-  {
-    struct tls_conn_key ck = {};
-    ck.tgid = pending->tgid;
-    ck.ssl_ptr = pending->ssl_ptr;
-    struct tls_conn_state *conn = bpf_map_lookup_elem(&tls_conn_state, &ck);
-    if (conn && conn->nonce_len != TLS_NONCE_UNKNOWN)
-      nonce_len = conn->nonce_len;
-  }
-
-  // --- Find the record that carries the staged SSL_write ---
-  // A segment may hold several application_data records (in TLS 1.3 the
-  // encrypted Finished is application_data on the wire too), so the first one
-  // is not necessarily ours. The record whose length exactly fits
-  // plaintext_len (under the known nonce_len, or either TLS 1.2/1.3 layout
-  // when unknown) is the one to patch, and its layout fixes nonce_len.
-  __u32 pt_len = pending->plaintext_len;
-  __u32 matched_nonce = 0;
-  int matched = tls_appdata_reclen_match(record_len, pt_len, nonce_len, &matched_nonce);
-  if (!matched && pt_len > 0) {
-    __u32 scan_off = payload_off + 5 + record_len;
-    for (__u32 i = 0; i < TC_MAX_SCAN_RECORDS; i++) {
-      __u8 hdr[5];
-      if (bpf_skb_load_bytes(skb, scan_off, hdr, 5) < 0) break;
-      __u32 rlen = 0;
-      int kind = tls_record_hdr_kind(hdr, &rlen);
-      if (kind == TLS_REC_INVALID) break;
-      if (kind == TLS_REC_APPDATA &&
-          tls_appdata_reclen_match(rlen, pt_len, nonce_len, &matched_nonce)) {
-        payload_off = scan_off;
-        record_len = rlen;
-        matched = 1;
-        break;
-      }
-      scan_off += 5 + rlen;
-    }
-  }
-  // No exact fit (e.g. an SSL_write larger than one record): a write anchored
-  // to the segment keeps the first application_data record, assuming TLS 1.2
-  // when the version is unknown; a memory-BIO write is left unpatched, the
-  // record may be another write's (tc_record_nonce).
-  // TODO: derive nonce_len for TLS libraries without an ssl_to_version
-  // offset (BoringSSL/Bun) instead of guessing, so large writes on TLS 1.3
-  // are patched with the right layout.
-  if (!tc_record_nonce(matched, matched_nonce, anchored, &nonce_len)) {
-#ifdef KLOAK_DEBUG
-    bpf_printk("kloak [3-TC] NO-FIT rlen=%u pt=%u", record_len, pt_len);
-#endif
-    return TC_PASS;
-  }
-
-  // Ensure record is large enough for the nonce + tag. For TLS 1.2 (nonce_len=8),
-  // minimum is 24; for TLS 1.3 (nonce_len=0), minimum is 17. Without this check,
-  // the subtraction underflows for small records with the wrong nonce_len.
-  if (record_len < 16 + nonce_len)
-    return TC_PASS;
-
-  __u32 ct_len = record_len - 16 - nonce_len;
-
-  // Copy ALL data from pending to ghash_scratch staging area.
-  // pending (tc_pending) and w (ghash_scratch) are from different maps — both
-  // pointers remain valid after the second lookup.
-  __u32 zero = 0;
-  struct ghash_work *w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
-    return TC_PASS;
-
-  __u32 pc = pending->patch_count;
-  if (pc > XOR_MAX_PATCHES) pc = XOR_MAX_PATCHES;
-  w->staged_pending.patch_count = pc;
-  for (__u32 p = 0; p < XOR_MAX_PATCHES && p < pc; p++)
-    w->staged_pending.patches[p] = pending->patches[p];
-  w->ghash_ct_len = ct_len;
-  w->ghash_nonce_len = nonce_len;
-  w->ghash_payload_off = payload_off;
-  w->ghash_tgid = pending->tgid;
-  w->ghash_ssl_ptr = pending->ssl_ptr;
-  w->ghash_active = 1;
-  w->ghash_conn_key = key;
-  w->ghash_pkt_seq = pkt_seq;
-  w->ghash_record_tcp_off = payload_off - tcp_payload_start;
-
-  // Stage the patches: read each one's ciphertext and XOR it with the delta
-  // into ct_patched, which tc_ghash_update writes together with the
-  // recomputed tag. Nothing is written here: if the tail call fails, the
-  // record leaves as the TLS library wrote it (the placeholder, under a tag
-  // that matches) instead of patched under a stale tag.
-  // Zero secret_len on failure so GHASH skips unapplied patches.
-  // Track whether any patch can be applied — only deactivate tc_pending
-  // if at least one can. For multi-segment TLS records, the first
-  // segment may have a record too small for the secret; we must NOT consume
-  // tc_pending so the real record's segment can match later.
-  __u32 patches_applied = 0;
-  for (__u32 p = 0; p < XOR_MAX_PATCHES && p < pc; p++) {
-    w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-    if (!w) return TC_PASS;
-
-    __u32 sec_off = w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].secret_offset;
-    __u32 sec_len = w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].secret_len;
-    // The whole patch must lie in the record's application data
-    // (tc_patch_fits): one past its first record (a write larger than one
-    // record), or cut off at the end of its write, would be XORed into the
-    // inner content type, the tag or the next record. Its length is the
-    // length tc writes (clamp_write_len): at most SECRET_MAX_LEN.
-    if (sec_len > SECRET_MAX_LEN ||
-        !tc_patch_fits(sec_off, sec_len, ct_len, nonce_len)) {
-      w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].secret_len = 0;
-      dbg_inc(DBG_TC_PATCH_OUT_OF_RECORD);
-      continue;
-    }
-
-    __u32 patch_off = payload_off + 5 + nonce_len + sec_off;
-    __u32 patch_len = clamp_write_len(sec_len);
-
-    if (bpf_skb_load_bytes(skb, patch_off, w->ct_patched[p & (XOR_MAX_PATCHES - 1)], patch_len) < 0) {
-      w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-      if (w) w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].secret_len = 0;
-      continue;
-    }
-
-    // The whole buffer, for the verifier (see patch_delta): tc_ghash_update
-    // stores back only patch_len bytes.
-    for (__u32 i = 0; i < SECRET_MAX_LEN; i++)
-      w->ct_patched[p & (XOR_MAX_PATCHES - 1)][i] ^=
-          w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].xor_delta[i];
-    patches_applied++;
-  }
-
-  // Only deactivate tc_pending if at least one patch was applied.
-  // If no patches applied (record too small or patch offset beyond segment),
-  // keep tc_pending active so the correct segment can match later.
-  if (patches_applied > 0) {
-    pending = bpf_map_lookup_elem(&tc_pending, &key);
-    if (pending) pending->active = 0;
-  } else {
-    // No patches applied — don't proceed to GHASH (nothing changed).
-    return TC_PASS;
-  }
-
-#ifdef KLOAK_DEBUG
-  bpf_printk("kloak [4-PATCH] sport=%u pc=%u ct=%u applied=%u", __bpf_ntohs(sport), pc, ct_len, patches_applied);
-#endif
-
-  // Tail-call to tc GHASH program.
-  bpf_tail_call(skb, &tc_prog_array, 0);
-#ifdef KLOAK_DEBUG
-  bpf_printk("kloak [4-PATCH] TAILCALL_FAILED");
-#endif
+  // Give the socket its cookie: the tcp_sendmsg kprobe keys a connection's
+  // published writes on it (notes/ledger-design.md §1.2), and can only read
+  // it (bpf_get_socket_cookie takes a BTF socket pointer in tracing
+  // programs, none in a kprobe). A socket connected through kloak's cgroup
+  // connect hooks has one already (vip_connect4/6), so does any after its
+  // SYN here. One that connected before either was attached (kloak started
+  // after the pod) gets it on its next segment: the write the kprobe saw
+  // without one went out unpatched, the next ones are published. A cookie
+  // once set is only read (sock_gen_cookie), so every segment may ask.
+  bpf_get_socket_cookie(skb);
+  // The tc ledger takes the connections the kprobe published writes for (or
+  // that have ledger state); every other segment leaves as it is.
+  if (!syn && payload_len != 0 && ledger_claims(skb, &key, dport))
+    return ledger_enter(skb, &key, dport, payload_off, pkt_seq, payload_len);
   return TC_PASS;
 }
 
 // =============================================================================
-// tc GHASH: tag recomputation in kernel skb memory, with the GHASH engine
-// (ghash_patch_iter and the callbacks above it).
+// tc GHASH stage (PLAN.md, Contracts, "GHASH stage"; spinningfactory/kloak#383
+// phase 2): the tag delta of one record from store-backed spans, for the tc
+// ledger. The ledger fills ghash_job (status GHASH_JOB_PENDING) and
+// tail-calls TC_PROG_GHASH_STAGE; the stage writes the job's status and tag
+// delta, and tail-calls job.next_prog (TC_PROG_LEDGER_RESUME), which patches
+// the record only on GHASH_JOB_OK. If the stage can't hand the result back
+// (that tail call fails), it drops the packet: it may carry bytes of records
+// the ledger decided earlier, which must not leave unpatched, and TCP
+// retransmits it (notes/ledger-design.md, 1.4).
 // =============================================================================
 
+#ifndef TC_ACT_SHOT
+#define TC_ACT_SHOT 2
+#endif
+
 SEC("tc")
-int tc_ghash_update(struct __sk_buff *skb) {
+int tc_ghash_stage(struct __sk_buff *skb) {
   __u32 zero = 0;
-  struct ghash_work *w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w || !w->ghash_active)
-    return TC_PASS;
-  w->ghash_active = 0;
-
-  // The connection's H state: from ghash_key_cache when it was built for the
-  // connection's current H, else built here and cached.
-  struct tls_conn_key ck = {};
-  ck.tgid = w->ghash_tgid;
-  ck.ssl_ptr = w->ghash_ssl_ptr;
-  struct tls_conn_state *conn = bpf_map_lookup_elem(&tls_conn_state, &ck);
-  if (!conn || !is_aes_gcm(conn->cipher_type))
-    return TC_PASS;
-  struct gf128 h;
-  gf128_load(conn->ghash_h, &h);
-  gf128_rem4_init(w->engine.rem);
-  int cached = 0;
-  struct ghash_key_state *ks = bpf_map_lookup_elem(&ghash_key_cache, &ck);
-  if (ks && ks->h.hi == h.hi && ks->h.lo == h.lo) {
-    __builtin_memcpy(&w->engine.key, ks, sizeof(w->engine.key));
-    // Another CPU adding a key may recycle this LRU element meanwhile: the
-    // H is checked again after the copy, which catches a recycle that wrote
-    // the element's H before then. One that races the copy byte for byte is
-    // not excluded; its torn table gives a wrong tag, which the peer
-    // rejects: the connection fails, it does not carry wrong data. The
-    // compiler barrier keeps the re-check a reload after the copy.
-    asm volatile("" ::: "memory");
-    cached = ks->h.hi == h.hi && ks->h.lo == h.lo;
+  struct ghash_job *job = bpf_map_lookup_elem(&ghash_job, &zero);
+  if (!job)
+    return TC_ACT_SHOT;
+  __u32 status = GHASH_JOB_REFUSED_RANGE;
+  __builtin_memset(job->tag_delta, 0, sizeof(job->tag_delta));
+  job->refused_span = 0;
+  __u32 n = job->nspans;
+  struct ghash_engine *e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+  if (!e)
+    status = GHASH_JOB_PENDING;
+  else if (n >= 1 && n <= GHASH_JOB_MAX_SPANS && job->ct_len >= 1 &&
+           job->ct_len <= GHASH_MAX_CT_BLOCKS * 16) {
+    struct gf128 h;
+    gf128_load(job->h, &h);
+    // A zero H hashes every span to 0: the record would be patched under
+    // its old tag. Every producer path refuses one already (Go's,
+    // BoringSSL's, OpenSSL's and the libcrypto hook's H checks); this is
+    // the stage's own guard.
+    if (!(h.hi | h.lo)) {
+      e = NULL;
+      status = GHASH_JOB_REFUSED_KEY;
+    } else {
+      e = ghash_load_key(e, &h);
+      status = GHASH_JOB_PENDING;
+    }
+    if (e) {
+      e->tag_delta.hi = 0;
+      e->tag_delta.lo = 0;
+      e->spans = 0;
+      e->status = GHASH_JOB_OK;
+      e->refused_span = 0;
+      bpf_loop(n, ghash_job_span_iter, NULL, 0);
+      e = bpf_map_lookup_elem(&ghash_engine_scratch, &zero);
+      if (e) {
+        status = e->status;
+        job->refused_span = e->refused_span;
+        // Every span hashed, or the record is not patched.
+        if (status == GHASH_JOB_OK && e->spans != n)
+          status = GHASH_JOB_PENDING;
+        if (status == GHASH_JOB_OK)
+          gf128_store(job->tag_delta, &e->tag_delta);
+      }
+    }
   }
-  if (!cached) {
-    w->engine.key.h = h;
-    gf128_table_init(&w->engine.key.ht, &h);
-    w->engine.key.pow[0] = h;
-    bpf_loop(GHASH_POW_BITS - 1, ghash_square_iter, NULL, 0);
-    w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-    if (!w)
-      return TC_PASS;
-    bpf_map_update_elem(&ghash_key_cache, &ck, &w->engine.key, BPF_ANY);
-  }
-
-  __u32 ct_len = w->ghash_ct_len;
-  __u32 nonce_len = w->ghash_nonce_len;
-  __u32 payload_off = w->ghash_payload_off;
-
-  // Tag offset within the skb (if the tag is in this segment).
-  __u32 tag_offset = payload_off + 5 + nonce_len + ct_len;
-
-  // The record's tag delta: the XOR of its patches' (ghash_patch_iter). A
-  // bpf_loop, not an unrolled loop over XOR_MAX_PATCHES, so that the
-  // verifier walks the patch callback, and the callbacks it runs, once.
-  // TODO(kloak#383): phase 2 runs this per record, not per segment: the tc
-  // ledger, at the record's header, hashes the references that overlap the
-  // record (ghash_span_plan of each one's range in it) and keeps the tag
-  // delta with the record's ciphertext and tag ranges, for every segment
-  // (and retransmit) that carries part of them.
-  w->engine.tag_delta.hi = 0;
-  w->engine.tag_delta.lo = 0;
-  w->engine.patches = 0;
-  __u32 pc = w->staged_pending.patch_count;
-  if (pc > XOR_MAX_PATCHES) pc = XOR_MAX_PATCHES;
-
-  bpf_loop(pc, ghash_patch_iter, NULL, 0);
-
-  w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w || w->engine.patches == 0)
-    return TC_PASS;
-  gf128_store(w->tag_delta, &w->engine.tag_delta);
-
-  // Write the ciphertext tc_egress_patch staged, and the tag when it is in
-  // this segment, all or nothing: the skb is first made writable up to the
-  // last byte written, so that no write fails after another succeeded.
-  // Otherwise the record would leave patched under a stale tag.
-  int tag_here = bpf_skb_load_bytes(skb, tag_offset, w->old_tag, 16) >= 0;
-  __u32 extent = tag_here ? tag_offset + 16 : 0;
-  for (__u32 p = 0; p < XOR_MAX_PATCHES && p < pc; p++) {
-    __u32 sec_len = w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].secret_len;
-    if (sec_len == 0)
-      continue;
-    __u32 end = payload_off + 5 + nonce_len +
-                w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].secret_offset +
-                clamp_write_len(sec_len);
-    if (end > extent)
-      extent = end;
-  }
-  if (extent == 0 || bpf_skb_pull_data(skb, extent) < 0) {
-#ifdef KLOAK_DEBUG
-    bpf_printk("kloak [5-GHASH] PULL_FAILED extent=%u", extent);
-#endif
-    return TC_PASS;
-  }
-  w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-  if (!w)
-    return TC_PASS;
-  for (__u32 p = 0; p < XOR_MAX_PATCHES && p < pc; p++) {
-    __u32 sec_len = w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].secret_len;
-    if (sec_len == 0)
-      continue;
-    __u32 patch_off = payload_off + 5 + nonce_len +
-                      w->staged_pending.patches[p & (XOR_MAX_PATCHES - 1)].secret_offset;
-    bpf_skb_store_bytes(skb, patch_off, w->ct_patched[p & (XOR_MAX_PATCHES - 1)],
-                        clamp_write_len(sec_len), 0);
-    dbg_inc(DBG_TC_PATCHED);
-    w = bpf_map_lookup_elem(&ghash_scratch, &zero);
-    if (!w)
-      return TC_PASS;
-  }
-
-  if (tag_here) {
-    // Tag is in this segment — apply delta inline (common case for socket BIOs
-    // and small TLS records that fit in one segment).
-    for (__u32 i = 0; i < 16; i++)
-      w->new_tag[i] = w->old_tag[i] ^ w->tag_delta[i];
-    bpf_skb_store_bytes(skb, tag_offset, w->new_tag, 16, 0);
-#ifdef KLOAK_DEBUG
-    __u32 dsum = 0;
-    for (__u32 di = 0; di < 16; di++) dsum += w->tag_delta[di];
-    bpf_printk("kloak [5-GHASH] tag_off=%u dsum=%u", tag_offset, dsum);
-#endif
-  } else {
-    // Tag is in a later segment (TLS record spans multiple TCP segments).
-    // Store the precomputed tag delta so tc_egress can apply it when the
-    // segment containing the tag arrives.
-    // tag_tcp_seq = pkt_seq + record_tcp_off + 5 + nonce_len + ct_len
-    // record_tcp_off accounts for forward-scanned records that don't start
-    // at byte 0 of the TCP payload (coalesced TLS records).
-    struct tc_tag_val tv = {};
-    __builtin_memcpy(tv.tag_delta, w->tag_delta, 16);
-    tv.tag_tcp_seq = w->ghash_pkt_seq + w->ghash_record_tcp_off + 5 + nonce_len + ct_len;
-    tv.created_at = bpf_ktime_get_ns();
-    bpf_map_update_elem(&tc_tag_pending, &w->ghash_conn_key, &tv, BPF_ANY);
-#ifdef KLOAK_DEBUG
-    bpf_printk("kloak [5-GHASH] DEFERRED tag_seq=%u", tv.tag_tcp_seq);
-#endif
-  }
-
-  return TC_PASS;
+  job->status = status;
+  bpf_tail_call(skb, &tc_prog_array, job->next_prog);
+  return TC_ACT_SHOT;
 }
 
 // =============================================================================
@@ -3655,7 +3907,7 @@ int tc_ghash_update(struct __sk_buff *skb) {
 // Host attribution is the socket's: vip_connect4/6 record, per socket
 // cookie, the host of the fake IP it connected to (vip_sock_host), and the
 // tcp_sendmsg kprobe checks a secret's host, IP and port against the socket
-// the record leaves on (socket_filter_patches).
+// the record leaves on (socket_filter_refs).
 // A connection that did not go through a fake IP (a hardcoded or
 // unrewritten address) gets no host-restricted secret. The socket and the
 // packets carry the real address, which the tcp_sendmsg kprobe and

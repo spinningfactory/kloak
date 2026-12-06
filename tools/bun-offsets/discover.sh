@@ -11,11 +11,13 @@
 # address, converts it to a file offset via va_to_offset.py, then emits JSON
 # to stdout and writes it to results/bun-<version>-<arch>.json.
 #
-# BoringSSL struct offsets: Bun statically embeds BoringSSL. If pahole is
-# available and DWARF is present in the binary, offsets are extracted directly.
-# Otherwise the script falls back to the values from the most recent committed
-# reference JSON (boringsslOffsetTable "default"). Struct layout has been
-# stable across tracked BoringSSL revisions; the nightly e2e catches drift.
+# BoringSSL struct offsets: Bun statically embeds BoringSSL (oven-sh's fork,
+# at a commit each release pins) and its profile build carries no DWARF, so
+# boringssl_struct_offsets.sh compiles that revision's relevant sources with
+# debug info and runs tools/boringssl-offsets/extract_offsets.sh on them
+# (needs git, g++ and pahole). Without g++ or pahole the script falls back to
+# the boringsslOffsetTable "default" values with a warning: the nightly
+# installs both, so its diff catches a layout change.
 #
 # Called by bun-versions-nightly.yml's discover and detect-new-version jobs.
 
@@ -62,16 +64,26 @@ SSL_OFFSET_HEX=$(python3 "$SCRIPT_DIR/va_to_offset.py" "$BUN_BIN" "$SSL_VA")
 SSL_OFFSET_DEC=$(python3 -c "print(int('$SSL_OFFSET_HEX', 16))")
 echo "==> SSL_write file offset: $SSL_OFFSET_HEX ($SSL_OFFSET_DEC)" >&2
 
-# BoringSSL struct offsets — try pahole first, then fall back to defaults.
+# BoringSSL struct offsets: discovered from the pinned BoringSSL revision, or
+# the "default" row's values when the toolchain is missing.
 SSL_TO_S3=48
 S3_TO_AEAD=272
+S3_TO_VERSION=208
 AEAD_TO_AES=288
 SSL_TO_WBIO=32
+BIO_TO_NUM=40
 
-if command -v pahole >/dev/null 2>&1; then
-  echo "==> pahole available — attempting to extract BoringSSL struct offsets" >&2
-  ssl_to_s3_raw=$(pahole --find_pointers_to ssl3_state "$BUN_BIN" 2>/dev/null | awk '/s3/{print $NF; exit}') || true
-  [[ -n "$ssl_to_s3_raw" ]] && SSL_TO_S3="$ssl_to_s3_raw"
+if command -v g++ >/dev/null 2>&1 && command -v pahole >/dev/null 2>&1; then
+  echo "==> discovering BoringSSL struct offsets from bun-v${BUN_VERSION}'s pinned revision" >&2
+  CFG=$("$SCRIPT_DIR/boringssl_struct_offsets.sh" "$BUN_VERSION")
+  SSL_TO_S3=$(jq '.SSLToS3' <<<"$CFG")
+  S3_TO_AEAD=$(jq '.S3ToAEAD' <<<"$CFG")
+  S3_TO_VERSION=$(jq '.S3ToVersion' <<<"$CFG")
+  AEAD_TO_AES=$(jq '.AEADToAESKey' <<<"$CFG")
+  SSL_TO_WBIO=$(jq '.SSLToWBIO' <<<"$CFG")
+  BIO_TO_NUM=$(jq '.BIOToNum' <<<"$CFG")
+else
+  echo "WARN: g++ or pahole missing — using the default BoringSSL struct offsets" >&2
 fi
 
 # Emit JSON result.
@@ -81,11 +93,13 @@ OUT=$(jq -n \
   --argjson ssl_write_offset "$SSL_OFFSET_DEC" \
   --argjson ssl_to_s3 "$SSL_TO_S3" \
   --argjson s3_to_aead "$S3_TO_AEAD" \
+  --argjson s3_to_version "$S3_TO_VERSION" \
   --argjson aead_to_aes "$AEAD_TO_AES" \
   --argjson ssl_to_wbio "$SSL_TO_WBIO" \
+  --argjson bio_to_num "$BIO_TO_NUM" \
   '{version:$version, arch:$arch, chain:"bun",
     ssl_write_offset:$ssl_write_offset,
-    boringssl:{SSLToS3:$ssl_to_s3, S3ToAEAD:$s3_to_aead, AEADToAESKey:$aead_to_aes, SSLToWBIO:$ssl_to_wbio}}')
+    boringssl:{SSLToS3:$ssl_to_s3, S3ToAEAD:$s3_to_aead, S3ToVersion:$s3_to_version, AEADToAESKey:$aead_to_aes, SSLToWBIO:$ssl_to_wbio, BIOToNum:$bio_to_num}}')
 
 mkdir -p "$RESULTS_DIR"
 OUT_FILE="$RESULTS_DIR/bun-${BUN_VERSION}-${ARCH}.json"
