@@ -66,7 +66,7 @@ The binary (`cmd/kloak/`) has these cobra subcommands:
 ### Data plane (all runtimes take the same path)
 
 1. **Attach** (`AttachTLS`), tried in order:
-   - Go `crypto/tls.(*Conn).Write`.
+   - Go `crypto/tls.(*Conn).Write`, past its stack-split check (`goFuncBodyOffset`, `go_stack_check.go`): at the entry, `runtime.morestack` jumping back would run the uprobe twice for one Write. A prologue the decoder does not recognize falls back to the entry, with a warning.
    - Bun single-executables: `DetectBun` finds the embedded `bun/X.Y.Z`, then attaches at a pre-computed `SSL_write` file offset from `bunOffsetTable` (the binary is symbol-stripped).
    - `SSL_write` / `SSL_write_ex` in the main executable (statically linked OpenSSL such as Node.js, or BoringSSL), then in every TLS shared library found in the container's filesystem.
    - Per library and version, struct offsets for the TLS chain are pushed into `tls_offset_config` (`openssl_offsets.go`, `boringssl_offsets.go`, `go_tls_offsets.go`, `bun_offsets.go`).
