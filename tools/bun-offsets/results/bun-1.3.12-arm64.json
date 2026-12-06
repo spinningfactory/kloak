@@ -6,6 +6,7 @@
   "boringssl": {
     "SSLToS3": 48,
     "S3ToAEAD": 272,
+    "S3ToVersion": 208,
     "AEADToAESKey": 288,
     "SSLToWBIO": 32
   }

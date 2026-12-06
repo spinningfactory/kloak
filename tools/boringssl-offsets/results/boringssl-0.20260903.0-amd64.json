@@ -14,6 +14,7 @@
     "ssl_to_s3": 48,
     "ssl_to_wbio": 32,
     "s3_to_aead_write_ctx": 272,
+    "s3_to_version": 208,
     "aead_to_ctx": 8,
     "ctx_to_state": 8,
     "aead_gcm_key": 0,
@@ -30,6 +31,7 @@
   "kloak_config": {
     "SSLToS3": 48,
     "S3ToAEAD": 272,
+    "S3ToVersion": 208,
     "AEADToAESKey": 288,
     "SSLToWBIO": 32
   }
