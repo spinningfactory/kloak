@@ -89,9 +89,10 @@ var httpEchoSeq atomic.Uint32
 // httpEchoTargetURL retargets a demo manifest's TARGET_URL at the in-cluster
 // echo and enables the demo's opt-in InsecureSkipVerify (the echo presents a
 // self-signed cert). fqdn is the echo Service FQDN returned by
-// deployHTTPEchoServer. Indentation for the injected env entry is derived from
-// the matched line so the transform survives a reformat of the manifest.
-func httpEchoTargetURL(fqdn string) func(string) string {
+// deployHTTPEchoServer. extraEnv adds environment variables (name, value) to
+// the demo's. Indentation for the injected env entries is derived from the
+// matched line so the transform survives a reformat of the manifest.
+func httpEchoTargetURL(fqdn string, extraEnv ...[2]string) func(string) string {
 	const target = `value: "https://httpbin.org/headers"`
 	newURL := `value: "https://` + fqdn + `:8443/headers"`
 	return func(manifest string) string {
@@ -109,6 +110,10 @@ func httpEchoTargetURL(fqdn string) func(string) string {
 		replacement := newURL + "\n" +
 			itemIndent + "- name: INSECURE_SKIP_VERIFY\n" +
 			valueIndent + `value: "true"`
+		for _, kv := range extraEnv {
+			replacement += "\n" + itemIndent + "- name: " + kv[0] + "\n" +
+				valueIndent + "value: " + strconv.Quote(kv[1])
+		}
 		return strings.Replace(manifest, target, replacement, 1)
 	}
 }
@@ -117,6 +122,14 @@ func httpEchoTargetURL(fqdn string) func(string) string {
 // httpbin.org replacement) as a pod behind a Service, and returns its FQDN.
 // It mirrors deployTLSEchoServer but speaks HTTP/1.1 + HTTP/2 on :8443.
 func deployHTTPEchoServer(t *testing.T) string {
+	t.Helper()
+	return deployHTTPEchoServerEnv(t, nil)
+}
+
+// deployHTTPEchoServerEnv is deployHTTPEchoServer with environment variables
+// for the echo (VERIFY_JWT_KEY: see test/e2e/http-echo-server). The echo
+// pod's name is the FQDN's first label.
+func deployHTTPEchoServerEnv(t *testing.T, env []corev1.EnvVar) string {
 	t.Helper()
 
 	serverName := fmt.Sprintf("%s-%d", httpEchoServerName, httpEchoSeq.Add(1))
@@ -136,6 +149,7 @@ func deployHTTPEchoServer(t *testing.T) string {
 			Containers: []corev1.Container{{
 				Name:            "echo",
 				Image:           e2eImage("kloak-http-echo", "latest"),
+				Env:             env,
 				ImagePullPolicy: e2ePullPolicy(),
 				Ports:           []corev1.ContainerPort{{ContainerPort: 8443}},
 				ReadinessProbe: &corev1.Probe{
@@ -608,14 +622,14 @@ func runEBPFRewriteTest(t *testing.T, tc ebpfRewriteTest) {
 }
 
 // defaultE2EMaxSecretLen is the longest secret the length cases expect
-// kloak to rewrite: SECRET_MAX_LEN in pkg/ebpf/bpf/tls_uprobe.c, and the
-// validating webhook's limit. kloak#383 lifts it; E2E_MAX_SECRET_LEN runs the
-// longer cases against a build that takes them (with the chart's per-secret
-// limit raised to match through E2E_HELM_SET).
-const defaultE2EMaxSecretLen = 128
+// kloak to rewrite: the chart's default per-secret limit (secrets.maxLength,
+// secrets.DefaultMaxLen); the data plane has none of its own (kloak#383).
+// E2E_MAX_SECRET_LEN changes it, with the chart's limit set to match
+// through E2E_HELM_SET.
+const defaultE2EMaxSecretLen = 64 << 10
 
 // e2eSecretLengths are the secret lengths the length cases try: the short
-// ones, the boundary of today's limit, and the sizes where a secret no
+// ones, the boundary of the data plane's limit before kloak#383, and the sizes where a secret no
 // longer fits one segment (~1.4 KB), Go's first records (~1.2-2.4 KB), one
 // TLS record (16 KiB of plaintext), and up to the default per-secret
 // maximum of kloak#383 (64 KiB).

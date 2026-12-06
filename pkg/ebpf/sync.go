@@ -92,17 +92,12 @@ func huffmanStoreEntry(shadow, realValue string, raw *secretValue) (storeEntry, 
 	case bits != secrets.HuffmanBits(realValue):
 		// The bit lengths are value-derived: keep them out of the error.
 		return storeEntry{}, errors.New("shadow and real have different HPACK Huffman bit lengths")
-	case len(huffShadow) > len(val.RealSecret):
-		// TODO(kloak#383): real_secret goes with the phase-1 switchover;
-		// the chunks take a code of any length.
-		return storeEntry{}, fmt.Errorf("placeholder's Huffman code is longer than %d bytes", len(val.RealSecret))
 	}
 	copy(key.Prefix[:], huffShadow)
 
 	// The same bit length, so the same byte length.
 	huffReal := hpack.AppendHuffmanString(nil, realValue)
 	val.Len = uint32(len(huffShadow))
-	copy(val.RealSecret[:], huffReal)
 	val.PadBits = uint8(len(huffShadow)*8 - bits)
 	val.HostLen = raw.HostLen
 	val.AllowedHost = raw.AllowedHost

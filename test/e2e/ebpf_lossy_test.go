@@ -58,9 +58,9 @@ func TestEBPFLossyNetwork(t *testing.T) {
 		t.Skipf("the node lacks ip, tc, ethtool or sch_netem: %v\n%s", err, out)
 	}
 
-	// Two allowed secrets for the echo host: 128 bytes, today's maximum,
-	// and 100 bytes; and one for another host, which must never be
-	// rewritten towards the echo.
+	// Two allowed secrets for the echo host, of 128 bytes (the data
+	// plane's maximum before kloak#383) and 100 bytes; and one for another
+	// host, which must never be rewritten towards the echo.
 	reals := map[string]string{
 		"lossy-128":     secretOfLen("LOSSY", 128),
 		"lossy-100":     secretOfLen("LOSSY", 100),

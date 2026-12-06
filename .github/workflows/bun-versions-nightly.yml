@@ -9,7 +9,10 @@ name: Bun Versions Nightly
 #                  SSL_write file offset via nm + va_to_offset.py, and diff
 #                  against committed tools/bun-offsets/results/. Catches
 #                  offset changes between Bun releases (Bun rebuilds BoringSSL
-#                  from source and SSL_write's position shifts each release).
+#                  from source and SSL_write's position shifts each release),
+#                  and the BoringSSL struct offsets of the revision the release
+#                  pins (tools/bun-offsets/boringssl_struct_offsets.sh: its
+#                  sources compiled with g++ -g, read with pahole).
 #   2. e2e       — exercise demo-bun end-to-end (file-offset uprobe attach +
 #                  BoringSSL H-extraction via AES round-key recovery) against
 #                  each tracked version.
@@ -18,8 +21,10 @@ name: Bun Versions Nightly
 #
 # Unlike OpenSSL/BoringSSL discovery, no Docker image build is required: the
 # offset extraction downloads a pre-built Bun binary and runs nm + a pure
-# Python ELF parser. QEMU is not needed for cross-arch discovery either —
-# only nm and Python3 run on the host; the Bun binary is inspected as data.
+# Python ELF parser, and compiles three BoringSSL sources for their DWARF.
+# QEMU is not needed for cross-arch discovery either — only nm, Python3, g++
+# and pahole run on the host; the Bun binary is inspected as data, and the
+# BoringSSL layouts are LP64, the same on both architectures.
 #
 # Runs daily at 07:45 UTC. Manual triggers via workflow_dispatch supported.
 # fail-fast: false everywhere so one matrix cell does not mask the others.
@@ -80,8 +85,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install nm and Python3
-        run: sudo apt-get update && sudo apt-get install -y binutils python3 jq
+      - name: Install nm, Python3, jq and the BoringSSL offset toolchain (g++, pahole)
+        run: sudo apt-get update && sudo apt-get install -y binutils python3 jq g++ dwarves git curl
 
       - name: Discover offsets
         run: |
@@ -272,8 +277,8 @@ jobs:
         with:
           token: ${{ secrets.AUTOMATION_PAT }}
 
-      - name: Install nm, Python3 and jq
-        run: sudo apt-get update && sudo apt-get install -y binutils python3 jq
+      - name: Install nm, Python3, jq and the BoringSSL offset toolchain (g++, pahole)
+        run: sudo apt-get update && sudo apt-get install -y binutils python3 jq g++ dwarves git curl
 
       - name: Set up Go
         uses: actions/setup-go@v7

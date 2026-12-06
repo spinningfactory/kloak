@@ -11,6 +11,11 @@
 #       + ctx_to_aead_state     -> aead_state*       (pointer deref, void*)
 #       + state_to_h            -> H / Htable        (direct 16-byte read)
 #
+# and, for the records' layout, SSL* + ssl_to_s3 -> SSL3_STATE* + s3_to_version
+# -> uint16_t version.
+# The socket fd: SSL* + ssl_to_wbio -> BIO* + bio_num_offset -> int num
+# (0 for a memory BIO).
+#
 # Whether each hop is a pointer-deref or an embedded-struct add is determined
 # empirically from the pahole dumps emitted to stderr; the kloak BPF walk
 # encodes those semantics, this script only reports the numeric offsets.
@@ -86,6 +91,14 @@ SSL_TO_WBIO="${r%%|*}"
 # SSL3_STATE -> aead_write_ctx
 r=$(get_offset_multi "$SSL_OBJ" "aead_write_ctx" "ssl3_state_st" "bssl::SSL3_STATE" "SSL3_STATE")
 S3_TO_AEAD="${r%%|*}"; S3_STRUCT="${r##*|}"
+
+# SSL3_STATE -> version: the connection's protocol version (0x0303 TLS 1.2,
+# 0x0304 TLS 1.3; 0 until negotiated). The data plane reads it at each write
+# to know the records' layout (TLS 1.2's explicit nonce, TLS 1.3's inner
+# content type), so a write that spans several records can be mapped onto
+# them. SSLAEADContext kept its own copy (version_) only in older revisions.
+r=$(get_offset_multi "$SSL_OBJ" "version" "ssl3_state_st" "bssl::SSL3_STATE" "SSL3_STATE")
+S3_TO_VERSION="${r%%|*}"
 
 # SSLAEADContext -> ctx_ (EVP_AEAD_CTX)
 r=$(get_offset_multi "$SSL_OBJ" "ctx_" "bssl::SSLAEADContext" "SSLAEADContext")
@@ -172,6 +185,7 @@ cat <<EOF
     "ssl_to_s3": ${SSL_TO_S3:-null},
     "ssl_to_wbio": ${SSL_TO_WBIO:-null},
     "s3_to_aead_write_ctx": ${S3_TO_AEAD:-null},
+    "s3_to_version": ${S3_TO_VERSION:-null},
     "aead_to_ctx": ${AEAD_TO_CTX:-null},
     "ctx_to_state": ${CTX_TO_STATE:-null},
     "aead_gcm_key": ${AEAD_GCM_KEY:-null},
@@ -188,8 +202,10 @@ cat <<EOF
   "kloak_config": {
     "SSLToS3": ${SSL_TO_S3:-null},
     "S3ToAEAD": ${S3_TO_AEAD:-null},
+    "S3ToVersion": ${S3_TO_VERSION:-null},
     "AEADToAESKey": ${AEAD_TO_AESKEY:-null},
-    "SSLToWBIO": ${SSL_TO_WBIO:-null}
+    "SSLToWBIO": ${SSL_TO_WBIO:-null},
+    "BIOToNum": ${BIO_NUM:-null}
   }
 }
 EOF

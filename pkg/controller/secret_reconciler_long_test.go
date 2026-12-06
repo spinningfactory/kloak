@@ -71,13 +71,11 @@ func getShadow(t *testing.T, c client.Client, name string) *corev1.Secret {
 	return shadow
 }
 
-// TestSecretReconciler_LongValues checks shadows of values longer than the
-// data plane takes today, with the maximum raised (a test stands for a data
-// plane that takes them: the reconciler is given the effective maximum):
-// whole, bit-exact, kept while the value stays, and minted again on a
+// TestSecretReconciler_LongValues checks shadows of long values, with the
+// maximum raised to 1 MiB: whole, bit-exact, kept while the value stays, and minted again on a
 // rotation to a same-length value of another Huffman bit length (#269).
 func TestSecretReconciler_LongValues(t *testing.T) {
-	for _, n := range []int{secrets.DataPlaneMaxLen + 1, 4 << 10, 64 << 10, secrets.MaxLenLimit} {
+	for _, n := range []int{129, 4 << 10, 64 << 10, secrets.MaxLenLimit} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			v := longValue(n, 1)
 			secret := enabledLongSecret("long", map[string][]byte{"token": []byte(v)})
@@ -127,18 +125,18 @@ func TestSecretReconciler_LongValues(t *testing.T) {
 }
 
 // TestSecretReconciler_OverLimit checks a value longer than the maximum
-// (the data plane's today): left out of the shadow, never truncated, the
+// (the default policy's): left out of the shadow, never truncated, the
 // Secret's other keys still shadowed, and a Warning event that says why,
 // without the value, once.
 func TestSecretReconciler_OverLimit(t *testing.T) {
-	long := longValue(secrets.DataPlaneMaxLen+1, 2)
+	long := longValue(secrets.DefaultMaxLen+1, 2)
 	secret := enabledLongSecret("mixed", map[string][]byte{
 		"long": []byte(long),
 		"ok":   []byte(longValue(64, 3)),
 	})
 	r, c := newSecretReconciler(secret)
 	rec := events.NewFakeRecorder(10)
-	r.Recorder = rec // the default maximum: the data plane's
+	r.Recorder = rec // the default maximum
 
 	reconcileSecret(t, r, "mixed")
 	shadow := getShadow(t, c, "mixed")
@@ -149,7 +147,7 @@ func TestSecretReconciler_OverLimit(t *testing.T) {
 		t.Fatalf("%d events, want 1", len(rec.Events))
 	}
 	ev := <-rec.Events
-	for _, want := range []string{corev1.EventTypeWarning, EventReasonKeysNotShadowed, "long", fmt.Sprintf("maximum %d", secrets.DataPlaneMaxLen)} {
+	for _, want := range []string{corev1.EventTypeWarning, EventReasonKeysNotShadowed, "long", fmt.Sprintf("maximum %d", secrets.DefaultMaxLen)} {
 		if !strings.Contains(ev, want) {
 			t.Errorf("event %q does not say %q", ev, want)
 		}

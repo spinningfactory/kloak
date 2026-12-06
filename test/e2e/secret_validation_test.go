@@ -44,9 +44,9 @@ func TestSecretValidation_RejectsShortData(t *testing.T) {
 
 func TestSecretValidation_RejectsLongData(t *testing.T) {
 	err := tryCreateEnabledSecret(t, "test-val-long", map[string][]byte{
-		"big": make([]byte, 129), // one byte over the 128-byte BPF rewrite cap
+		"big": make([]byte, 64<<10+1), // one byte over the chart's default secrets.maxLength
 	}, nil, nil)
-	assertAdmissionRejected(t, err, "maximum 128")
+	assertAdmissionRejected(t, err, "maximum 65536")
 }
 
 func TestSecretValidation_RejectsEmptyData(t *testing.T) {

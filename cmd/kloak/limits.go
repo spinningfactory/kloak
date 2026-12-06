@@ -17,9 +17,8 @@ func maxSecretLengthFlag(cmd *cobra.Command) *string {
 	v := new(string)
 	cmd.Flags().StringVar(v, "max-secret-length", fmt.Sprint(secrets.DefaultMaxLen),
 		fmt.Sprintf("Longest kloak secret value accepted, in bytes (a Kubernetes quantity: 65536, 64Ki), at most %d (1Mi, Kubernetes' limit on a Secret). "+
-			"The webhook rejects a Secret with a longer value; the controller leaves such a value out of the data plane (its placeholder is not rewritten). "+
-			"The data plane takes values of at most %d bytes today, whatever this is set to.",
-			secrets.MaxLenLimit, secrets.DataPlaneMaxLen))
+			"The webhook rejects a Secret with a longer value; the controller leaves such a value out of the data plane (its placeholder is not rewritten).",
+			secrets.MaxLenLimit))
 	return v
 }
 

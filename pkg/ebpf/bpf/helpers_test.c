@@ -7,6 +7,10 @@
 
 #include "helpers.h"
 
+// The delta window of the GHASH engine tests (ghash_block_delta64,
+// engine_span_delta): a power of two, masked with ENGINE_WIN_LEN - 1.
+#define ENGINE_WIN_LEN 128
+
 static int tests_run = 0;
 static int tests_passed = 0;
 
@@ -142,30 +146,6 @@ static void test_hosts_match_different_lengths(void) {
 }
 
 // ============================================================================
-// clamp_write_len
-// ============================================================================
-
-static void test_clamp_one(void) { assert(clamp_write_len(1) == 1); }
-
-static void test_clamp_max(void) { assert(clamp_write_len(128) == 128); }
-
-static void test_clamp_zero_wraps(void) {
-  // Underflow: (0-1) & 127 + 1 = 0xFFFFFFFF & 127 + 1 = 127 + 1 = 128
-  assert(clamp_write_len(0) == 128);
-}
-
-static void test_clamp_overflow_wraps(void) {
-  // (129-1) & 127 + 1 = 128 & 127 + 1 = 0 + 1 = 1
-  assert(clamp_write_len(129) == 1);
-}
-
-static void test_clamp_exhaustive(void) {
-  for (__u32 i = 1; i <= SECRET_MAX_LEN; i++) {
-    assert(clamp_write_len(i) == i);
-  }
-}
-
-// ============================================================================
 // is_kloak_prefix — matches the 4-byte "kl::" plaintext prefix.
 // ============================================================================
 
@@ -255,7 +235,7 @@ static void test_prescan_scan_len_bounds(void) {
 }
 
 // ============================================================================
-// patch_delta — the XOR delta bpf_xor_path stages for a placeholder
+// a placeholder's delta: the secret store's (shadow ^ real, pad bits kept)
 // ============================================================================
 
 #include "hpack_tail_fixtures.h"
@@ -271,21 +251,20 @@ static void test_patch_tail_mask(void) {
     assert(patch_tail_mask(p) == (__u8)(0xff << p));
 }
 
-// What bpf_xor_path and tc do to the len bytes at off of wire: read the
-// placeholder's bytes (bpf_probe_read_user reads SECRET_MAX_LEN of them, past
-// the placeholder), turn them into the delta, and XOR it onto the wire.
+// What sync stores for a placeholder (newStoreEntry in
+// pkg/ebpf/secret_store.go: shadow ^ real, the last byte under
+// patch_tail_mask) and tc XORs onto the len wire bytes at off.
 static void apply_patch(const unsigned char *wire, __u32 wire_len, __u32 off,
                         const unsigned char *real_secret, __u32 len,
                         __u8 pad_bits, unsigned char *out) {
-  __u8 buf[SECRET_MAX_LEN] = {0};
-  char real[SECRET_MAX_LEN] = {0};
-  memcpy(buf, wire + off, wire_len - off);
-  memcpy(real, real_secret, len);
-  len = clamp_write_len(len);
-  patch_delta(buf, real, len, pad_bits);
+  assert(len >= 1 && off + len <= wire_len);
   memcpy(out, wire, wire_len);
-  for (__u32 j = 0; j < len; j++)
-    out[off + j] ^= buf[j];
+  for (__u32 j = 0; j < len; j++) {
+    __u8 d = wire[off + j] ^ real_secret[j];
+    if (j == len - 1)
+      d &= patch_tail_mask(pad_bits);
+    out[off + j] ^= d;
+  }
 }
 
 // A raw placeholder has no pad bits: the delta is shadow ^ real over all of
@@ -297,31 +276,6 @@ static void test_patch_delta_raw(void) {
   apply_patch((const unsigned char *)wire, strlen(wire), 7,
               (const unsigned char *)"real-value12", 12, 0, out);
   assert(memcmp(out, want, strlen(want)) == 0);
-}
-
-// The delta for every length and pad: buf ^ real over the placeholder's
-// bits, 0 over the pad bits of its last byte, and buf unchanged past it. The
-// loop covers the whole buffer (for Linux 6.1's verifier), which leaves the
-// bytes past len as they are only because real is zero there, as sync
-// writes it.
-static void test_patch_delta_every_len(void) {
-  for (__u32 len = 1; len <= SECRET_MAX_LEN; len++) {
-    for (__u8 pad = 0; pad < 8; pad++) {
-      __u8 buf[SECRET_MAX_LEN], orig[SECRET_MAX_LEN];
-      char real[SECRET_MAX_LEN] = {0};
-      for (__u32 j = 0; j < SECRET_MAX_LEN; j++)
-        orig[j] = buf[j] = (__u8)(0x5a + 37 * j);
-      for (__u32 j = 0; j < len; j++)
-        real[j] = (char)(0xc3 ^ (11 * j));
-      patch_delta(buf, real, len, pad);
-      for (__u32 j = 0; j + 1 < len; j++)
-        assert(buf[j] == (__u8)(orig[j] ^ (__u8)real[j]));
-      assert(buf[len - 1] ==
-             (__u8)((orig[len - 1] ^ (__u8)real[len - 1]) & patch_tail_mask(pad)));
-      for (__u32 j = len; j < SECRET_MAX_LEN; j++)
-        assert(buf[j] == orig[j]);
-    }
-  }
 }
 
 // spinningfactory/kloak#228 (1.7): for an HPACK-Huffman placeholder, the
@@ -591,53 +545,56 @@ static void test_tls_reclen_match_zero_plaintext(void) {
   assert(n == 0xAA);
 }
 
-// tc_record_nonce: a memory-BIO write is only patched into a record that fits.
-static void test_tc_record_nonce_matched(void) {
-  __u32 n = TLS_NONCE_UNKNOWN;
-  assert(tc_record_nonce(1, 0, 0, &n) == 1 && n == 0);
-  n = TLS_NONCE_UNKNOWN;
-  assert(tc_record_nonce(1, 8, 1, &n) == 1 && n == 8);
+static void test_tls_send_holds_first_record(void) {
+  // OpenSSL's KeyUpdate (5 + 4 + 1 + 16 = 26..27 bytes) is never taken for
+  // the first record of a write that holds a placeholder (>= 8 bytes).
+  for (__u32 wl = 8; wl < 200; wl++)
+    for (unsigned nl = 0; nl < 256; nl++)
+      assert(!tls_send_holds_first_record(27, (__u8)nl, wl));
+  // Exact bounds: TLS 1.2, TLS 1.3, unknown (TLS 1.3's, the smaller).
+  assert(tls_send_holds_first_record(5 + 8 + 16 + 40, 8, 40));
+  assert(!tls_send_holds_first_record(5 + 8 + 16 + 39, 8, 40));
+  assert(tls_send_holds_first_record(5 + 1 + 16 + 40, 0, 40));
+  assert(!tls_send_holds_first_record(5 + 1 + 16 + 39, 0, 40));
+  assert(tls_send_holds_first_record(5 + 1 + 16 + 40, TLS_NONCE_UNKNOWN, 40));
+  assert(!tls_send_holds_first_record(5 + 1 + 16 + 39, TLS_NONCE_UNKNOWN, 40));
+  // A long write's first record needs only 64 plaintext bytes.
+  assert(tls_send_holds_first_record(5 + 8 + 16 + 64, 8, 100000));
+  assert(!tls_send_holds_first_record(5 + 8 + 16 + 63, 8, 100000));
+  // The record a write of exactly its length makes always passes.
+  for (__u32 wl = 1; wl <= 16384; wl++) {
+    assert(tls_send_holds_first_record(5 + 8 + wl + 16, 8, wl));
+    assert(tls_send_holds_first_record(5 + wl + 1 + 16, 0, wl));
+  }
 }
 
-static void test_tc_record_nonce_memory_bio_no_fit(void) {
-  __u32 n = 0;
-  assert(tc_record_nonce(0, 0, 0, &n) == 0);
-  n = TLS_NONCE_UNKNOWN;
-  assert(tc_record_nonce(0, 0, 0, &n) == 0);
+static void test_placeholder_tail_fill(void) {
+  assert(placeholder_tail_fill(0x5a, 0) == 0x5a); // raw: the whole byte is the placeholder's
+  assert(placeholder_tail_fill(0x50, 3) == 0x57);
+  assert(placeholder_tail_fill(0x57, 3) == 0x57);
+  // Two bytes that differ only in their pad bits fill to the same byte...
+  for (unsigned pad = 0; pad < 8; pad++)
+    for (unsigned a = 0; a < 256; a++)
+      for (unsigned b = 0; b < 256; b++) {
+        int same_code = ((a ^ b) & patch_tail_mask((__u8)pad)) == 0;
+        // ...and only those.
+        assert((placeholder_tail_fill((__u8)a, (__u8)pad) ==
+                placeholder_tail_fill((__u8)b, (__u8)pad)) == same_code);
+      }
 }
 
-static void test_tc_record_nonce_anchored_no_fit(void) {
-  __u32 n = 0;
-  assert(tc_record_nonce(0, 8, 1, &n) == 1 && n == 0); // known: kept
-  n = TLS_NONCE_UNKNOWN;
-  assert(tc_record_nonce(0, 0, 1, &n) == 1 && n == 8); // unknown: TLS 1.2
-}
-
-static void test_tc_patch_fits_tls12(void) {
-  // 100 bytes of application data, all of the encrypted part.
-  assert(tc_patch_fits(0, 100, 100, 8));
-  assert(tc_patch_fits(60, 40, 100, 8)); // ends on the last byte
-  assert(!tc_patch_fits(61, 40, 100, 8)); // one byte into the tag
-  assert(!tc_patch_fits(0, 101, 100, 8));
-  assert(!tc_patch_fits(100, 1, 100, 8));
-}
-
-static void test_tc_patch_fits_tls13(void) {
-  // 100 encrypted bytes: 99 of data, then the inner content type.
-  assert(tc_patch_fits(59, 40, 100, 0)); // ends on the last data byte
-  assert(!tc_patch_fits(60, 40, 100, 0)); // over the content type
-  assert(!tc_patch_fits(0, 100, 100, 0));
-  assert(tc_patch_fits(0, 1, 2, 0));
-  assert(!tc_patch_fits(0, 1, 1, 0)); // no data at all
-  assert(!tc_patch_fits(0, 1, 0, 0));
-}
-
-static void test_tc_patch_fits_edges(void) {
-  assert(!tc_patch_fits(0, 0, 100, 8)); // an empty patch
-  // off + len wraps 32 bits: still refused.
-  assert(!tc_patch_fits(0xFFFFFFF0u, 32, 100, 8));
-  assert(!tc_patch_fits(0xFFFFFFF0u, 32, 0xFFFFFFFFu, 8));
-  assert(!tc_patch_fits(16, 0xFFFFFFF8u, 0xFFFFFFFFu, 8));
+static void test_store_chunk_differs(void) {
+  _Alignas(8) __u8 a[SECRET_CHUNK_LEN], b[SECRET_CHUNK_LEN];
+  for (int i = 0; i < SECRET_CHUNK_LEN; i++)
+    a[i] = b[i] = (__u8)(i * 7 + 3);
+  assert(!store_chunk_differs(a, b));
+  for (int i = 0; i < SECRET_CHUNK_LEN; i++)
+    for (int bit = 0; bit < 8; bit++) {
+      b[i] ^= (__u8)(1 << bit);
+      assert(store_chunk_differs(a, b));
+      b[i] ^= (__u8)(1 << bit);
+    }
+  assert(!store_chunk_differs(a, b));
 }
 
 static void test_tc_entry_expired(void) {
@@ -645,29 +602,9 @@ static void test_tc_entry_expired(void) {
   assert(!tc_entry_expired(t0, t0, XOR_PENDING_TTL_NS));
   assert(!tc_entry_expired(t0 + XOR_PENDING_TTL_NS, t0, XOR_PENDING_TTL_NS));
   assert(tc_entry_expired(t0 + XOR_PENDING_TTL_NS + 1, t0, XOR_PENDING_TTL_NS));
-  assert(!tc_entry_expired(t0 + XOR_PENDING_TTL_NS + 1, t0, TC_PENDING_TTL_NS));
+  assert(!tc_entry_expired(t0 + XOR_PENDING_TTL_NS + 1, t0, XOR_PENDING_TTL_NS + 1));
   // An entry stamped after now (another CPU's clock read) is not expired.
   assert(!tc_entry_expired(t0, t0 + 10, XOR_PENDING_TTL_NS));
-}
-
-static void test_tc_tag_action(void) {
-  const __u64 now = 5000000000000ULL;
-  // Tag in this segment: payload [1000, 1100), tag at [1080, 1096).
-  assert(tc_tag_action(1000, 100, 1080, now, now) == TC_TAG_PATCH);
-  assert(tc_tag_action(1000, 100, 1084, now, now) == TC_TAG_PATCH); // last 16 bytes
-  // In a later segment, or a pure ACK before it.
-  assert(tc_tag_action(1000, 100, 1100, now, now) == TC_TAG_WAIT);
-  assert(tc_tag_action(1000, 0, 1000, now, now) == TC_TAG_WAIT);
-  assert(tc_tag_action(1000, 100, 9000, now, now) == TC_TAG_WAIT);
-  // Split across this segment and the next.
-  assert(tc_tag_action(1000, 100, 1085, now, now) == TC_TAG_DROP);
-  // The segment starts past the tag: it left unpatched.
-  assert(tc_tag_action(1000, 100, 990, now, now) == TC_TAG_DROP);
-  // Expired.
-  assert(tc_tag_action(1000, 100, 1080, now, now - TC_PENDING_TTL_NS - 1) == TC_TAG_DROP);
-  // Sequence numbers wrap.
-  assert(tc_tag_action(0xFFFFFFF0U, 100, 0x00000010U, now, now) == TC_TAG_PATCH);
-  assert(tc_tag_action(0x00000010U, 100, 0xFFFFFFF0U, now, now) == TC_TAG_DROP);
 }
 
 // ============================================================================
@@ -1054,55 +991,33 @@ static struct gf128 block_delta_ref(const __u8 *delta, __u32 b, __u32 sec_off,
 }
 
 static void test_ghash_block_delta64(void) {
-  __u8 xor_delta[SECRET_MAX_LEN];
-  for (int i = 0; i < SECRET_MAX_LEN; i++)
+  __u8 xor_delta[ENGINE_WIN_LEN];
+  for (int i = 0; i < ENGINE_WIN_LEN; i++)
     xor_delta[i] = (__u8)(i * 37 + 1); // no zero bytes, so a miss shows
 
   // The inline xor_delta window: every patch at every offset in the first
   // 400 bytes, against every block it can touch and its neighbours, and
   // blocks past 1023 (the old byte-wise gather's 10-bit mask) up to the
   // last one an 11-bit exponent covers, and past it (masked).
-  for (__u32 len = 1; len <= SECRET_MAX_LEN; len++) {
+  for (__u32 len = 1; len <= ENGINE_WIN_LEN; len++) {
     for (__u32 sec_off = 0; sec_off < 400; sec_off++)
       for (__u32 b = 0; b < 35; b++) {
         struct gf128 want = block_delta_ref(xor_delta, b, sec_off, len), got;
-        ghash_block_delta64(xor_delta, SECRET_MAX_LEN - 1, b, sec_off, len, &got);
+        ghash_block_delta64(xor_delta, ENGINE_WIN_LEN - 1, 0, b, sec_off, len, &got);
         assert(gf_eq(&want, &got));
       }
     // And offsets so large that a 32-bit sec_off + len wraps.
     static const __u32 offs[] = {16352, 16367, 16368, 16383, 16384, 18400, 32750,
-                                 0xFFFFFFFFu - SECRET_MAX_LEN, 0xFFFFFFF0u,
+                                 0xFFFFFFFFu - ENGINE_WIN_LEN, 0xFFFFFFF0u,
                                  0xFFFFFFFFu};
     static const __u32 blocks[] = {0,    1,    1022, 1023, 1024,       1025,
                                    1150, 2046, 2047, 2048, 0xFFFFFFFFu};
     for (unsigned o = 0; o < sizeof(offs) / sizeof(offs[0]); o++)
       for (unsigned k = 0; k < sizeof(blocks) / sizeof(blocks[0]); k++) {
         struct gf128 want = block_delta_ref(xor_delta, blocks[k], offs[o], len), got;
-        ghash_block_delta64(xor_delta, SECRET_MAX_LEN - 1, blocks[k], offs[o], len, &got);
+        ghash_block_delta64(xor_delta, ENGINE_WIN_LEN - 1, 0, blocks[k], offs[o], len, &got);
         assert(gf_eq(&want, &got));
       }
-  }
-
-  // A ring of two 256-byte chunks (a delta longer than any window): chunk c
-  // of the patch's delta at (c * 256) & 511. The ring holds the chunk of a
-  // block's first delta byte and the next, which is all of the block's.
-  static __u8 delta[8192];
-  rng_bytes(delta, sizeof(delta));
-  for (int t = 0; t < 4000; t++) {
-    __u32 len = 1 + rng64() % 8000;
-    __u32 sec_off = rng64() % 20000;
-    __u32 first = sec_off / 16, last = (sec_off + len - 1) / 16;
-    __u32 b = first + rng64() % (last - first + 1);
-    __u8 ring[512];
-    memset(ring, 0xEE, sizeof(ring));
-    int64_t d0 = (int64_t)b * 16 - sec_off; // the block's first delta byte
-    __u32 c = d0 < 0 ? 0 : (__u32)d0 / 256;
-    for (__u32 cc = c; cc <= c + 1 && cc * 256 < len; cc++)
-      memcpy(ring + (cc * 256) % 512, delta + cc * 256,
-             len - cc * 256 < 256 ? len - cc * 256 : 256);
-    struct gf128 want = block_delta_ref(delta, b, sec_off, len), got;
-    ghash_block_delta64(ring, 511, b, sec_off, len, &got);
-    assert(gf_eq(&want, &got));
   }
 }
 
@@ -1136,7 +1051,7 @@ static int engine_span_delta(const struct engine_key *k, const __u8 *delta,
   struct gf128 acc = {0, 0};
   for (__u32 i = 0; i < s.count; i++) {
     struct gf128 d;
-    ghash_block_delta64(delta, win_mask, s.first + i, sec_off, len, &d);
+    ghash_block_delta64(delta, win_mask, 0, s.first + i, sec_off, len, &d);
     gf_xor(&acc, &d);
     gf128_table_mul(&acc, &k->ht, rem4);
   }
@@ -1232,7 +1147,7 @@ static void test_ghash_span_vs_naive(void) {
     __u32 sec_off = rng64() % ct_len;
     __u32 len = 1 + rng64() % (ct_len - sec_off);
     if (t % 2)
-      len = 1 + len % 300; // placeholder-sized, more often
+      len = 1 + (len - 1) % 300; // placeholder-sized, more often
     check_span(&k, sec_off, len, ct_len);
   }
 }
@@ -1279,14 +1194,14 @@ static void test_ghash_span_vs_definition(void) {
   struct engine_key k;
   engine_key_init(&k, &h);
   struct gf128 got3, got4;
-  static __u8 win[SECRET_MAX_LEN];
+  static __u8 win[ENGINE_WIN_LEN];
   memset(win, 0, sizeof(win));
   memcpy(win, c, 64);
-  assert(engine_span_delta(&k, win, SECRET_MAX_LEN - 1, 0, 64, 64, &got3));
+  assert(engine_span_delta(&k, win, ENGINE_WIN_LEN - 1, 0, 64, 64, &got3));
   struct gf128 z3 = ref_ghash(&h, NULL, 0, (const __u8[64]){0}, 64);
   gf_xor(&got3, &z3);
   assert(gf_eq(&got3, &want3));
-  assert(engine_span_delta(&k, win, SECRET_MAX_LEN - 1, 0, 60, 60, &got4));
+  assert(engine_span_delta(&k, win, ENGINE_WIN_LEN - 1, 0, 60, 60, &got4));
   struct gf128 z4 = ref_ghash(&h, a, 20, (const __u8[60]){0}, 60);
   gf_xor(&got4, &z4);
   assert(gf_eq(&got4, &want4));
@@ -1309,15 +1224,15 @@ static void test_ghash_span_vs_definition(void) {
       struct gf128 sum = {0, 0};
       __u32 npatch = 1 + t, at = rng64() % 40;
       for (__u32 p = 0; p < npatch && at < ct_len; p++) {
-        __u32 len = 1 + rng64() % SECRET_MAX_LEN;
+        __u32 len = 1 + rng64() % ENGINE_WIN_LEN;
         if (len > ct_len - at)
           len = ct_len - at;
-        __u8 d[SECRET_MAX_LEN] = {0};
+        __u8 d[ENGINE_WIN_LEN] = {0};
         rng_bytes(d, len);
         for (__u32 i = 0; i < len; i++)
           patched[at + i] ^= d[i];
         struct gf128 one;
-        assert(engine_span_delta(&k, d, SECRET_MAX_LEN - 1, at, len, ct_len, &one));
+        assert(engine_span_delta(&k, d, ENGINE_WIN_LEN - 1, at, len, ct_len, &one));
         gf_xor(&sum, &one);
         at += len + rng64() % (ct_len / 4 + 1); // 0: the next patch shares a block
       }
@@ -1362,9 +1277,9 @@ static void test_ghash_span_vs_go_gcm(void) {
        "d3b0fe8a774f303e43e6bf600e9c1944"},
   };
   for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
-    __u8 hb[16], wb[16], d[SECRET_MAX_LEN] = {0};
+    __u8 hb[16], wb[16], d[ENGINE_WIN_LEN] = {0};
     __u32 len = strlen(v[i].delta) / 2;
-    assert(len <= SECRET_MAX_LEN);
+    assert(len <= ENGINE_WIN_LEN);
     hex_to_bytes(v[i].h, hb, 16);
     hex_to_bytes(v[i].want, wb, 16);
     hex_to_bytes(v[i].delta, d, len);
@@ -1373,9 +1288,216 @@ static void test_ghash_span_vs_go_gcm(void) {
     gf128_load(wb, &want);
     struct engine_key k;
     engine_key_init(&k, &h);
-    assert(engine_span_delta(&k, d, SECRET_MAX_LEN - 1, v[i].off, len, v[i].ct_len, &got));
+    assert(engine_span_delta(&k, d, ENGINE_WIN_LEN - 1, v[i].off, len, v[i].ct_len, &got));
     assert(gf_eq(&got, &want));
   }
+}
+
+// A secret store entry for the ring tests: its delta (0 past len, as sync
+// writes it), and a chunk the store is missing (-1: none).
+struct test_entry {
+  __u8 delta[32768];
+  __u32 len;
+  int missing;
+};
+
+// The ring of two chunks as tc's engine keeps it (ghash_ring_ensure).
+struct test_ring {
+  __u8 win[GHASH_RING_LEN];
+  __u32 chunk[2]; // chunk index + 1 held in each half, 0: none
+  __u32 loads;
+};
+
+static int ring_ensure(struct test_ring *r, const struct test_entry *e, __u32 c) {
+  __u32 slot = c & 1;
+  if (r->chunk[slot] == c + 1)
+    return 1;
+  if ((int)c == e->missing || (c + 1) * SECRET_CHUNK_LEN > sizeof(e->delta))
+    return 0;
+  memcpy(r->win + slot * SECRET_CHUNK_LEN, e->delta + c * SECRET_CHUNK_LEN,
+         SECRET_CHUNK_LEN);
+  r->chunk[slot] = c + 1;
+  r->loads++;
+  return 1;
+}
+
+// Block b of a store-backed span, as tc's ghash_span_block reads it: the
+// chunks of its first and last span bytes loaded, then the window read.
+static int ring_block(struct test_ring *r, const struct test_entry *e,
+                      __u32 ct_off, __u32 len, __u32 delta_off, __u32 b,
+                      struct gf128 *out) {
+  __u32 lo, hi;
+  if (ghash_block_chunks(ct_off, len, delta_off, b, &lo, &hi) &&
+      (!ring_ensure(r, e, lo) || !ring_ensure(r, e, hi)))
+    return 0;
+  ghash_block_delta64(r->win, GHASH_RING_LEN - 1, delta_off, b, ct_off, len, out);
+  return 1;
+}
+
+static struct test_entry ring_entry;
+
+// Every block of the span, read through a fresh ring, against the entry's
+// bytes; each chunk of [delta_off, delta_off + len) loaded once, no other.
+static void check_ring_span(__u32 ct_off, __u32 len, __u32 delta_off) {
+  struct test_ring r;
+  memset(&r, 0, sizeof(r));
+  memset(r.win, 0xEE, sizeof(r.win));
+  for (__u32 b = ct_off / 16; b <= (ct_off + len - 1) / 16; b++) {
+    struct gf128 got;
+    assert(ring_block(&r, &ring_entry, ct_off, len, delta_off, b, &got));
+    struct gf128 want = block_delta_ref(ring_entry.delta + delta_off, b, ct_off, len);
+    if (!gf_eq(&want, &got))
+      printf("\n    ct_off=%u len=%u delta_off=%u block=%u", ct_off, len, delta_off, b);
+    assert(gf_eq(&want, &got));
+  }
+  __u32 chunks = (delta_off + len - 1) / SECRET_CHUNK_LEN - delta_off / SECRET_CHUNK_LEN + 1;
+  assert(r.loads == chunks);
+}
+
+static void test_ghash_block_chunks(void) {
+  __u32 lo, hi;
+  // A block before, inside, across the end of the span.
+  assert(!ghash_block_chunks(32, 10, 0, 1, &lo, &hi));
+  assert(ghash_block_chunks(32, 10, 0, 2, &lo, &hi) && lo == 0 && hi == 0);
+  assert(!ghash_block_chunks(32, 10, 0, 3, &lo, &hi));
+  // Delta bytes 250 .. 265 straddle chunks 0 and 1.
+  assert(ghash_block_chunks(0, 100, 250, 0, &lo, &hi) && lo == 0 && hi == 1);
+  // The first block of a span starting mid-block, deep in its entry.
+  assert(ghash_block_chunks(7, 20, 1000, 0, &lo, &hi) && lo == 3 && hi == 3);
+  assert(ghash_block_chunks(7, 20, 1010, 1, &lo, &hi) && lo == 3 && hi == 4); // 1019 .. 1029
+  assert(ghash_block_chunks(7, 20, 1016, 1, &lo, &hi) && lo == 4 && hi == 4); // 1025 .. 1035
+  // Blocks past the 11-bit mask wrap like ghash_block_delta64's.
+  assert(ghash_block_chunks(0, 16, 0, GHASH_MAX_CT_BLOCKS + 1, &lo, &hi) && lo == 0);
+}
+
+static void test_ghash_ring_spans(void) {
+  ring_entry.len = sizeof(ring_entry.delta) - SECRET_CHUNK_LEN;
+  ring_entry.missing = -1;
+  rng_bytes(ring_entry.delta, ring_entry.len);
+  memset(ring_entry.delta + ring_entry.len, 0, sizeof(ring_entry.delta) - ring_entry.len);
+
+  // Spans crossing chunk boundaries at every offset: delta_off around
+  // them, every block alignment of ct_off, lengths around chunk sizes.
+  static const __u32 doffs[] = {0, 1, 15, 16, 17, 100, 240, 241, 255, 256, 257, 511, 512, 1000};
+  static const __u32 lens[] = {1, 2, 15, 16, 17, 31, 32, 33, 239, 240, 241,
+                               255, 256, 257, 511, 512, 513, 1000};
+  for (unsigned d = 0; d < sizeof(doffs) / sizeof(doffs[0]); d++)
+    for (unsigned l = 0; l < sizeof(lens) / sizeof(lens[0]); l++)
+      for (__u32 a = 0; a < 16; a++)
+        for (__u32 base = 0; base <= 32; base += 32)
+          check_ring_span(base + a, lens[l], doffs[d]);
+  // Every delta_off in two chunks, for one length that crosses a boundary.
+  for (__u32 doff = 0; doff < 2 * SECRET_CHUNK_LEN; doff++)
+    for (__u32 a = 0; a < 16; a++)
+      check_ring_span(a, 40, doff);
+  // Long spans, up to a whole record.
+  static const __u32 long_lens[] = {4096, 4097, 16384, 16384 + 256};
+  for (unsigned l = 0; l < 4; l++)
+    for (__u32 a = 0; a < 16; a += 5)
+      check_ring_span(a, long_lens[l], 7 + a);
+
+  // The last chunk partial: a span ending at its entry's end (bytes past
+  // the entry's len are 0 in the store, and outside the span anyway).
+  check_ring_span(3, ring_entry.len - 300, 300);
+
+  // A missing chunk inside the span: every block before the one that needs
+  // it reads, that one fails. Outside the span: nothing fails.
+  for (int t = 0; t < 300; t++) {
+    __u32 len = 1 + rng64() % 3000, doff = rng64() % 5000, ct_off = rng64() % 64;
+    __u32 c0 = doff / SECRET_CHUNK_LEN, c1 = (doff + len - 1) / SECRET_CHUNK_LEN;
+    ring_entry.missing = (int)(c0 + rng64() % (c1 - c0 + 1));
+    struct test_ring r;
+    memset(&r, 0, sizeof(r));
+    int failed = 0;
+    for (__u32 b = ct_off / 16; b <= (ct_off + len - 1) / 16 && !failed; b++) {
+      struct gf128 got;
+      __u32 lo, hi;
+      assert(ghash_block_chunks(ct_off, len, doff, b, &lo, &hi));
+      int needs = (int)lo == ring_entry.missing || (int)hi == ring_entry.missing;
+      failed = !ring_block(&r, &ring_entry, ct_off, len, doff, b, &got);
+      assert(failed == needs);
+    }
+    assert(failed);
+    ring_entry.missing = (int)c1 + 1 + (int)(rng64() % 3); // after the span
+    check_ring_span(ct_off, len, doff);
+    if (c0 > 0) {
+      ring_entry.missing = (int)c0 - 1; // before it
+      check_ring_span(ct_off, len, doff);
+    }
+  }
+  ring_entry.missing = -1;
+}
+
+// The tag delta of a store-backed span, as tc_ghash_stage computes it: the
+// engine with the ring as its delta source. Returns 0 when refused (out of
+// the ciphertext, or a chunk missing).
+static int store_span_delta(const struct engine_key *k, const struct test_entry *e,
+                            __u32 ct_off, __u32 len, __u32 delta_off,
+                            __u32 ct_len, struct gf128 *out) {
+  struct ghash_span s;
+  if (!ghash_span_plan(ct_off, len, ct_len, &s))
+    return 0;
+  struct test_ring r;
+  memset(&r, 0, sizeof(r));
+  struct gf128 acc = {0, 0};
+  for (__u32 i = 0; i < s.count; i++) {
+    struct gf128 d;
+    if (!ring_block(&r, e, ct_off, len, delta_off, s.first + i, &d))
+      return 0;
+    gf_xor(&acc, &d);
+    gf128_table_mul(&acc, &k->ht, rem4);
+  }
+  struct gf128_table scratch;
+  for (__u32 bit = 0; bit < GHASH_POW_BITS; bit++)
+    if ((s.exp >> bit) & 1)
+      mul_by(&acc, &k->pow[bit], &scratch);
+  *out = acc;
+  return 1;
+}
+
+static void test_ghash_store_spans_vs_definition(void) {
+  // Up to four spans from different entries (the delta offsets of
+  // placeholders continued from an earlier record or write) in records up
+  // to the largest TLS 1.2 one: the XOR of the spans' tag deltas is
+  // GHASH(A, C') ^ GHASH(A, C).
+  static struct test_entry entries[4];
+  for (int i = 0; i < 4; i++) {
+    entries[i].len = sizeof(entries[i].delta) - SECRET_CHUNK_LEN;
+    entries[i].missing = -1;
+    rng_bytes(entries[i].delta, entries[i].len);
+  }
+  static __u8 ct[TLS_MAX_RECORD_LEN], patched[TLS_MAX_RECORD_LEN];
+  static const __u32 sizes[] = {17, 300, 4096, 16384 + 256, TLS_MAX_RECORD_LEN - 8 - 16};
+  for (unsigned sz = 0; sz < sizeof(sizes) / sizeof(sizes[0]); sz++)
+    for (int t = 0; t < 6; t++) {
+      __u32 ct_len = sizes[sz];
+      struct gf128 h = rng_gf128();
+      struct engine_key k;
+      engine_key_init(&k, &h);
+      __u8 aad[13];
+      rng_bytes(aad, 13);
+      rng_bytes(ct, ct_len);
+      memcpy(patched, ct, ct_len);
+      struct gf128 sum = {0, 0};
+      __u32 at = rng64() % 20;
+      for (int p = 0; p < 4 && at < ct_len; p++) {
+        __u32 len = t < 3 ? 1 + rng64() % 600 : 1 + rng64() % (ct_len - at);
+        if (len > ct_len - at)
+          len = ct_len - at;
+        __u32 doff = rng64() % 3000;
+        const struct test_entry *e = &entries[p];
+        for (__u32 i = 0; i < len; i++)
+          patched[at + i] ^= e->delta[doff + i];
+        struct gf128 one;
+        assert(store_span_delta(&k, e, at, len, doff, ct_len, &one));
+        gf_xor(&sum, &one);
+        at += len + rng64() % 300; // 0: the next span shares a block
+      }
+      struct gf128 before = ref_ghash(&h, aad, 13, ct, ct_len);
+      struct gf128 after = ref_ghash(&h, aad, 13, patched, ct_len);
+      gf_xor(&after, &before);
+      assert(gf_eq(&sum, &after));
+    }
 }
 
 // ============================================================================
@@ -2176,13 +2298,6 @@ int main(void) {
   RUN_TEST(test_hosts_match_both_empty);
   RUN_TEST(test_hosts_match_different_lengths);
 
-  printf("clamp_write_len:\n");
-  RUN_TEST(test_clamp_one);
-  RUN_TEST(test_clamp_max);
-  RUN_TEST(test_clamp_zero_wraps);
-  RUN_TEST(test_clamp_overflow_wraps);
-  RUN_TEST(test_clamp_exhaustive);
-
   printf("is_kloak_prefix:\n");
   RUN_TEST(test_prefix_valid);
   RUN_TEST(test_prefix_single_colon);
@@ -2200,10 +2315,9 @@ int main(void) {
   RUN_TEST(test_prescan_chunks_tile_positions);
   RUN_TEST(test_prescan_scan_len_bounds);
 
-  printf("patch_delta:\n");
+  printf("placeholder delta:\n");
   RUN_TEST(test_patch_tail_mask);
   RUN_TEST(test_patch_delta_raw);
-  RUN_TEST(test_patch_delta_every_len);
   RUN_TEST(test_patch_delta_hpack_tail);
 
   printf("gf128_mul:\n");
@@ -2223,14 +2337,10 @@ int main(void) {
   RUN_TEST(test_tls_reclen_match_known_nonce);
   RUN_TEST(test_tls_reclen_match_unknown_nonce);
   RUN_TEST(test_tls_reclen_match_zero_plaintext);
-  RUN_TEST(test_tc_record_nonce_matched);
-  RUN_TEST(test_tc_record_nonce_memory_bio_no_fit);
-  RUN_TEST(test_tc_record_nonce_anchored_no_fit);
-  RUN_TEST(test_tc_patch_fits_tls12);
-  RUN_TEST(test_tc_patch_fits_tls13);
-  RUN_TEST(test_tc_patch_fits_edges);
+  RUN_TEST(test_tls_send_holds_first_record);
+  RUN_TEST(test_placeholder_tail_fill);
+  RUN_TEST(test_store_chunk_differs);
   RUN_TEST(test_tc_entry_expired);
-  RUN_TEST(test_tc_tag_action);
 
   printf("aes (BoringSSL H recovery):\n");
   RUN_TEST(test_aes128_fips197);
@@ -2253,6 +2363,9 @@ int main(void) {
   RUN_TEST(test_ghash_span_vs_naive);
   RUN_TEST(test_ghash_span_vs_definition);
   RUN_TEST(test_ghash_span_vs_go_gcm);
+  RUN_TEST(test_ghash_block_chunks);
+  RUN_TEST(test_ghash_ring_spans);
+  RUN_TEST(test_ghash_store_spans_vs_definition);
 
   printf("tls_parse_sni (SNI check):\n");
   RUN_TEST(test_sni_go);

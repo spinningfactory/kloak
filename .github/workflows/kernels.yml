@@ -4,7 +4,8 @@ name: Kernels
 # series still maintained upstream, from the oldest kloak supports up, on x86
 # and arm64, with and without BPF_DEBUG. The verifier is what differs most
 # between kernels: a program it accepts on one can be rejected on the next
-# (tc_ghash_update on 7.2), and its cost moves a lot (TestVerifierBudget).
+# (kloak's former tc GHASH program was, on 7.2), and its cost moves a lot
+# (TestVerifierBudget).
 #
 # The kernels come from github.com/cilium/ci-kernels, read on every run: its
 # list follows kernel.org's (mainline, stable and every longterm series), so

@@ -72,10 +72,14 @@ test: deps
 test-linux: lima-ensure
 	$(MAKE) lima-exec CMD="cd $(LIMA_WORKDIR) && go test -v ./..."
 
-# Run eBPF helper unit tests (pure C, no Linux/BPF required)
+# Run eBPF helper unit tests (pure C, no Linux/BPF required): helpers.h and
+# the tc ledger helpers (ledger.h). ledger_test is built with -O2: its
+# AES-GCM stream checks take ~25 s unoptimized, ~3 s optimized.
 test-bpf-helpers:
 	gcc -Wall -Werror -o /tmp/helpers_test pkg/ebpf/bpf/helpers_test.c
 	/tmp/helpers_test
+	gcc -Wall -Wextra -Werror -O2 -o /tmp/ledger_test pkg/ebpf/bpf/ledger_test.c
+	/tmp/ledger_test
 
 # Build a tiny Go binary against every supported Go version × arch using
 # Docker. Outputs ELF fixtures to pkg/ebpf/testdata/go-tls-fixtures/.
@@ -399,7 +403,7 @@ help:
 	@echo "Test targets:"
 	@echo "  test             - Run unit tests"
 	@echo "  test-linux       - Run tests in Lima VM (needed for eBPF tests)"
-	@echo "  test-bpf-helpers - Run eBPF helper C unit tests"
+	@echo "  test-bpf-helpers - Run eBPF helper C unit tests (helpers.h, ledger.h)"
 	@echo ""
 	@echo "k3d-based e2e (k8s tests; macOS-friendly via Docker):"
 	@echo "  e2e              - Full e2e: setup + run + cleanup"

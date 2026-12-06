@@ -20,17 +20,30 @@
 //     what preserves TestEBPFHttp2HpackOverPadding as a regression guard —
 //     an over-padded header block is rejected by the h2 decoder exactly as
 //     the AWS ALB fronting httpbin.org used to reject it.
+//
+// With VERIFY_JWT_KEY set (an RSA public key, PEM), it also logs one JSON
+// line per request (jwtCheck): the length and SHA-256 of the secret headers
+// it received, and whether the Authorization header's bearer token is an
+// RS256 JWT signed by that key. TestEBPFJWTBearer reads these lines: they
+// describe what arrived, independently of what the client prints.
 package main
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"log"
 	"math/big"
 	"net/http"
@@ -38,6 +51,101 @@ import (
 	"strings"
 	"time"
 )
+
+// loggedHeaders are the headers jwtCheck describes.
+// X-Blocked-Key is the Bun demo's blocked secret (examples/demo-bun).
+var loggedHeaders = []string{"Authorization", "X-Secret-Allowed", "X-Secret-Blocked", "X-Blocked-Key"}
+
+// headerDigest describes a header's value without printing it.
+type headerDigest struct {
+	Len    int    `json:"len"`
+	SHA256 string `json:"sha256"`
+}
+
+// jwtLine is the line logged per request with VERIFY_JWT_KEY set.
+type jwtLine struct {
+	Check   string                  `json:"check"` // always "jwt"
+	Remote  string                  `json:"remote"`
+	Proto   string                  `json:"proto"`
+	Headers map[string]headerDigest `json:"headers"`
+	JWT     string                  `json:"jwt"` // "valid", or why not
+}
+
+// verifyRS256 checks that token is a JWT (header.claims.signature, base64url
+// without padding) whose header names RS256 and whose signature is key's.
+func verifyRS256(token string, key *rsa.PublicKey) error {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return fmt.Errorf("%d segments, want 3", len(parts))
+	}
+	hdr, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return fmt.Errorf("header: %w", err)
+	}
+	var h struct {
+		Alg string `json:"alg"`
+	}
+	if err := json.Unmarshal(hdr, &h); err != nil {
+		return fmt.Errorf("header: %w", err)
+	}
+	if h.Alg != "RS256" {
+		return fmt.Errorf("alg %q, want RS256", h.Alg)
+	}
+	if _, err := base64.RawURLEncoding.DecodeString(parts[1]); err != nil {
+		return fmt.Errorf("claims: %w", err)
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return fmt.Errorf("signature: %w", err)
+	}
+	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	return rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], sig)
+}
+
+// jwtCheck logs what the request's secret headers carried (jwtLine).
+func jwtCheck(key *rsa.PublicKey, r *http.Request) {
+	line := jwtLine{Check: "jwt", Remote: r.RemoteAddr, Proto: r.Proto, Headers: map[string]headerDigest{}}
+	for _, name := range loggedHeaders {
+		if v := r.Header.Get(name); v != "" {
+			sum := sha256.Sum256([]byte(v))
+			line.Headers[name] = headerDigest{Len: len(v), SHA256: hex.EncodeToString(sum[:])}
+		}
+	}
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	switch {
+	case !ok:
+		line.JWT = "no bearer token"
+	default:
+		if err := verifyRS256(token, key); err != nil {
+			line.JWT = err.Error()
+		} else {
+			line.JWT = "valid"
+		}
+	}
+	out, _ := json.Marshal(line)
+	fmt.Println(string(out))
+}
+
+// jwtKey parses VERIFY_JWT_KEY (nil when unset).
+func jwtKey() (*rsa.PublicKey, error) {
+	v := os.Getenv("VERIFY_JWT_KEY")
+	if v == "" {
+		return nil, nil
+	}
+	block, _ := pem.Decode([]byte(v))
+	if block == nil {
+		return nil, errors.New("no PEM block")
+	}
+	k, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	rk, ok := k.(*rsa.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("a %T, want an RSA key", k)
+	}
+	return rk, nil
+}
 
 // selfSignedCert mints an ephemeral ECDSA cert. Clients (the demo and the
 // kubelet readiness probe) connect with verification disabled, so the SAN
@@ -79,6 +187,11 @@ func main() {
 		addr = v
 	}
 
+	key, err := jwtKey()
+	if err != nil {
+		log.Fatalf("VERIFY_JWT_KEY: %v", err)
+	}
+
 	mux := http.NewServeMux()
 
 	// Readiness endpoint for the pod's HTTPS readiness probe.
@@ -91,6 +204,9 @@ func main() {
 	// caller can observe the post-rewrite wire value. Multi-valued headers are
 	// joined with ", " to match httpbin's serialization.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if key != nil {
+			jwtCheck(key, r)
+		}
 		headers := make(map[string]string, len(r.Header))
 		for k, v := range r.Header {
 			headers[k] = strings.Join(v, ", ")

@@ -14,8 +14,8 @@ import (
 // possible CPU, and that the map holds every event.
 func TestDebugCounterMapReadsEveryCPU(t *testing.T) {
 	m := createTestMap(t, "debug_counters")
-	if int(m.MaxEntries()) < len(dataplaneEvents) {
-		t.Fatalf("debug_counters holds %d counters, there are %d events", m.MaxEntries(), len(dataplaneEvents))
+	if int(m.MaxEntries()) < len(debugEvents) {
+		t.Fatalf("debug_counters holds %d counters, there are %d events", m.MaxEntries(), len(debugEvents))
 	}
 	ncpu, err := ciliumebpf.PossibleCPU()
 	if err != nil {
@@ -29,7 +29,7 @@ func TestDebugCounterMapReadsEveryCPU(t *testing.T) {
 	if err := m.Update(uint32(idx), perCPU, ciliumebpf.UpdateAny); err != nil {
 		t.Fatal(err)
 	}
-	vals, err := debugCounterMap{m}.readCounters()
+	vals, err := debugCounterMap{m: m}.readCounters()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestDebugCounterMapReadsEveryCPU(t *testing.T) {
 			want = uint64(ncpu * (ncpu + 1) / 2)
 		}
 		if v != want {
-			t.Errorf("%s: %d, want %d", debugCounterNames[i], v, want)
+			t.Errorf("%s: %d, want %d", dataplaneEvents[i].name, v, want)
 		}
 	}
 }
@@ -50,7 +50,7 @@ func TestDebugCounterMapReadsEveryCPU(t *testing.T) {
 func TestDataplaneEventsCounted(t *testing.T) {
 	objs := loadTestObjects(t)
 	c := newDataplaneCollector()
-	c.setSource(debugCounterMap{objs.DebugCounters})
+	c.setSource(debugCounterMap{m: objs.DebugCounters, ledger: objs.LedgerCounters})
 	before, _ := gatherEvents(t, c)
 
 	// An Ethernet frame of no protocol tc handles: counted, then passed on.
