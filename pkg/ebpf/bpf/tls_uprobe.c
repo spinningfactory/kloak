@@ -354,6 +354,10 @@ enum {
   DBG_XOR_CONT_MATCH,        // a write continued a cut placeholder: referenced
   DBG_XOR_CONT_MISMATCH,     // a write did not continue a cut placeholder (or its entry changed): the rest goes out as it is
   DBG_XOR_CONT_EXPIRED,      // a cut placeholder's continuation came after XOR_CONT_TTL_NS: the rest goes out as it is
+  DBG_XOR_PENDING_REPLACED,  // a write's references replaced by the next write's before a send published them
+  DBG_XOR_PENDING_EXPIRED,   // a memory-BIO write no send published within XOR_PENDING_TTL_NS
+  DBG_XOR_PENDING_STALE_SOCK, // a write's references for a socket closed since: another socket has its address
+  DBG_XOR_CONN_UNBOUND,      // a socket write whose socket the uprobe could not resolve: any send of the process takes it
   DBG_MAX,
 };
 
@@ -762,8 +766,8 @@ struct {
   __type(value, struct tls_conn_state);
 } tls_conn_state SEC(".maps");
 
-// A write's verified placeholders, per process, from the uprobe to the
-// tcp_sendmsg kprobe.
+// A write's verified placeholders, from the uprobe to the tcp_sendmsg
+// kprobe, per (process, socket): see xor_pending.
 struct xor_pending_val {
   __u64 ssl_ptr;
   __u32 tgid;
@@ -784,7 +788,9 @@ struct xor_pending_val {
   __u8  ghash_h[16];
   __u16 cipher_type;        // KLOAK_CIPHER_AES_GCM if h_valid=1, else KLOAK_CIPHER_UNKNOWN
   __u8  nonce_len;          // 0=TLS 1.3, 8=TLS 1.2, 0xFF=unknown
-  __u8  _pad[5];
+  __u8  published;          // 1: the kprobe published the write on a send (xor_pending_replaced)
+  __u8  _pad[4];
+  __u64 sk_cookie;          // the socket's cookie when the uprobe resolved it (0: none yet)
   // The write's verified placeholders, in write_off order, not overlapping:
   // what the tcp_sendmsg kprobe's pending-write slots carry to the tc ledger
   // (struct xor_ref, notes/ledger-design.md "Contracts").
@@ -793,14 +799,47 @@ struct xor_pending_val {
   struct xor_ref refs[XOR_MAX_REFS];
 };
 
-// Per-process pending writes, keyed by tgid. Written by the uprobe
-// (xor_path), read by the tcp_sendmsg kprobe, which publishes them for the
-// tc ledger under the connection's key (ledger_inbox).
+// The connection a write's references are for, as the tcp_sendmsg kprobe
+// sees it: the process and the socket (struct sock *) the write's records
+// leave on (spinningfactory/kloak#383, review finding 7).
+//
+// Keyed by the process alone, another thread's send on another socket of the
+// process took a write's references (published on the wrong connection: the
+// ledger then misfit the write, or patched another connection's record of
+// the same length, which failed its tag), and another thread's write replaced
+// them before their own send (lost). So the uprobe resolves the socket the
+// write is for (xor_write_sock: the fd of an OpenSSL / BoringSSL socket BIO,
+// a Go crypto/tls Conn's *net.TCPConn) and the kprobe takes only its own
+// socket's references.
+//
+// sk is 0 when the uprobe does not know the socket:
+//   - a memory BIO (Node.js, Bun): the TLS library writes the record into a
+//     buffer the application sends later, maybe with other bytes, so the
+//     write has no socket yet. The kprobe publishes it on every connection
+//     the process sends on while it is pending (XOR_PENDING_TTL_NS), and tc
+//     decides it on the one whose next record has its exact length
+//     (ledger_membio_done). Node.js and Bun encrypt and send on their event
+//     loop's thread, so writes reach the kprobe in the order they were
+//     staged; a second connection's write staged before the first one's send
+//     replaces it (counted, xor_pending_replaced): it goes out as written.
+//     TODO(kloak#383): key memory-BIO writes by the BIO and match the
+//     application's send to it, for event loops on several threads.
+//   - a Go Conn whose net.Conn is not a *net.TCPConn (a wrapper: a SOCKS
+//     dialer's conn, TLS in TLS), or a socket the uprobe could not resolve
+//     (counted, xor_conn_unbound): taken by the process's next send on any
+//     socket, as before. TODO(kloak#383): follow known wrappers to their
+//     *net.TCPConn.
+struct xor_pending_key {
+  __u32 tgid;
+  __u32 _pad;
+  __u64 sk; // struct sock *; 0: the socket is not known (see above)
+};
+
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(max_entries, 4096);
 
-  __type(key, __u32);  // tgid (process ID) — cross-thread visible for libuv/Node.js
+  __type(key, struct xor_pending_key);
   __type(value, struct xor_pending_val);
 } xor_pending SEC(".maps");
 
@@ -828,6 +867,8 @@ struct uprobe_chain {
   __u8  h_fresh;        // 1: bpf_h_extract stored this write's H in tls_conn_state
   __u8  memory_bio;     // 1: the TLS library writes to a memory BIO (see xor_pending_val)
   __u8  _pad;
+  __u32 bio_fd;         // OpenSSL / BoringSSL: the socket BIO's fd (0: a memory BIO)
+  __u32 _pad_fd;
   __u64 started_at;        // bpf_ktime_get_ns() before the prescan's first store lookup
   __u32 xor_match_count;   // placeholders the prescan verified (prescan_step)
   __u32 xor_current_match; // index of the next match bpf_xor_path processes
@@ -1249,6 +1290,13 @@ struct go_tls_offsets {
   __u32 h2_hi_off;        // GCM* + off → high 64 bits of H×2 (byte-swapped, arch-dependent)
   __u32 h2_lo_off;        // GCM* + off → low 64 bits of H×2 (byte-swapped, arch-dependent)
   __u32 conn_vers_off;    // Conn* + off → uint16 negotiated TLS version (e.g. 0x0303, 0x0304)
+  // The socket a Conn writes to (go_conn_sock): Conn.conn, a net.Conn
+  // interface, holds a *net.TCPConn, whose netFD holds the fd.
+  __u32 conn_to_netconn;  // Conn* + off → net.Conn interface: itab word (data word at +8)
+  __u32 itab_to_hash;     // itab* + off → uint32 hash of the interface value's dynamic type
+  __u32 tcpconn_hash;     // that hash for *net.TCPConn in this binary; 0: unknown, no socket
+  __u32 tcpconn_to_netfd; // *net.TCPConn + off → *netFD (net.conn.fd)
+  __u32 netfd_to_sysfd;   // netFD* + off → int fd (netFD.pfd + poll.FD.Sysfd)
 };
 
 // Per-binary Go crypto/tls offsets. Shares the tls_binary_key struct with
@@ -1612,6 +1660,62 @@ static __always_inline __u32 ssl_read_fd(__u64 ssl_ptr) {
   if (bpf_probe_read_user(&fd, 4, (void *)(wbio + num_off)) < 0)
     return 0;
   return fd;
+}
+
+#define KLOAK_S_IFMT   0170000
+#define KLOAK_S_IFSOCK 0140000
+
+// task_fd_sock returns the struct sock * behind the current process's fd,
+// 0 if the fd is not open or not a socket: task → files → fdt → fd[fd] →
+// file → socket → sk, the pointer tcp_sendmsg gets (xor_pending_key). The
+// reads are probe reads: a fd closed meanwhile reads as another file or
+// none, which the kprobe's cookie check (xor_pending_val.sk_cookie) or the
+// socket's own references tell apart.
+static __always_inline __u64 task_fd_sock(__u64 fd) {
+  struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+  struct fdtable *fdt = BPF_CORE_READ(task, files, fdt);
+  if (!fdt)
+    return 0;
+  __u32 max_fds = BPF_CORE_READ(fdt, max_fds);
+  if (fd >= max_fds)
+    return 0;
+  struct file **fds = BPF_CORE_READ(fdt, fd);
+  struct file *file = NULL;
+  if (!fds || bpf_probe_read_kernel(&file, sizeof(file), &fds[fd]) < 0 || !file)
+    return 0;
+  __u16 mode = BPF_CORE_READ(file, f_inode, i_mode);
+  if ((mode & KLOAK_S_IFMT) != KLOAK_S_IFSOCK)
+    return 0;
+  struct socket *sock = (struct socket *)BPF_CORE_READ(file, private_data);
+  if (!sock)
+    return 0;
+  return (__u64)BPF_CORE_READ(sock, sk);
+}
+
+// go_conn_sock returns the socket a Go crypto/tls Conn writes to: its
+// net.Conn, if that is a *net.TCPConn (the itab's type hash says so; any
+// other type's fields are not a netFD), → netFD → fd → task_fd_sock. 0 when
+// it is another type or the binary's offsets are not known.
+static __always_inline __u64 go_conn_sock(__u64 conn_ptr) {
+  struct tls_binary_key gk = {};
+  gk.cgroup_id = bpf_get_current_cgroup_id();
+  struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+  gk.exe_inode = BPF_CORE_READ(task, mm, exe_file, f_inode, i_ino);
+  struct go_tls_offsets *off = bpf_map_lookup_elem(&go_tls_offset_config, &gk);
+  if (!off || !off->tcpconn_hash)
+    return 0;
+  __u64 itab = 0, data = 0, netfd = 0;
+  __s64 fd = -1;
+  __u32 hash = 0;
+  if (bpf_probe_read_user(&itab, 8, (void *)(conn_ptr + off->conn_to_netconn)) < 0 || !itab ||
+      bpf_probe_read_user(&hash, 4, (void *)(itab + off->itab_to_hash)) < 0 ||
+      hash != off->tcpconn_hash)
+    return 0;
+  if (bpf_probe_read_user(&data, 8, (void *)(conn_ptr + off->conn_to_netconn + 8)) < 0 || !data ||
+      bpf_probe_read_user(&netfd, 8, (void *)(data + off->tcpconn_to_netfd)) < 0 || !netfd ||
+      bpf_probe_read_user(&fd, 8, (void *)(netfd + off->netfd_to_sysfd)) < 0 || fd < 0)
+    return 0;
+  return task_fd_sock((__u64)fd);
 }
 
 // =============================================================================
@@ -2356,17 +2460,43 @@ next:
     bpf_tail_call(ctx, &prog_array, 1); // Tail-call back to xor_path.
   }
 
-  // All matches processed. Store patches in xor_pending keyed by tgid (process ID).
-  // Uses tgid instead of pid_tgid so the tcp_sendmsg kprobe can find it even if
-  // the socket write happens on a different thread (e.g., Node.js/libuv).
-  __u32 store_tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
-
+  // All matches processed: stage the references for the socket the write
+  // leaves on (xor_pending_key), resolved only now, for writes that have
+  // some. The kprobe of a send on another socket does not take them.
   ch = uprobe_chain_get(0);
   if (!ch || ch->pending.ref_count == 0)
     return 0;
+  struct xor_pending_key pk = {};
+  pk.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+  __u8 membio = ch->memory_bio;
+  if (ch->chain_type == CHAIN_GO_TLS)
+    pk.sk = go_conn_sock(ch->ssl_ptr);
+  else if (!membio)
+    pk.sk = task_fd_sock(ch->bio_fd);
+  // Not BPF_CORE_READ((struct sock *)pk.sk, ...): its access-index builtin
+  // would make pk.sk, a local struct's field, a CO-RE relocation too.
+  struct sock *wsk = (struct sock *)pk.sk;
+  __u64 cookie = 0;
+  if (wsk)
+    cookie = BPF_CORE_READ(wsk, __sk_common.skc_cookie.counter);
+  else if (!membio)
+    dbg_inc(DBG_XOR_CONN_UNBOUND);
 
+  // References no send published yet are lost when replaced: a memory-BIO
+  // write whose send has not come (see xor_pending_key), a write whose sends
+  // all failed, or two goroutines writing to one Go Conn at once (Write's
+  // uprobe runs before its lock: TODO(kloak#383) key Go writes by goroutine).
+  struct xor_pending_val *old = bpf_map_lookup_elem(&xor_pending, &pk);
+  if (old && !old->published &&
+      !tc_entry_expired(bpf_ktime_get_ns(), old->created_at, XOR_PENDING_TTL_NS))
+    dbg_inc(DBG_XOR_PENDING_REPLACED);
+
+  ch = uprobe_chain_get(0);
+  if (!ch)
+    return 0;
+  ch->pending.sk_cookie = cookie;
   // ssl_ptr, tgid, active already set during mi=0 initialization.
-  bpf_map_update_elem(&xor_pending, &store_tgid, &ch->pending, BPF_ANY);
+  bpf_map_update_elem(&xor_pending, &pk, &ch->pending, BPF_ANY);
 
   dbg_inc(DBG_XOR_DELTA_DONE);
   return 0;
@@ -3052,9 +3182,10 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
 //
 // SSL_write → encrypt → write()/send() → tcp_sendmsg (this kprobe) → kernel TCP
 //
-// The uprobe stages a write's references in xor_pending[tgid]. This kprobe
-// checks them against the socket the write leaves on (socket_filter_refs),
-// finds the connection's GHASH key H, and publishes them, anchored at the
+// The uprobe stages a write's references in xor_pending[(tgid, socket)]
+// (xor_pending_key). This kprobe takes its own socket's, checks them against
+// the socket the write leaves on (socket_filter_refs), finds the
+// connection's GHASH key H, and publishes them, anchored at the
 // socket's write_seq, in a slot of ledger_inbox[(dst_ip, src_port, dst_port,
 // cgroup_id)], where tc finds them by packet headers (ledger_publish).
 // -----------------------------------------------------------------------------
@@ -3064,27 +3195,6 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   __u64 pid_tgid = bpf_get_current_pid_tgid();
   __u32 tgid = (__u32)(pid_tgid >> 32);
 
-  struct xor_pending_val *pending = bpf_map_lookup_elem(&xor_pending, &tgid);
-  if (!pending || pending->ref_count == 0) {
-    dbg_inc(DBG_KPROBE_BRIDGE_NO_ENTRY);
-    return 0;
-  }
-
-  // TTL cleanup: for memory BIO apps, xor_pending persists across tcp_sendmsg
-  // calls. Delete stale entries (XOR_PENDING_TTL_NS) to bound kprobe overhead.
-  // The encrypt→writev gap is typically <10ms.
-  if (pending->memory_bio &&
-      tc_entry_expired(bpf_ktime_get_ns(), pending->created_at, XOR_PENDING_TTL_NS)) {
-    bpf_map_delete_elem(&xor_pending, &tgid);
-    return 0;
-  }
-
-#ifdef KLOAK_DEBUG
-  bpf_printk("kloak [2-KPROBE] FOUND xor_pending tgid=%u refs=%u ssl=%llx",
-             tgid, pending->ref_count, pending->ssl_ptr);
-#endif
-
-  // Read source port from struct sock (first argument of tcp_sendmsg).
   // tcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
   void *sk;
   __u64 size = 0;
@@ -3098,6 +3208,48 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   return 0;
 #endif
   if (!sk) return 0;
+
+  // This socket's pending write, else one whose socket the uprobe did not
+  // know (a memory BIO's: see xor_pending_key).
+  struct xor_pending_key pk = {};
+  pk.tgid = tgid;
+  pk.sk = (__u64)sk;
+  struct xor_pending_val *pending = bpf_map_lookup_elem(&xor_pending, &pk);
+  if (!pending) {
+    pk.sk = 0;
+    pending = bpf_map_lookup_elem(&xor_pending, &pk);
+  }
+  if (!pending || pending->ref_count == 0) {
+    dbg_inc(DBG_KPROBE_BRIDGE_NO_ENTRY);
+    return 0;
+  }
+
+  // TTL cleanup: for memory BIO apps, xor_pending persists across tcp_sendmsg
+  // calls. Delete stale entries (XOR_PENDING_TTL_NS) to bound kprobe overhead.
+  // The encrypt→writev gap is typically <10ms. One no send published is
+  // a write whose placeholders went out as written.
+  if (pending->memory_bio &&
+      tc_entry_expired(bpf_ktime_get_ns(), pending->created_at, XOR_PENDING_TTL_NS)) {
+    if (!pending->published)
+      dbg_inc(DBG_XOR_PENDING_EXPIRED);
+    bpf_map_delete_elem(&xor_pending, &pk);
+    return 0;
+  }
+
+  // The socket closed since the uprobe resolved it, and this one has its
+  // address: the references are not this connection's. A cookie the socket
+  // did not have yet at the uprobe (0) proves nothing either way.
+  if (pk.sk && pending->sk_cookie &&
+      BPF_CORE_READ((struct sock *)sk, __sk_common.skc_cookie.counter) != pending->sk_cookie) {
+    dbg_inc(DBG_XOR_PENDING_STALE_SOCK);
+    bpf_map_delete_elem(&xor_pending, &pk);
+    return 0;
+  }
+
+#ifdef KLOAK_DEBUG
+  bpf_printk("kloak [2-KPROBE] FOUND xor_pending tgid=%u sk=%llx refs=%u",
+             tgid, pk.sk, pending->ref_count);
+#endif
 
   // Read source port: struct sock → __sk_common.skc_num (host byte order).
   __u16 src_port_h = 0;
@@ -3117,7 +3269,7 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   // Save values from xor_pending before helper calls invalidate the pointer.
   __u32 zero = 0;
 
-  pending = bpf_map_lookup_elem(&xor_pending, &tgid);
+  pending = bpf_map_lookup_elem(&xor_pending, &pk);
   if (!pending) return 0;
 
   __u64 ssl_ptr = pending->ssl_ptr;
@@ -3131,7 +3283,7 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
   if (!st) return 0;
 
-  pending = bpf_map_lookup_elem(&xor_pending, &tgid);
+  pending = bpf_map_lookup_elem(&xor_pending, &pk);
   if (!pending) return 0;
 
   // Read TCP write_seq to identify the exact segment in tc_egress.
@@ -3159,13 +3311,13 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   // tcp_sendmsg is still bridged on its own.
   if (socket_filter_refs((__u64)sk, is_membio) == 0) {
     if (!is_membio)
-      bpf_map_delete_elem(&xor_pending, &tgid);
+      bpf_map_delete_elem(&xor_pending, &pk);
     return 0;
   }
   st = bpf_map_lookup_elem(&kprobe_stage, &zero);
   if (!st) return 0;
 
-  pending = bpf_map_lookup_elem(&xor_pending, &tgid);
+  pending = bpf_map_lookup_elem(&xor_pending, &pk);
   if (!pending) return 0;
 
   // Extract H before publishing the write. If H extraction fails, the write
@@ -3324,12 +3476,14 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
 #ifdef KLOAK_DEBUG
         bpf_printk("kloak [2-KPROBE] H-fail: 4hop wrl null ssl=%llx off=%u", ssl_ptr, offsets->ssl_to_wrl);
 #endif
+        dbg_inc(DBG_KPROBE_BRIDGE_H_FAIL);
         return 0;
       }
       if (bpf_probe_read_user(&ptr, 8, (void *)(wrl + offsets->wrl_to_enc_ctx)) < 0 || !ptr) {
 #ifdef KLOAK_DEBUG
         bpf_printk("kloak [2-KPROBE] H-fail: 4hop enc_ctx null wrl=%llx off=%u", wrl, offsets->wrl_to_enc_ctx);
 #endif
+        dbg_inc(DBG_KPROBE_BRIDGE_H_FAIL);
         return 0;
       }
     } else {
@@ -3341,6 +3495,7 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
         bpf_probe_read_user(&wbio, 8, (void *)(ssl_ptr + 24));
         bpf_printk("kloak [2-KPROBE] H-fail: enc_write_ctx null ssl=%llx off=%u ver=0x%x wbio=%llx", ssl_ptr, offsets->ssl_to_wrl, ver, wbio);
 #endif
+        dbg_inc(DBG_KPROBE_BRIDGE_H_FAIL);
         return 0;
       }
     }
@@ -3348,6 +3503,7 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
 #ifdef KLOAK_DEBUG
       bpf_printk("kloak [2-KPROBE] H-fail: algctx null");
 #endif
+      dbg_inc(DBG_KPROBE_BRIDGE_H_FAIL);
       return 0;
     }
     // new_conn lives in the per-CPU conn_state_scratch map, so its ghash_h
@@ -3399,6 +3555,9 @@ h_ready:;
   // record by framing, as SSL_write and the send are decoupled).
   dbg_inc(DBG_KPROBE_BRIDGE);
   ledger_publish(&tdk, (__u64)sk, wseq, tgid);
+  pending = bpf_map_lookup_elem(&xor_pending, &pk);
+  if (pending)
+    pending->published = 1;
 #ifdef KLOAK_DEBUG
   bpf_printk("kloak [2-KPROBE] sport=%u cg=%x membio=%u", src_port_h, (__u32)tdk.cgroup_id, is_membio);
 #endif
@@ -3409,7 +3568,7 @@ h_ready:;
   // may fire before the one carrying the TLS data. tc_egress uses TLS header
   // validation to skip wrong records.
   if (!is_membio)
-    bpf_map_delete_elem(&xor_pending, &tgid);
+    bpf_map_delete_elem(&xor_pending, &pk);
 
   return 0;
 }
@@ -3484,8 +3643,10 @@ int bpf_uprobe_go_tls_write(void *ctx) {
   ch->total_data_len = (__u32)data_len;
 
   // crypto/tls writes each record to its net.Conn within Write, so the
-  // record leaves on the next tcp_sendmsg, as with a socket BIO.
+  // record leaves on the next tcp_sendmsg, as with a socket BIO; bpf_xor_path
+  // finds the net.Conn's socket (go_conn_sock).
   ch->memory_bio = 0;
+  ch->bio_fd = 0;
 
   // Pre-scan for kl:: prefix and tail-call to xor_path.
   // Same flow as SSL_write — the downstream pipeline is generic.
@@ -3587,9 +3748,11 @@ int bpf_uprobe_ssl_write(void *ctx) {
   ch->user_data_ptr = (__u64)data_ptr;
   ch->total_data_len = (__u32)num;
 
-  // A socket BIO holds the connection's fd (a client socket, checked above);
-  // a memory BIO (Node.js, Bun) holds none.
+  // A socket BIO holds the connection's fd (a client socket, checked above):
+  // bpf_xor_path resolves it to the socket the write's references are for
+  // (xor_pending_key). A memory BIO (Node.js, Bun) holds none.
   ch->memory_bio = bio_fd == 0;
+  ch->bio_fd = bio_fd;
 
   // Pre-scan for kl:: prefix BEFORE conn_state check, so both
   // h_extract and xor_path have the match positions in the thread's chain.

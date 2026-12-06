@@ -5,7 +5,6 @@ package ebpf
 import (
 	"bytes"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -15,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	ciliumebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"golang.org/x/net/http2/hpack"
 
@@ -449,12 +447,10 @@ func TestXorPathTruncatedPlaceholder(t *testing.T) {
 			t.Run(fmt.Sprintf("%d of %d bytes", in, len(s.Shadow)), func(t *testing.T) {
 				payload := []byte("GET / HTTP/1.1\r\nX-Secret: " + s.Shadow[:in])
 				got := prescanWrite(t, objs, addr, payload)
-				var v tlsuprobeXorPendingVal
-				if err := objs.XorPending.Lookup(uint32(os.Getpid()), &v); errors.Is(err, ciliumebpf.ErrKeyNotExist) || len(got) == 0 {
+				v, ok := lookupPending(t, objs)
+				if !ok || len(got) == 0 {
 					t.Logf("refused: nothing staged")
 					return
-				} else if err != nil {
-					t.Fatal(err)
 				}
 				off, n := v.Refs[0].WriteOff, v.Refs[0].Len
 				if int(off+n) <= len(payload) {
@@ -563,9 +559,9 @@ func TestXorPathPlaceholderAcrossFrames(t *testing.T) {
 				t.Log("refused: nothing staged, the placeholder goes out as written")
 				return
 			}
-			var v tlsuprobeXorPendingVal
-			if err := objs.XorPending.Lookup(uint32(os.Getpid()), &v); err != nil {
-				t.Fatal(err)
+			v, ok := lookupPending(t, objs)
+			if !ok {
+				t.Fatal("no xor_pending entry")
 			}
 			off, n := int(v.Refs[0].WriteOff), int(v.Refs[0].Len)
 			framingAt := len(tc.head) + cut
