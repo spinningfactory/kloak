@@ -1765,18 +1765,22 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 	// 1. Try Go crypto/tls (statically linked into the binary).
 	// The uprobe attaches past Write's stack check (goFuncBodyOffset): at its
 	// first instruction it would run twice for a call that grows the
-	// goroutine's stack (goStackCheckEnd). A check this does not recognize
-	// leaves it at the first instruction, as before, with a warning.
+	// goroutine's stack (goStackCheckEnd). A function whose check this does
+	// not recognize, or whose code it cannot read, gets its uprobe at the
+	// first instruction, as before: counted (goWriteEntryFallbacks) and
+	// logged, for operators to alert on. The tests run the decoder over
+	// Write as every supported Go release compiles it (go_write_stack_check_test.go).
 	goWriteSym := "crypto/tls.(*Conn).Write"
-	goWriteAddr, err := goFuncBodyOffset(p.exePath, goWriteSym)
-	if errors.Is(err, errNoGoStackCheck) {
-		m.log.Warnw("Unrecognized stack check in Go crypto/tls Write: its uprobe attaches at the function's entry, "+
-			"where a Write that grows the goroutine's stack runs it twice (a placeholder continued from the "+
-			"previous Write may then go out unpatched)", "pid", pid, "error", err)
-	}
+	goWriteAddr, goWriteErr := goFuncBodyOffset(p.exePath, goWriteSym)
 	if created, err := m.ensureUprobe(m.exeUprobe(p, goWriteSym, goWriteAddr, progGoTLSWrite), cgroupID); err == nil {
 		if created {
 			m.log.Debugw("Attached Go uprobe", "pid", pid, "symbol", goWriteSym, "file_offset", goWriteAddr)
+		}
+		if created && goWriteAddr == 0 {
+			reason := countGoWriteEntryFallback(goWriteErr)
+			m.log.Warnw("Go crypto/tls Write's uprobe attached at the function's entry: a Write that grows the "+
+				"goroutine's stack runs it twice (a placeholder continued from the previous Write may then go out "+
+				"partly unpatched)", "pid", pid, "exe", p.exePath, "reason", reason, "error", goWriteErr)
 		}
 		if goWriteAddr != 0 {
 			// A previous controller's uprobe at Write's entry (before the
