@@ -175,7 +175,7 @@ type uprobeLinkKey struct {
 	start  uint64
 	file   fileKey
 	symbol string // the symbol, or "" when attached at addr
-	addr   uint64 // file offset (a symbol-stripped Bun binary's SSL_write)
+	addr   uint64 // file offset (a symbol-stripped Bun binary's SSL_write; Go's Write past its stack check, with symbol)
 	prog   uprobeProg
 }
 
@@ -229,6 +229,20 @@ func (r *linkRegistry) adopt(key *uprobeLinkKey, links []io.Closer) {
 		r.uprobes = make(map[uprobeLinkKey]*uprobeEntry)
 	}
 	r.uprobes[*key] = &uprobeEntry{links: links, cgroups: map[uint64]struct{}{}}
+}
+
+// releaseAdopted drops the adopted uprobe of key if no attach claimed it,
+// and returns its links, for the caller to close: one a newer attach
+// replaces, which must not run until FinishAdopt next to it.
+func (r *linkRegistry) releaseAdopted(key *uprobeLinkKey) []io.Closer {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.uprobes[*key]
+	if !ok || len(e.cgroups) != 0 {
+		return nil
+	}
+	delete(r.uprobes, *key)
+	return e.links
 }
 
 // releaseUnclaimed drops the adopted uprobes no attach claimed (those of the
