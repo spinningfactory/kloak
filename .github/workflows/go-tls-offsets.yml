@@ -79,7 +79,9 @@ jobs:
             exit 0
           fi
           # Normalize via jq so whitespace/key-order differences don't trip the diff.
-          if ! diff <(jq -S . "$existing") <(jq -S . "$new"); then
+          # go_write (crypto/tls Write's machine code) moves with every patch
+          # release; TestGoWriteStackCheckReleases checks it once committed.
+          if ! diff <(jq -S 'del(.go_write)' "$existing") <(jq -S 'del(.go_write)' "$new"); then
             echo "::warning::offsets drifted for Go ${{ matrix.go }} ${{ steps.arch.outputs.arch }} — review the artifact"
           fi
 

@@ -5,6 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+
+	"github.com/prometheus/client_golang/prometheus"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 // A Go function starts with a stack-split check: it compares the stack
@@ -336,4 +339,57 @@ func goFuncBodyOffset(path, symbol string) (uint64, error) {
 		return sym.Value - prog.Vaddr + prog.Off + uint64(n), nil
 	}
 	return 0, fmt.Errorf("no executable segment of %s maps %s", path, symbol)
+}
+
+// Reasons of a Go crypto/tls Write uprobe attached at the function's entry
+// (goWriteEntryFallbacks).
+const (
+	// goWriteFallbackStackCheck: the function's first instructions are not
+	// a stack check goStackCheckEnd recognizes (a Go release or build mode
+	// that changed it): the decoder needs to learn the new form.
+	goWriteFallbackStackCheck = "stack_check_unrecognized"
+	// goWriteFallbackUnreadable: the function's code could not be read
+	// (no Go build info, a size of 0 or above 1 MiB, no executable segment
+	// that maps it), though the uprobe found its symbol.
+	goWriteFallbackUnreadable = "function_unreadable"
+)
+
+// goWriteEntryFallbacks counts the Go crypto/tls Write uprobes attached at
+// the function's entry because goFuncBodyOffset failed, by reason. There,
+// a Write that grows the goroutine's stack runs the uprobe twice
+// (goStackCheckEnd): its references are staged twice, and the first run
+// takes a placeholder's continuation from the previous Write, so a
+// placeholder cut across Writes goes out with its rest unpatched.
+//
+// A counter rather than a gauge of the processes attached that way: the
+// cause is the binary (its Go version or build mode), so one attach is
+// enough to act on, and the reason, which says what to fix, is known only
+// at the attach. A gauge would have to follow every way a uprobe goes
+// (process exit and exec, the lifecycle sweep, adoption by the next
+// controller) to stay exact, and would lose the reason.
+var goWriteEntryFallbacks = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "kloak_go_write_uprobe_entry_fallbacks_total",
+	Help: "Go crypto/tls Write uprobes attached at the function's entry instead of past its stack check, " +
+		"where a Write that grows its goroutine's stack runs the uprobe twice (a placeholder cut across Writes " +
+		"may then go out partly unpatched). reason: stack_check_unrecognized (a stack check kloak does not decode), " +
+		"function_unreadable (the function's code could not be read).",
+}, []string{"reason"})
+
+func init() {
+	// Both series exist from the start, at 0, for increase() to see the
+	// first fallback.
+	goWriteEntryFallbacks.WithLabelValues(goWriteFallbackStackCheck)
+	goWriteEntryFallbacks.WithLabelValues(goWriteFallbackUnreadable)
+	ctrlmetrics.Registry.MustRegister(goWriteEntryFallbacks)
+}
+
+// countGoWriteEntryFallback counts a Go Write uprobe attached at the entry
+// because goFuncBodyOffset returned err, and returns the reason.
+func countGoWriteEntryFallback(err error) string {
+	reason := goWriteFallbackUnreadable
+	if errors.Is(err, errNoGoStackCheck) {
+		reason = goWriteFallbackStackCheck
+	}
+	goWriteEntryFallbacks.WithLabelValues(reason).Inc()
+	return reason
 }

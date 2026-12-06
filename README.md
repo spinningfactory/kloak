@@ -282,6 +282,7 @@ Each controller pod serves Prometheus metrics for its node at `/metrics` on its 
 | `kloak_secret_store_capacity_chunks` | gauge | Chunks the node's secret store holds at most (`controller.ebpf.secretStoreBytes`). |
 | `kloak_secret_store_used_chunks` | gauge | Chunks in use, the previous values of changed secrets included for 30 s. |
 | `kloak_secret_store_refused_entries{reason}` | gauge | Secret entries the last sync left out of the data plane: `full` (no room), `too_long` (longer than `secrets.maxLength` or what the data plane takes). Their placeholders go out unchanged. |
+| `kloak_go_write_uprobe_entry_fallbacks_total{reason}` | counter | Go `crypto/tls.(*Conn).Write` uprobes attached at the function's entry instead of past its stack-split check: `stack_check_unrecognized` (a Go release or build mode whose check kloak does not decode), `function_unreadable` (the function's code could not be read). There, a Write that grows its goroutine's stack runs the uprobe twice, and a placeholder cut across two Writes may go out partly unpatched. kloak's tests decode Write as every supported Go release compiles it, so a fallback is a Go version or build mode they have not seen: please report it. |
 
 The data plane's counters live in a pinned BPF map: they carry on across controller restarts that keep the data plane, and start again at 0 when it is loaded again (an upgrade that changes the eBPF programs), which `rate()` and `increase()` take as a counter reset.
 
@@ -316,6 +317,11 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: "kloak on {{ $labels.pod }}: secrets left out of a full store (raise controller.ebpf.secretStoreBytes)"
+      - alert: KloakGoWriteUprobeAtEntry
+        expr: sum by (pod, reason) (increase(kloak_go_write_uprobe_entry_fallbacks_total[1h])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "kloak on {{ $labels.pod }}: a Go program's TLS Write uprobe is at its entry ({{ $labels.reason }}; the controller's log names the executable)"
 ```
 
 With the Prometheus Operator, a `PodMonitor` selecting the controller pods (`app.kubernetes.io/component: controller`) on the `metrics` port scrapes them.
