@@ -26,6 +26,7 @@ const (
 	ghashJobRefusedRange  = 2
 	ghashJobRefusedGen    = 3
 	ghashJobRefusedChunk  = 4
+	ghashJobRefusedKey    = 5
 	ghashJobMaxSpans      = 4
 	secretChunkLenForTest = 256
 	// A status no run writes, to find the CPU the program ran on in the
@@ -393,6 +394,12 @@ func TestTCGhashStageRefuses(t *testing.T) {
 	job.Nspans = ghashJobMaxSpans + 1
 	if got, _ := f.run(t, job); got.Status != ghashJobRefusedRange {
 		t.Errorf("%d spans: status %d", job.Nspans, got.Status)
+	}
+	// A zero H: every span would hash to 0 and leave the record under its
+	// old tag. Refused before any span is hashed.
+	job = stageJob([16]byte{}, 1000, []stageSpan{ok})
+	if got, _ := f.run(t, job); got.Status != ghashJobRefusedKey || got.TagDelta != [16]byte{} {
+		t.Errorf("zero H: status %d, tag delta %x", got.Status, got.TagDelta)
 	}
 	// The missing chunk is outside a span that ends before it: no refusal.
 	f.check(t, 3000, []stageSpan{{missing, 0, 1280, 0}, {missing, 1536, 1000, 1280}})

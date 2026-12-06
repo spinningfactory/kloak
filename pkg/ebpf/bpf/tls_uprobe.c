@@ -1340,6 +1340,7 @@ struct ghash_job_span {
 #define GHASH_JOB_REFUSED_RANGE 2 // bad nspans or ct_len, or a span empty or outside the ciphertext
 #define GHASH_JOB_REFUSED_GEN 3   // a span's gen is 0
 #define GHASH_JOB_REFUSED_CHUNK 4 // a chunk (key, gen, idx) of a span is missing
+#define GHASH_JOB_REFUSED_KEY 5   // h is zero: no connection's H (a tag delta of 0 would break the record)
 
 struct ghash_job {
   __u8 h[16];          // in: H of the record's write (tls_conn_state.ghash_h form)
@@ -1834,6 +1835,8 @@ static __always_inline void prescan_verify_cand(struct prescan_ctx *pctx) {
   // A placeholder cut inside its key is not found at all (its bytes in this
   // write can't be told from text, and leave before the next write shows
   // the rest): it goes out as it is.
+  // TODO(kloak#383): carry the last SECRET_KEY_LEN - 1 bytes of a write per
+  // connection, so that a key cut across two writes is found in the next.
   // n = min(len, the bytes from pos to the write's end: >= SECRET_KEY_LEN,
   // the scan step found the key there), without a branch: the verifier
   // would walk the verification below once per side (2x the entry
@@ -3851,8 +3854,17 @@ int tc_ghash_stage(struct __sk_buff *skb) {
            job->ct_len <= GHASH_MAX_CT_BLOCKS * 16) {
     struct gf128 h;
     gf128_load(job->h, &h);
-    e = ghash_load_key(e, &h);
-    status = GHASH_JOB_PENDING;
+    // A zero H hashes every span to 0: the record would be patched under
+    // its old tag. Every producer path refuses one already (Go's,
+    // BoringSSL's, OpenSSL's and the libcrypto hook's H checks); this is
+    // the stage's own guard.
+    if (!(h.hi | h.lo)) {
+      e = NULL;
+      status = GHASH_JOB_REFUSED_KEY;
+    } else {
+      e = ghash_load_key(e, &h);
+      status = GHASH_JOB_PENDING;
+    }
     if (e) {
       e->tag_delta.hi = 0;
       e->tag_delta.lo = 0;

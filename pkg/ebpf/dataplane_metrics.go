@@ -116,10 +116,14 @@ var debugEvents = []dataplaneEvent{
 	{"vip_dns_unbound", eventInfo},
 	{"vip_sock_host_deny", eventRefused},
 	{"vip_sock_addr_deny", eventRefused},
-	// bpf_xor_path found a placeholder but could not read its bytes, or it
-	// ran past the end of its write: it goes out unchanged.
+	// bpf_xor_path found a placeholder but could not read its bytes: it
+	// goes out unchanged.
 	{"xor_shadow_read_fail", eventUnrewritten},
-	{"xor_placeholder_cut", eventUnrewritten},
+	// A placeholder that runs past the end of its write: the bytes it has
+	// there are referenced, and the next write must continue it. Every cut
+	// counts here; its outcome is xor_cont_match (rewritten), or
+	// xor_cont_mismatch / xor_cont_expired (the rest goes out as written).
+	{"xor_placeholder_cut", eventInfo},
 	// The uprobe's whole-placeholder verification against the secret store
 	// (a placeholder whose key matched): its bytes differ from the stored
 	// shadow, a chunk of its generation is missing, the entry has no
@@ -144,7 +148,8 @@ var debugEvents = []dataplaneEvent{
 	{"ledger_publish_fail", eventUnrewritten},
 	{"xor_cont_match", eventInfo},
 	// A placeholder cut at the end of a write whose next write did not
-	// continue it, or not in time: its rest goes out as written.
+	// continue it, or not in time: its rest goes out as written, after its
+	// first part went out rewritten (on the socket its policy allowed).
 	{"xor_cont_mismatch", eventUnrewritten},
 	{"xor_cont_expired", eventUnrewritten},
 }
@@ -210,6 +215,9 @@ var ledgerEvents = []dataplaneEvent{
 	{"ledger_chain_busy", eventDropped},
 	{"ledger_chain_lost", eventDropped},
 	{"ledger_stale_chain", eventInfo},
+	// The GHASH stage refused a record whose write's H is zero (the producer
+	// paths refuse one first): its placeholders go out as written.
+	{"ledger_refused_key", eventUnrewritten},
 }
 
 // dataplaneEvents are the metric's events: debug_counters' then

@@ -91,6 +91,7 @@ enum {
   LDG_CHAIN_BUSY,      // another chain on this CPU held the scratch (PREEMPT_RT): dropped
   LDG_CHAIN_LOST,      // a stage found the scratch taken over by another chain: dropped
   LDG_STALE_CHAIN,     // a chain older than LEDGER_OWNER_STALE_NS taken over on this CPU
+  LDG_REFUSED_KEY,     // record refused by the GHASH stage: the write's H is zero
   LDG_MAX,
 };
 
@@ -704,7 +705,8 @@ static __always_inline void ledger_commit(struct ledger_pkt *p,
   __u32 z = 0;
   struct ghash_job *job = bpf_map_lookup_elem(&ghash_job, &z);
   if (!job || job->status != GHASH_JOB_OK) {
-    ldg_inc(LDG_REFUSED_GHASH);
+    ldg_inc(job && job->status == GHASH_JOB_REFUSED_KEY ? LDG_REFUSED_KEY
+                                                        : LDG_REFUSED_GHASH);
     return;
   }
   if (lc->rec_next - lc->rec_first >= LEDGER_MAX_RECS_PER_CONN) {
