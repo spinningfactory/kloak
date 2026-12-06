@@ -53,7 +53,8 @@ import (
 )
 
 // loggedHeaders are the headers jwtCheck describes.
-var loggedHeaders = []string{"Authorization", "X-Secret-Allowed", "X-Secret-Blocked"}
+// X-Blocked-Key is the Bun demo's blocked secret (examples/demo-bun).
+var loggedHeaders = []string{"Authorization", "X-Secret-Allowed", "X-Secret-Blocked", "X-Blocked-Key"}
 
 // headerDigest describes a header's value without printing it.
 type headerDigest struct {
