@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -59,21 +58,4 @@ func monotonicNow(t *testing.T) uint64 {
 		t.Fatal(err)
 	}
 	return uint64(ts.Nano())
-}
-
-// monotonicAgo returns the CLOCK_MONOTONIC timestamp of age nanoseconds ago,
-// for an entry that old. CLOCK_MONOTONIC starts at boot: in a VM booted for
-// the test (the Kernels workflow's), age can exceed the uptime, and now - age
-// would wrap to a timestamp after now, of an entry not yet created. So it
-// first waits for the uptime to pass age (at most age, once per boot).
-func monotonicAgo(t *testing.T, age uint64) uint64 {
-	t.Helper()
-	now := monotonicNow(t)
-	if now <= age {
-		wait := time.Duration(age-now) + 100*time.Millisecond
-		t.Logf("waiting %s for the uptime to pass %s", wait, time.Duration(age))
-		time.Sleep(wait)
-		now = monotonicNow(t)
-	}
-	return now - age
 }

@@ -293,7 +293,7 @@ func TestTCSocketCookieAfterAttach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer seen.Close()
+	defer func() { _ = seen.Close() }()
 	prog, err := ciliumebpf.NewProgram(&ciliumebpf.ProgramSpec{
 		Type:       ciliumebpf.Tracing,
 		AttachType: ciliumebpf.AttachTraceFEntry,
@@ -322,12 +322,12 @@ func TestTCSocketCookieAfterAttach(t *testing.T) {
 	if err != nil {
 		t.Skipf("fentry program: %v", err)
 	}
-	defer prog.Close()
+	defer func() { _ = prog.Close() }()
 	l, err := link.AttachTracing(link.TracingOptions{Program: prog})
 	if err != nil {
 		t.Skipf("attaching fentry/tcp_sendmsg: %v", err)
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 
 	// write sends b and returns the cookie tcp_sendmsg saw.
 	write := func(b string) uint64 {

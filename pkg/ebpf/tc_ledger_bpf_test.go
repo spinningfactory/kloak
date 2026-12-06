@@ -989,7 +989,6 @@ func TestTCLedgerRefusals(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			s := newLedgerStream(t, rng, false, 11000, []int{20}, c.write, nil, [][3]int{{100, 40, 0}})
 			cn := f.conn(t, s)
-			mut := c.mutate
 			if c.name == "bad checksum" {
 				// Corrupt after the checksum: publish computes it last.
 				cn.publish(t, nil)
@@ -1001,9 +1000,8 @@ func TestTCLedgerRefusals(t *testing.T) {
 				if err := f.objs.LedgerInbox.Update(&cn.key, &in, ciliumebpf.UpdateAny); err != nil {
 					t.Fatal(err)
 				}
-				mut = nil
 			} else {
-				cn.publish(t, mut)
+				cn.publish(t, c.mutate)
 			}
 			before := uint64(0)
 			if c.counter != "" {
