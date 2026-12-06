@@ -8,6 +8,7 @@
     "ssl_to_enc_write_ctx": null,
     "wrl_to_enc_ctx": 4128,
     "enc_ctx_to_algctx": 168,
+    "enc_ctx_to_encrypt": 16,
     "algctx_to_gcm": 248,
     "gcm128_h_offset": 80,
     "algctx_to_h": 328,
@@ -34,6 +35,7 @@
     "SSLToWBIO": 88,
     "AlgctxToGCMKey": 640,
     "AlgctxToKeySched": 704,
-    "AlgctxToVAESHKey1": 584
+    "AlgctxToVAESHKey1": 584,
+    "EncCtxToEncrypt": 16
   }
 }
