@@ -128,11 +128,7 @@ type jwtClient struct {
 }
 
 // The clients whose writes are rewritten within one TLS record only.
-const (
-	oneRecordMemoryBIO = "TODO(kloak#383): a memory-BIO write is rewritten only within one TLS record"
-	oneRecordBoringSSL = "TODO(kloak#383): the TLS version of a BoringSSL connection is not read, " +
-		"so its writes are rewritten only within one TLS record"
-)
+const oneRecordMemoryBIO = "TODO(kloak#383): a memory-BIO write is rewritten only within one TLS record"
 
 var jwtClients = []jwtClient{
 	{name: "go-http1-fresh", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
@@ -148,9 +144,9 @@ var jwtClients = []jwtClient{
 	{name: "node-memory-bio", manifest: "demo-js/deployment.yaml", deployment: "demo-js",
 		blockedHeader: "X-Secret-Blocked", tokens: 3, oneRecord: oneRecordMemoryBIO},
 	{name: "bun-memory-bio", manifest: "demo-bun/deployment-claude.yaml", deployment: "demo-bun-claude",
-		bun: true, blockedHeader: "X-Blocked-Key", tokens: 2, oneRecord: oneRecordMemoryBIO + "; " + oneRecordBoringSSL},
+		bun: true, blockedHeader: "X-Blocked-Key", tokens: 2, oneRecord: oneRecordMemoryBIO},
 	{name: "boringssl", manifest: "demo-boringssl/deployment.yaml", deployment: "demo-boringssl", raw: true,
-		tokens: 2, oneRecord: oneRecordBoringSSL},
+		tokens: 2},
 	{name: "go-boringcrypto", skip: "Go built with GOEXPERIMENT=boringcrypto is not supported (no GHASH key extraction; " +
 		"the go-boringssl case of TestEBPFSecretRewrite skips for the same reason)"},
 }

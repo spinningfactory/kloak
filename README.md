@@ -177,7 +177,6 @@ Secrets are patched into **AES-128-GCM and AES-256-GCM** records (TLS 1.2 and 1.
 A placeholder of any length is rewritten across TLS records, TCP segments (retransmissions included) and the application's writes (a buffered writer flushing in the middle of it), up to 4 placeholders per write. Where kloak cannot rewrite a placeholder it sends it as the application wrote it, never a partial value:
 
 - a memory-BIO write (Node.js, Bun) that the TLS library cuts into more than one record (a write over 16 KiB);
-- a BoringSSL or Bun write that the TLS library cuts into more than one record: kloak does not read a BoringSSL connection's TLS version yet;
 - a TLS 1.3 connection whose library pads its records (none of the supported ones does by default);
 - an HTTP/2 header value cut by a frame boundary (a header block over 16 KiB, sent as HEADERS + CONTINUATION), or an HTTP/1.1 body value cut by chunked encoding.
 
