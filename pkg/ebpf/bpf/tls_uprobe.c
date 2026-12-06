@@ -3432,10 +3432,16 @@ int tc_egress_patch(struct __sk_buff *skb) {
   __u32 payload_off = l3_off + ip_hdr_len + tcp_hdr_len;
   __u32 payload_len = l4_len - tcp_hdr_len;
 
-  // Give the socket its cookie on its SYN: the tcp_sendmsg kprobe keys a
-  // connection's published writes on it (notes/ledger-design.md §1.2).
-  if (syn)
-    bpf_get_socket_cookie(skb);
+  // Give the socket its cookie: the tcp_sendmsg kprobe keys a connection's
+  // published writes on it (notes/ledger-design.md §1.2), and can only read
+  // it (bpf_get_socket_cookie takes a BTF socket pointer in tracing
+  // programs, none in a kprobe). A socket connected through kloak's cgroup
+  // connect hooks has one already (vip_connect4/6), so does any after its
+  // SYN here. One that connected before either was attached (kloak started
+  // after the pod) gets it on its next segment: the write the kprobe saw
+  // without one went out unpatched, the next ones are published. A cookie
+  // once set is only read (sock_gen_cookie), so every segment may ask.
+  bpf_get_socket_cookie(skb);
   // The tc ledger takes the connections the kprobe published writes for (or
   // that have ledger state); the others keep the single-record path below.
   if (!syn && payload_len != 0 && ledger_claims(skb, &key, dport))
