@@ -81,7 +81,12 @@ _Static_assert(sizeof(struct ledger_key) == 32, "ledger_key layout");
 
 // ledger_slot.flags
 #define LEDGER_SLOT_MEMBIO 0x1 // memory-BIO write (Node, Bun): write_seq is only a
-                               // candidate anchor, the record is matched by framing
+                               // candidate anchor, the records are matched by framing
+#define LEDGER_SLOT_ANCHORED 0x2 // with LEDGER_SLOT_MEMBIO: write_seq is the write's
+                                 // place in the TLS stream (the ClientHello's sequence
+                                 // number plus the bytes the SSL wrote to its BIO
+                                 // before the write), not a candidate: its records
+                                 // are followed from there like a socket write's
 
 // How long a slot (and the references in it) stays valid after the uprobe
 // looked the secrets up: the secret store keeps a generation whole for at
@@ -103,8 +108,12 @@ struct ledger_slot {
   __u16 version;       // TLS_VERSION_1_2 or TLS_VERSION_1_3; 0: unknown (see notes)
   __u8 nonce_len;      // 8 (TLS 1.2), 0 (TLS 1.3), TLS_NONCE_UNKNOWN with version 0
   __u8 flags;          // LEDGER_SLOT_*
-  __u32 n_refs;        // 1 .. XOR_MAX_REFS, in write_off order, not overlapping,
+  __u16 n_refs;        // 1 .. XOR_MAX_REFS, in write_off order, not overlapping,
                        // write_off + len <= write_len
+  __u16 frag;          // memory BIO, not anchored: the library's record size
+                       // (BoringSSL's max_send_fragment): every record of the write
+                       // but its last carries frag bytes. 0: unknown, the write must
+                       // fit one record
   struct xor_ref refs[XOR_MAX_REFS];
   __u64 csum;          // ledger_slot_csum of everything above
 };
@@ -247,12 +256,15 @@ struct ledger_rec {
 };
 _Static_assert(sizeof(struct ledger_rec) == 152, "ledger_rec layout");
 
-#define LEDGER_MEMBIO_SCAN 8 // records looked at from a memory-BIO candidate anchor
+// Records looked at from a memory-BIO candidate anchor for the write's first
+// one, or from an exact anchor for small records the library wrote into its
+// BIO at the write's start (a TLS 1.3 KeyUpdate) before it.
+#define LEDGER_MEMBIO_SCAN 8
 
 struct ledger_write {
   struct ledger_slot slot; // as adopted (checksum verified)
   __u32 refused_refs;      // refs left unpatched: one of their records was refused
-  __u32 scanned;           // memory BIO: records looked at for the write's length
+  __u32 scanned;           // memory BIO: records looked at for the write's first one
 };
 
 struct ledger_conn {

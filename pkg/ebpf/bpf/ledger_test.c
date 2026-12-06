@@ -884,6 +884,35 @@ static void test_go_record_sizes(void) {
   assert(sz[12] == 1186 * 13 && sz[13] == 16384);
 }
 
+// A memory-BIO write's records as the library cuts it: frag bytes each, the
+// last the rest (ledger_membio_rec_len), which always fit the write too; frag
+// 0 is one record.
+static void test_membio_rec_len(void) {
+  const __u32 frags[] = {0, 512, 4096, 16384};
+  const __u32 lens[] = {1, 511, 512, 513, 16383, 16384, 16385, 24600, 65536, 1048576};
+  for (__u32 f = 0; f < 4; f++) {
+    for (__u32 i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+      __u32 wl = lens[i], done = 0, recs = 0;
+      while (done < wl) {
+        __u32 n = ledger_membio_rec_len(done, wl, frags[f]);
+        assert(n >= 1 && n <= wl - done);
+        if (frags[f])
+          assert(n == frags[f] || n == wl - done);
+        assert(ledger_rec_fits_write(done, wl, n, frags[f] ? frags[f] : 1));
+        done += n;
+        recs++;
+      }
+      assert(done == wl);
+      if (frags[f] == 0)
+        assert(recs == 1);
+      else
+        assert(recs == (wl + frags[f] - 1) / frags[f]);
+    }
+  }
+  assert(ledger_membio_rec_len(16384, 24600, 16384) == 8216);
+  assert(ledger_membio_rec_len(0, 24600, 16384) == 16384);
+}
+
 // Every chain a library cuts a write into fits (ledger_rec_fits_write); a
 // post-handshake message does not, wherever it falls in the chain.
 static void test_rec_fits_write(void) {
@@ -1770,6 +1799,7 @@ int main(void) {
   RUN_TEST(test_gcm_known_answers);
   RUN_TEST(test_go_record_sizes);
   RUN_TEST(test_rec_fits_write);
+  RUN_TEST(test_membio_rec_len);
   RUN_TEST(test_rec_window_search);
   RUN_TEST(test_pieces_go_records);
   RUN_TEST(test_pieces_full_records_and_other);

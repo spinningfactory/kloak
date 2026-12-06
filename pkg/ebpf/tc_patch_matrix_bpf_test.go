@@ -243,7 +243,7 @@ func (c *tcConn) stage(t *testing.T, writeSeq uint32, membio bool, writeLen int,
 		t.Fatal(err)
 	}
 	sl := tlsuprobeLedgerSlot{Seq: in.NextSeq, CreatedAt: monotonicNow(t), H: c.h,
-		WriteSeq: writeSeq, WriteLen: uint32(writeLen), NonceLen: tlsNonceUnknown, N_refs: uint32(len(patches))}
+		WriteSeq: writeSeq, WriteLen: uint32(writeLen), NonceLen: tlsNonceUnknown, N_refs: uint16(len(patches))}
 	if c.versionKnown {
 		sl.Version, sl.NonceLen = c.vers, uint8(c.explicitNonceLen())
 	}

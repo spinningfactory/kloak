@@ -70,6 +70,8 @@ enum {
                        // post-handshake message, key change): rest of the write unpatched
   LDG_MEMBIO_NO_MATCH, // memory-BIO write: no record of its length near the anchor
   LDG_MEMBIO_TAKEN,    // memory-BIO write already decided on another connection
+  LDG_MEMBIO_MISFIT,   // memory-BIO write: a record after its first not of the length
+                       // the library's fragmentation gives (the rest goes out as written)
   LDG_DECIDED,         // record decided: its ranges and tag delta kept
   LDG_REFUSED_LATE,    // record refused: a byte it changes already left
   LDG_REFUSED_GHASH,   // record refused by the GHASH stage (chunk, gen, range)
@@ -174,9 +176,11 @@ struct {
   __type(value, struct ledger_conn_bytes);
 } ledger_conn_zero SEC(".maps");
 
-// Memory-BIO writes decided (membio_id): a write is matched by its record's
-// length on whichever of the process's connections carries one first; the
-// others must not patch a record of the same length (§7).
+// Memory-BIO writes decided (membio_id), at their first record: a write the
+// kprobe could not bind to its connection (no client-random offset for its
+// library) is published on every connection of the process, and is matched
+// by its records' lengths on whichever carries them first; the others must
+// not patch records of the same lengths (§7).
 struct {
   __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __uint(max_entries, 1024);
@@ -554,6 +558,9 @@ static int ledger_follow_step(__u32 i, struct ledger_follow_ctx *c) {
     return 0; // a retried write was dropped: try the next one
   struct ledger_write *w = ledger_cur_write(lc);
   int membio = w->slot.flags & LEDGER_SLOT_MEMBIO;
+  // A memory-BIO write anchored at its place in the TLS stream is followed
+  // like a socket write; one with a candidate anchor is found by framing.
+  int framed = membio && !(w->slot.flags & LEDGER_SLOT_ANCHORED);
   // A write whose first record has not come within its references' life.
   if (lc->cur.pt_done == 0 && lc->acc.have == 0 &&
       p->now - w->slot.created_at > LEDGER_SLOT_TTL_NS) {
@@ -644,26 +651,54 @@ static int ledger_follow_step(__u32 i, struct ledger_follow_ctx *c) {
   // refuses the rest of the write (records already decided stay so: they
   // are the write's). Before the first byte, other records are handshake
   // records or the like, which the producer's anchor can precede.
-  if (!membio &&
+  //
+  // An anchored memory-BIO write's anchor is the library's output at the
+  // write's start, which may begin with a small record it writes before the
+  // write's own (a TLS 1.3 KeyUpdate, sent under the old key: the kprobe
+  // reads H at the send, after the change): skipped, up to LEDGER_MEMBIO_SCAN.
+  if (!framed &&
       ((kind == LEDGER_REC_APPDATA &&
         !ledger_rec_fits_write(lc->cur.pt_done, w->slot.write_len, l.pt_len,
                                ledger_min_fragment)) ||
        (kind == LEDGER_REC_OTHER && lc->cur.pt_done != 0))) {
+    if (membio && kind == LEDGER_REC_APPDATA && lc->cur.pt_done == 0 &&
+        l.pt_len < ledger_min_fragment && ++w->scanned < LEDGER_MEMBIO_SCAN) {
+      lc->cur.hdr_seq += l.end_off;
+      ledger_hdr_acc_reset(&lc->acc);
+      return 0;
+    }
     ledger_lose(lc, LDG_LOST_MISFIT);
     return 0;
   }
 
-  // A memory-BIO write is the first record of its exact length from the
-  // candidate anchor (one record: TODO(kloak#383) multi-record memory-BIO
-  // writes, refused for now), decided on one connection only.
-  if (membio) {
-    if (kind != LEDGER_REC_APPDATA || l.pt_len != w->slot.write_len) {
+  // A memory-BIO write with a candidate anchor: its first record is the first
+  // application_data record from the anchor of the length the library gives
+  // a write of its length (ledger_membio_rec_len: records of slot.frag bytes,
+  // the last the rest), the others follow back to back, each of exactly its
+  // length. The connection is the write's own (the kprobe binds the write to
+  // the socket of its ClientHello's random) unless the library's offsets
+  // have none, and the write is decided on one connection only.
+  // TODO(kloak#383): an earlier write of the connection still queued in the
+  // application (backpressure) with a record of the length looked for, within
+  // LEDGER_MEMBIO_SCAN records of the anchor, would be taken for this one: an
+  // exact anchor needs the BIO's byte count per connection, which a BIO
+  // shared by the connections of an event loop (Bun's uSockets) lacks.
+  if (framed) {
+    __u32 want = ledger_membio_rec_len(lc->cur.pt_done, w->slot.write_len,
+                                       w->slot.frag);
+    if (kind != LEDGER_REC_APPDATA || l.pt_len != want) {
+      if (lc->cur.pt_done != 0) {
+        ledger_lose(lc, LDG_MEMBIO_MISFIT);
+        return 0;
+      }
       lc->cur.hdr_seq += l.end_off;
       ledger_hdr_acc_reset(&lc->acc);
       if (++w->scanned >= LEDGER_MEMBIO_SCAN)
         ledger_lose(lc, LDG_MEMBIO_NO_MATCH);
       return 0;
     }
+  }
+  if (membio && kind == LEDGER_REC_APPDATA && lc->cur.pt_done == 0) {
     __u64 one = 1;
     if (bpf_map_update_elem(&ledger_membio_done, &w->slot.membio_id, &one,
                             BPF_NOEXIST)) {

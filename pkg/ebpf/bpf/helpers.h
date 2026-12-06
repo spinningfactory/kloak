@@ -706,6 +706,31 @@ HELPER_INLINE int sni_host_char_ok(__u8 c) {
          c == '.' || c == '_';
 }
 
+#define TLS_RANDOM_LEN 32
+#define TLS_CH_RANDOM_OFF 11 // record header (5), handshake header (4), client_version (2)
+
+// tls_client_hello_random copies the random of the ClientHello at buf[0..len)
+// (a TLS_SNI_BUF_LEN copy of a send's first bytes) to out and returns 1, or
+// returns 0 when buf does not start with a handshake record carrying a
+// ClientHello whose random it holds. The random identifies the connection to
+// the TLS library: its SSL object keeps it (s3.client_random), which binds a
+// memory-BIO write to the socket its ClientHello left on.
+HELPER_INLINE int tls_client_hello_random(const __u8 *buf, __u32 len,
+                                          __u8 out[TLS_RANDOM_LEN]) {
+  if (len < TLS_CH_RANDOM_OFF + TLS_RANDOM_LEN)
+    return 0;
+  if (buf[0] != TLS_CT_HANDSHAKE || buf[1] != 0x03 ||
+      buf[5] != TLS_HS_CLIENT_HELLO)
+    return 0;
+  // The record and the handshake message must both hold the random.
+  if (5 + sni_rd16(buf, 3) < TLS_CH_RANDOM_OFF + TLS_RANDOM_LEN ||
+      9 + (((__u32)buf[6] << 16) | sni_rd16(buf, 7)) < TLS_CH_RANDOM_OFF + TLS_RANDOM_LEN)
+    return 0;
+  for (__u32 i = 0; i < TLS_RANDOM_LEN; i++)
+    out[i] = buf[TLS_CH_RANDOM_OFF + i];
+  return 1;
+}
+
 // tls_parse_sni parses the TLS record at buf[0..len) as a ClientHello and, on
 // SNI_STATUS_SEEN, writes the lowercased host_name without a trailing dot to
 // host_out (MAX_HOST_LEN bytes, zeroed by the caller) and its length to

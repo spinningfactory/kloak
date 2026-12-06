@@ -1821,14 +1821,16 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 			// Push BoringSSL chain offsets — Bun statically links BoringSSL and
 			// uses the same SSL→s3→aead_write_ctx→AES_KEY walk.
 			val := bpfTLSOffsets{
-				SSLToVersion:     0xFFFFFFFF,
-				SSLToWBIO:        bunOff.BoringSSL.SSLToWBIO,
-				TLSLib:           bpfTLSLibBoringSSL,
-				BsslSSLToS3:      bunOff.BoringSSL.SSLToS3,
-				BsslS3ToAEAD:     bunOff.BoringSSL.S3ToAEAD,
-				BsslAEADToAESKey: bunOff.BoringSSL.AEADToAESKey,
-				BsslS3ToVersion:  bunOff.BoringSSL.S3ToVersion,
-				BioToNum:         bunOff.BoringSSL.BIOToNum,
+				SSLToVersion:             0xFFFFFFFF,
+				SSLToWBIO:                bunOff.BoringSSL.SSLToWBIO,
+				TLSLib:                   bpfTLSLibBoringSSL,
+				BsslSSLToS3:              bunOff.BoringSSL.SSLToS3,
+				BsslS3ToAEAD:             bunOff.BoringSSL.S3ToAEAD,
+				BsslAEADToAESKey:         bunOff.BoringSSL.AEADToAESKey,
+				BsslS3ToVersion:          bunOff.BoringSSL.S3ToVersion,
+				BioToNum:                 bunOff.BoringSSL.BIOToNum,
+				BsslS3ToClientRandom:     bunOff.BoringSSL.S3ToClientRandom,
+				BsslSSLToMaxSendFragment: bunOff.BoringSSL.SSLToMaxSendFragment,
 			}
 			m.pushOffsetVal(val, cgroupID, p.exeFile.ino)
 			m.log.Debugw("Pushed BoringSSL offsets for Bun process",
@@ -2059,6 +2061,8 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 				OsslAlgctxToKS:        offsets.AlgctxToKeySched,
 				OsslAlgctxToVAESHKey1: offsets.AlgctxToVAESHKey1,
 				OsslEncCtxToEncrypt:   offsets.EncCtxToEncrypt,
+				OsslSSLToClientRandom: offsets.SSLToClientRandom,
+				OsslBIOToNumWrite:     offsets.BIOToNumWrite,
 			}
 			m.pushOffsetVal(val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
@@ -2076,14 +2080,16 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 		// BsslS3ToVersion (SSL→s3→version) instead.
 		if key, boff, err := DetectBoringSSL(pid, libPath); err == nil {
 			val := bpfTLSOffsets{
-				SSLToVersion:     0xFFFFFFFF,
-				SSLToWBIO:        boff.SSLToWBIO,
-				TLSLib:           bpfTLSLibBoringSSL,
-				BsslSSLToS3:      boff.SSLToS3,
-				BsslS3ToAEAD:     boff.S3ToAEAD,
-				BsslAEADToAESKey: boff.AEADToAESKey,
-				BsslS3ToVersion:  boff.S3ToVersion,
-				BioToNum:         boff.BIOToNum,
+				SSLToVersion:             0xFFFFFFFF,
+				SSLToWBIO:                boff.SSLToWBIO,
+				TLSLib:                   bpfTLSLibBoringSSL,
+				BsslSSLToS3:              boff.SSLToS3,
+				BsslS3ToAEAD:             boff.S3ToAEAD,
+				BsslAEADToAESKey:         boff.AEADToAESKey,
+				BsslS3ToVersion:          boff.S3ToVersion,
+				BioToNum:                 boff.BIOToNum,
+				BsslS3ToClientRandom:     boff.S3ToClientRandom,
+				BsslSSLToMaxSendFragment: boff.SSLToMaxSendFragment,
 			}
 			m.pushOffsetVal(val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
@@ -2128,6 +2134,13 @@ type bpfTLSOffsets struct {
 	// OpenSSL: EVP_CIPHER_CTX → encrypt, the direction gate
 	// (ossl_enc_ctx_encrypts; 0 fails closed).
 	OsslEncCtxToEncrypt uint32
+	// A memory-BIO write's connection and place in the TLS stream (see
+	// membio_read_conn): OpenSSL's s3.client_random and BIO.num_write,
+	// BoringSSL's SSL3_STATE.client_random and SSL.max_send_fragment.
+	OsslSSLToClientRandom    uint32
+	OsslBIOToNumWrite        uint32
+	BsslS3ToClientRandom     uint32
+	BsslSSLToMaxSendFragment uint32
 }
 
 // opensslNearestRowLogged holds the OpenSSL versions already reported as

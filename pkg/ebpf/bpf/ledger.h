@@ -395,6 +395,20 @@ HELPER_INLINE int ledger_rec_fits_write(__u32 pt_done, __u32 write_len,
   return pt_len == rest || (pt_len < rest && pt_len >= min_fragment);
 }
 
+// ledger_membio_rec_len returns the plaintext length of the next record of a
+// memory-BIO write of write_len bytes whose earlier records carried pt_done
+// (< write_len) of them, as the library cuts it: records of frag bytes, the
+// last one the rest (OpenSSL with one pipeline: split_send_fragment;
+// BoringSSL: max_send_fragment). frag 0 (not known): the whole write, one
+// record. Its write is found by this length on the wire, so it is exact.
+HELPER_INLINE __u32 ledger_membio_rec_len(__u32 pt_done, __u32 write_len,
+                                          __u32 frag) {
+  __u32 rest = write_len - pt_done;
+  if (frag == 0 || rest <= frag)
+    return rest;
+  return frag;
+}
+
 // ledger_rec_ends_after reports whether a record [hdr_seq, hdr_seq + end_off)
 // ends after seq: ledger_recs' windows are searched with it (records in
 // ordinal order are in sequence order, so their ends are too).

@@ -169,6 +169,18 @@ var debugEvents = []dataplaneEvent{
 	// net.Conn that is not a *net.TCPConn): its references are staged for
 	// the process's next send on any socket.
 	{"xor_conn_unbound", eventInfo},
+	// Memory-BIO writes (Node, Bun) are bound to the socket of their SSL's
+	// ClientHello random: a send of the process on another socket, or on one
+	// whose ClientHello kloak did not see (opened before it attached), does
+	// not take them.
+	{"membio_other_conn", eventInfo},
+	{"membio_no_hello", eventInfo},
+	// A memory-BIO write whose place in the TLS stream was before its send:
+	// its placeholders go out as written.
+	{"membio_anchor_sent", eventUnrewritten},
+	// A memory-BIO write whose library gives no ClientHello random: published
+	// on every connection of the process, found by its records' lengths.
+	{"membio_unbound", eventInfo},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum
@@ -205,6 +217,9 @@ var ledgerEvents = []dataplaneEvent{
 	// A memory-BIO write (Node, Bun) whose record tc could not find.
 	{"ledger_membio_no_match", eventUnrewritten},
 	{"ledger_membio_taken", eventInfo},
+	// A memory-BIO write's record after its first was not of the length the
+	// library cuts its writes into: the rest goes out as written.
+	{"ledger_membio_misfit", eventUnrewritten},
 	{"ledger_decided", eventInfo},
 	// A record tc refused to patch: a byte it changes had already left, the
 	// GHASH stage refused it, the node's --ledger-bytes or the connection's

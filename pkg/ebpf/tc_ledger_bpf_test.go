@@ -378,7 +378,7 @@ func (c *conn) publish(t *testing.T, mutate func(*tlsuprobeLedgerSlot)) {
 	seq := in.NextSeq
 	sl := tlsuprobeLedgerSlot{Seq: seq, CreatedAt: monotonicNow(t), H: s.h,
 		WriteSeq: s.base + uint32(s.writeOff), WriteLen: uint32(s.writeLen),
-		Version: s.version(), NonceLen: uint8(s.nonceLen()), N_refs: uint32(len(s.refs))}
+		Version: s.version(), NonceLen: uint8(s.nonceLen()), N_refs: uint16(len(s.refs))}
 	for i, rf := range s.refs {
 		sl.Refs[i] = tlsuprobeXorRef{Key: rf.e.key, Gen: rf.e.gen, WriteOff: uint32(rf.off),
 			DeltaOff: uint32(rf.deltaOff), Len: uint32(rf.n)}
