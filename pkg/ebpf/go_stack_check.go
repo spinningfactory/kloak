@@ -88,7 +88,7 @@ func goStackCheckEndArm64(code []byte) (int, error) {
 		case ins&0x9f800000 == 0x91000000, // ADD/SUB(S) Xd, Xn, #imm
 			ins&0x9f000000 == 0x8b000000: // ADD/SUB(S) Xd, Xn, Xm (shifted or extended)
 			setsFlags := ins&(1<<29) != 0
-			if !scratch(rd) && (!setsFlags || rd != 31) { // CMP: SUBS XZR
+			if !scratch(rd) && !(setsFlags && rd == 31) { // CMP: SUBS XZR
 				return 0, fmt.Errorf("%w: add/sub into x%d at %#x", errNoGoStackCheck, rd, pc)
 			}
 		case ins&0x9f800000 == 0x92800000: // MOVN/MOVZ/MOVK Xd, #imm
