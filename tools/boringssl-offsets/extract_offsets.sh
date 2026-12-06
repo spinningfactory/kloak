@@ -13,6 +13,8 @@
 #
 # and, for the records' layout, SSL* + ssl_to_s3 -> SSL3_STATE* + s3_to_version
 # -> uint16_t version.
+# The socket fd: SSL* + ssl_to_wbio -> BIO* + bio_num_offset -> int num
+# (0 for a memory BIO).
 #
 # Whether each hop is a pointer-deref or an embedded-struct add is determined
 # empirically from the pahole dumps emitted to stderr; the kloak BPF walk
@@ -202,7 +204,8 @@ cat <<EOF
     "S3ToAEAD": ${S3_TO_AEAD:-null},
     "S3ToVersion": ${S3_TO_VERSION:-null},
     "AEADToAESKey": ${AEAD_TO_AESKEY:-null},
-    "SSLToWBIO": ${SSL_TO_WBIO:-null}
+    "SSLToWBIO": ${SSL_TO_WBIO:-null},
+    "BIOToNum": ${BIO_NUM:-null}
   }
 }
 EOF

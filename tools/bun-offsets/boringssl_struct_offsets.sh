@@ -6,7 +6,7 @@
 # Usage: boringssl_struct_offsets.sh <bun-version>     e.g. 1.4.5
 # Prints the kloak_config object of tools/boringssl-offsets/extract_offsets.sh
 # ({"SSLToS3":…, "S3ToAEAD":…, "S3ToVersion":…, "AEADToAESKey":…,
-# "SSLToWBIO":…}) on stdout, diagnostics on stderr; exits non-zero if any
+# "SSLToWBIO":…, "BIOToNum":…}) on stdout, diagnostics on stderr; exits non-zero if any
 # offset could not be found.
 #
 # Only the translation units the extractor reads are compiled (ssl_lib.cc for

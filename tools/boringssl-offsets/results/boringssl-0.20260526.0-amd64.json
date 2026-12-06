@@ -22,7 +22,7 @@
     "gcm_aes_offset": 272,
     "aead_to_h": 16,
     "aead_to_aeskey": 288,
-    "bio_num_offset": null
+    "bio_num_offset": 40
   },
   "sizes": {
     "SSL": 168,
@@ -33,6 +33,7 @@
     "S3ToAEAD": 272,
     "S3ToVersion": 208,
     "AEADToAESKey": 288,
-    "SSLToWBIO": 32
+    "SSLToWBIO": 32,
+    "BIOToNum": 40
   }
 }

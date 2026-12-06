@@ -71,6 +71,7 @@ S3_TO_AEAD=272
 S3_TO_VERSION=208
 AEAD_TO_AES=288
 SSL_TO_WBIO=32
+BIO_TO_NUM=40
 
 if command -v g++ >/dev/null 2>&1 && command -v pahole >/dev/null 2>&1; then
   echo "==> discovering BoringSSL struct offsets from bun-v${BUN_VERSION}'s pinned revision" >&2
@@ -80,6 +81,7 @@ if command -v g++ >/dev/null 2>&1 && command -v pahole >/dev/null 2>&1; then
   S3_TO_VERSION=$(jq '.S3ToVersion' <<<"$CFG")
   AEAD_TO_AES=$(jq '.AEADToAESKey' <<<"$CFG")
   SSL_TO_WBIO=$(jq '.SSLToWBIO' <<<"$CFG")
+  BIO_TO_NUM=$(jq '.BIOToNum' <<<"$CFG")
 else
   echo "WARN: g++ or pahole missing — using the default BoringSSL struct offsets" >&2
 fi
@@ -94,9 +96,10 @@ OUT=$(jq -n \
   --argjson s3_to_version "$S3_TO_VERSION" \
   --argjson aead_to_aes "$AEAD_TO_AES" \
   --argjson ssl_to_wbio "$SSL_TO_WBIO" \
+  --argjson bio_to_num "$BIO_TO_NUM" \
   '{version:$version, arch:$arch, chain:"bun",
     ssl_write_offset:$ssl_write_offset,
-    boringssl:{SSLToS3:$ssl_to_s3, S3ToAEAD:$s3_to_aead, S3ToVersion:$s3_to_version, AEADToAESKey:$aead_to_aes, SSLToWBIO:$ssl_to_wbio}}')
+    boringssl:{SSLToS3:$ssl_to_s3, S3ToAEAD:$s3_to_aead, S3ToVersion:$s3_to_version, AEADToAESKey:$aead_to_aes, SSLToWBIO:$ssl_to_wbio, BIOToNum:$bio_to_num}}')
 
 mkdir -p "$RESULTS_DIR"
 OUT_FILE="$RESULTS_DIR/bun-${BUN_VERSION}-${ARCH}.json"
