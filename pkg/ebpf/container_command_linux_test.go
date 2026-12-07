@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -57,25 +58,29 @@ func TestLookupInRoot(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
+		cwd  string
 		cmd  string
 		env  []string
 		want string // the file under root, "" for an error
 	}{
-		{"absolute", "/usr/bin/kloak-app", nil, "usr/bin/kloak-app"},
-		{"PATH through an absolute symlink", "kloak-app", []string{"PATH=/bin"}, "usr/bin/kloak-app"},
-		{"absolute symlink to the file", "/opt/entry", nil, "usr/bin/kloak-app"},
-		{"dotdot stays in the root", "/srv/a/b/c", nil, "usr/bin/kloak-app"},
-		{"default PATH", "kloak-app", []string{"HOME=/"}, "usr/bin/kloak-app"},
-		{"skips a file not executable", "kloak-tool", []string{"PATH=/usr/local/bin:/usr/bin"}, "usr/bin/kloak-tool"},
-		{"the last PATH", "kloak-app", []string{"PATH=/nowhere", "PATH=/usr/bin"}, "usr/bin/kloak-app"},
-		{"skips relative PATH entries", "kloak-app", []string{"PATH=:usr/bin:."}, ""},
-		{"skips a directory", "kloak-dir", []string{"PATH=/usr/sbin"}, ""},
-		{"not found", "kloak-missing", nil, ""},
-		{"relative to the working directory", "./kloak-app", nil, ""},
-		{"relative path", "usr/bin/kloak-app", nil, ""},
+		{"absolute", "", "/usr/bin/kloak-app", nil, "usr/bin/kloak-app"},
+		{"PATH through an absolute symlink", "", "kloak-app", []string{"PATH=/bin"}, "usr/bin/kloak-app"},
+		{"absolute symlink to the file", "", "/opt/entry", nil, "usr/bin/kloak-app"},
+		{"dotdot stays in the root", "", "/srv/a/b/c", nil, "usr/bin/kloak-app"},
+		{"default PATH", "", "kloak-app", []string{"HOME=/"}, "usr/bin/kloak-app"},
+		{"skips a file not executable", "", "kloak-tool", []string{"PATH=/usr/local/bin:/usr/bin"}, "usr/bin/kloak-tool"},
+		{"the last PATH", "", "kloak-app", []string{"PATH=/nowhere", "PATH=/usr/bin"}, "usr/bin/kloak-app"},
+		{"skips relative PATH entries", "", "kloak-app", []string{"PATH=:usr/bin:."}, ""},
+		{"skips a directory", "", "kloak-dir", []string{"PATH=/usr/sbin"}, ""},
+		{"not found", "", "kloak-missing", nil, ""},
+		{"relative to an unknown working directory", "", "./kloak-app", nil, ""},
+		{"relative to the working directory", "/usr/bin", "./kloak-app", nil, "usr/bin/kloak-app"},
+		{"relative path", "/", "usr/bin/kloak-app", nil, "usr/bin/kloak-app"},
+		{"relative path, dotdot stays in the root", "/usr", "../../../usr/bin/kloak-app", nil, "usr/bin/kloak-app"},
+		{"bare name: PATH only, not the working directory", "/usr/bin", "kloak-app", []string{"PATH=/nowhere"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, err := lookupInRoot(root, tc.cmd, tc.env)
+			f, err := lookupInRoot(root, tc.cwd, tc.cmd, tc.env)
 			if tc.want == "" {
 				if err == nil {
 					_ = f.Close()
@@ -129,8 +134,9 @@ func TestContainerCommandHelper(t *testing.T) {
 // the container's process still runs the runtime's executable, gets its Go
 // offsets and its process-scoped crypto/tls Write uprobe before the process
 // execs it, and the uprobe runs on the process's first Write after the
-// exec. The "runtime" is a shell in a network namespace of its own, waiting
-// on stdin before it execs this test binary as TestContainerCommandHelper.
+// exec. The "runtime" is a shell in a network namespace of its own, which
+// changes to this test binary's directory and waits on stdin before it execs
+// it (as ./<binary>) as TestContainerCommandHelper.
 //
 // go test strips the symbol table, so the uprobe is attached at Write's
 // offset as the other Go uprobe tests attach it (goTLSWriteOffsets), not
@@ -150,7 +156,12 @@ func TestContainerCommandAttachedBeforeExec(t *testing.T) {
 	// is the process's, whatever its cgroup.
 	const cgroupID = 1
 
-	sh := exec.Command("/bin/sh", "-c", `read _ && exec "$0" "$@"`, exe, "-test.run=^TestContainerCommandHelper$")
+	// Its command is relative to its working directory, as an image's
+	// `CMD ["./app"]` with a WORKDIR is: the runtime's init changes to the
+	// working directory before it waits to exec it.
+	dir, base := filepath.Split(exe)
+	command := "./" + base
+	sh := exec.Command("/bin/sh", "-c", `cd "$0" && read _ && exec "$@"`, dir, command, "-test.run=^TestContainerCommandHelper$")
 	sh.Env = append(os.Environ(), containerCommandHelperEnv+"=1")
 	sh.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNET}
 	stdin, err := sh.StdinPipe()
@@ -168,7 +179,10 @@ func TestContainerCommandAttachedBeforeExec(t *testing.T) {
 	pid := sh.Process.Pid
 
 	// What AttachContainerTLS does for a Go command, at Write's offset.
-	cmd, err := openContainerCommand(pid, []string{exe}, sh.Env)
+	if !eventually(func() bool { d, _ := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid)); return d+"/" == dir }) {
+		t.Fatal("the shell did not change to the command's directory")
+	}
+	cmd, err := openContainerCommand(pid, []string{command}, sh.Env)
 	if err != nil {
 		t.Fatalf("openContainerCommand: %v", err)
 	}

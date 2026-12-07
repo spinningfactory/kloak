@@ -1521,8 +1521,9 @@ func (m *TLSUprobeManager) AttachTLS(pid int, cgroupID uint64) error {
 // process-scoped uprobes, and the per-binary offsets and strategy, are in
 // place before it runs (a Go or Bun client, or one statically linked with
 // OpenSSL, that writes at once has its first writes rewritten). When the
-// executable cannot be resolved (a relative path, an empty command), it is
-// attached on its exec event (PollExecEvents), after the process started.
+// executable cannot be resolved (an empty command, a working directory that
+// cannot be read), it is attached on its exec event (PollExecEvents), after
+// the process started.
 func (m *TLSUprobeManager) AttachContainerTLS(pid int, cgroupID uint64, args, env []string) error {
 	if m.stopped.Load() {
 		return errStopped
