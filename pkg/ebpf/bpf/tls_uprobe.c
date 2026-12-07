@@ -879,7 +879,7 @@ struct uprobe_chain {
   __u8  h_fresh;        // 1: bpf_h_extract stored this write's H in tls_conn_state
   __u8  memory_bio;     // 1: the TLS library writes to a memory BIO (see xor_pending_val)
   __u8  _pad;
-  __u32 bio_fd;         // OpenSSL / BoringSSL: the socket BIO's fd (0: a memory BIO)
+  __u32 bio_fd;         // OpenSSL / BoringSSL: BIO.num, the socket BIO's fd (memory BIO: 0, or BIO_NUM_MEM)
   __u32 _pad_fd;
   __u64 started_at;        // bpf_ktime_get_ns() before the prescan's first store lookup
   __u32 xor_match_count;   // placeholders the prescan verified (prescan_step)
@@ -1679,6 +1679,8 @@ int tp_enter_close(struct trace_event_raw_sys_enter *ctx) {
 // layout hasn't been reshuffled across 3.x. BoringSSL's differs: its
 // offset comes in tls_offsets.bio_to_num (tools/boringssl-offsets).
 #define BIO_NUM_OFFSET  56
+// BIO.num of OpenSSL's memory BIO (BIO_s_mem: mem_init sets it to -1).
+#define BIO_NUM_MEM 0xFFFFFFFFu
 
 // resolve_bio_offsets returns the SSL → wbio field offset for the calling
 // process's TLS library, and sets *num_off to the BIO → num offset, from
@@ -2592,6 +2594,12 @@ next:
   // some. The kprobe of a send on another socket does not take them.
   ch = uprobe_chain_get(0);
   if (!ch || ch->pending.ref_count == 0)
+    return 0;
+  // A BIO_s_mem write whose SSL gave no ClientHello random (an OpenSSL
+  // release without offsets) could be a server's: not staged, as before
+  // memory BIOs of this kind were taken.
+  if (ch->memory_bio && ch->bio_fd == BIO_NUM_MEM &&
+      !(ch->pending.membio_bind & MEMBIO_BIND_RANDOM))
     return 0;
   struct xor_pending_key pk = {};
   pk.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
@@ -3916,7 +3924,7 @@ int bpf_uprobe_ssl_write(void *ctx) {
   // so we fall through and let the existing logic handle it. We only bail when
   // we have a valid fd that is positively NOT in conn_ip_map (server-mode).
   __u32 bio_fd = ssl_read_fd((__u64)ssl_ptr);
-  if (bio_fd != 0) {
+  if (bio_fd != 0 && bio_fd != BIO_NUM_MEM) {
     __u32 cur_tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
     struct conn_ip_key cik = {};
     cik.tgid = cur_tgid;
@@ -3961,8 +3969,12 @@ int bpf_uprobe_ssl_write(void *ctx) {
 
   // A socket BIO holds the connection's fd (a client socket, checked above):
   // bpf_xor_path resolves it to the socket the write's references are for
-  // (xor_pending_key). A memory BIO (Node.js, Bun) holds none.
-  ch->memory_bio = bio_fd == 0;
+  // (xor_pending_key). A memory BIO holds none: 0 in Node.js's and Bun's,
+  // -1 in OpenSSL's BIO_s_mem (Python's ssl.MemoryBIO: asyncio). Neither
+  // can be told client from server here: the kprobe publishes a memory-BIO
+  // write only on the socket whose ClientHello carried its SSL's random,
+  // which a server's socket never sent.
+  ch->memory_bio = bio_fd == 0 || bio_fd == BIO_NUM_MEM;
   ch->bio_fd = bio_fd;
 
   // Pre-scan for kl:: prefix BEFORE conn_state check, so both
