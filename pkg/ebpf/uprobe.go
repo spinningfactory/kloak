@@ -1832,7 +1832,7 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 				BsslS3ToClientRandom:     bunOff.BoringSSL.S3ToClientRandom,
 				BsslSSLToMaxSendFragment: bunOff.BoringSSL.SSLToMaxSendFragment,
 			}
-			m.pushOffsetVal(val, cgroupID, p.exeFile.ino)
+			m.pushOffsetVal(&val, cgroupID, p.exeFile.ino)
 			m.log.Debugw("Pushed BoringSSL offsets for Bun process",
 				"pid", pid, "cgroupID", cgroupID, "offsets", fmt.Sprintf("%+v", bunOff.BoringSSL))
 			if err := m.attachTCEgress(pid, cgroupID); err != nil {
@@ -2064,7 +2064,7 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 				OsslSSLToClientRandom: offsets.SSLToClientRandom,
 				OsslBIOToNumWrite:     offsets.BIOToNumWrite,
 			}
-			m.pushOffsetVal(val, cgroupID, exeInode)
+			m.pushOffsetVal(&val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
 				"lib", libPath, "tls", "openssl", "version", version,
 				"pid", pid, "cgroupID", cgroupID, "exeInode", exeInode,
@@ -2091,7 +2091,7 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 				BsslS3ToClientRandom:     boff.S3ToClientRandom,
 				BsslSSLToMaxSendFragment: boff.SSLToMaxSendFragment,
 			}
-			m.pushOffsetVal(val, cgroupID, exeInode)
+			m.pushOffsetVal(&val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
 				"lib", libPath, "tls", "boringssl", "version", key,
 				"pid", pid, "cgroupID", cgroupID, "exeInode", exeInode,
@@ -2151,15 +2151,15 @@ var opensslNearestRowLogged sync.Map
 // pushOffsetVal writes the offsets for this binary (keyed by exe inode) plus a
 // per-cgroup fallback entry (ExeInode=0) for short-lived processes spawned into
 // the cgroup that fire SSL_write before their inode-specific push runs.
-func (m *TLSUprobeManager) pushOffsetVal(val bpfTLSOffsets, cgroupID, exeInode uint64) {
+func (m *TLSUprobeManager) pushOffsetVal(val *bpfTLSOffsets, cgroupID, exeInode uint64) {
 	key := tlsuprobeTlsBinaryKey{CgroupId: cgroupID, ExeInode: exeInode}
-	if err := m.objs.TlsOffsetConfig.Update(&key, &val, 0); err != nil {
+	if err := m.objs.TlsOffsetConfig.Update(&key, val, 0); err != nil {
 		m.log.Errorw("Failed to push TLS offsets to BPF map",
 			"error", err, "cgroupID", cgroupID, "exeInode", exeInode)
 		return
 	}
 	fallbackKey := tlsuprobeTlsBinaryKey{CgroupId: cgroupID, ExeInode: 0}
-	_ = m.objs.TlsOffsetConfig.Update(&fallbackKey, &val, 0)
+	_ = m.objs.TlsOffsetConfig.Update(&fallbackKey, val, 0)
 }
 
 // pushGoTLSOffsets detects Go struct offsets from the binary's DWARF or
