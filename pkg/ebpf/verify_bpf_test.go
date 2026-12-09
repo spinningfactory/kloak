@@ -106,8 +106,8 @@ type ref struct {
 func (f *verifyFixture) write(t *testing.T, payload []byte) (refs []ref, patches []prescanPatch) {
 	t.Helper()
 	patches = prescanWrite(t, f.objs, f.addr, payload)
-	var v tlsuprobeXorPendingVal
-	if err := f.objs.XorPending.Lookup(uint32(os.Getpid()), &v); err != nil {
+	v, ok := lookupPending(t, f.objs)
+	if !ok {
 		return nil, patches
 	}
 	for i := 0; i < int(v.RefCount) && i < len(v.Refs); i++ {

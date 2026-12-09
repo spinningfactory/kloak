@@ -7,7 +7,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -111,10 +114,18 @@ func main() {
 		Transport: transport,
 	}
 
-	requestCount := 0
+	// CONCURRENCY=N sends N requests at once each round, each on its own
+	// connection (with keep-alive off), from goroutines on several threads:
+	// the e2e case for writes of one process interleaving across
+	// connections.
+	concurrency := 1
+	if n, err := strconv.Atoi(os.Getenv("CONCURRENCY")); err == nil && n > 1 {
+		concurrency = n
+	}
+
+	var requestCount atomic.Int64
 	send := func() {
-		requestCount++
-		fmt.Printf("\n--- Request #%d ---\n", requestCount)
+		fmt.Printf("\n--- Request #%d ---\n", requestCount.Add(1))
 
 		req, err := http.NewRequest("GET", targetURL, nil)
 		if err != nil {
@@ -145,7 +156,19 @@ func main() {
 		fmt.Println(string(body))
 	}
 	for {
-		send()
+		if concurrency > 1 {
+			var wg sync.WaitGroup
+			for i := 0; i < concurrency; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					send()
+				}()
+			}
+			wg.Wait()
+		} else {
+			send()
+		}
 		if keepAlive {
 			send()
 			transport.CloseIdleConnections()

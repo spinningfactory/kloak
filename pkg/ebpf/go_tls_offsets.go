@@ -32,6 +32,19 @@ type GoTLSOffsets struct {
 	H2HiOff      uint32 // GCM + off → high 64 bits of H×2 (byte-swapped)
 	H2LoOff      uint32 // GCM + off → low 64 bits of H×2 (byte-swapped)
 	ConnVersOff  uint32 // Conn + off → uint16 negotiated TLS version (e.g. 0x0303, 0x0304)
+
+	// The socket a Conn writes to (go_conn_sock in tls_uprobe.c): the
+	// uprobe stages a write's references for that socket only, so a send on
+	// another socket of the process does not take them (kloak#383).
+	//
+	//	Conn + ConnToNetConn → net.Conn interface {itab, data}
+	//	  itab + ItabToHash == TCPConnHash → data is a *net.TCPConn
+	//	  data + TCPConnToNetFD → *netFD, + NetFDToSysfd → fd
+	ConnToNetConn  uint32 // crypto/tls.Conn.conn
+	ItabToHash     uint32 // runtime itab's hash (a copy of its type's)
+	TCPConnHash    uint32 // *net.TCPConn's type hash, the compiler's (per Go version); 0: unknown, no socket
+	TCPConnToNetFD uint32 // net.TCPConn.conn + net.conn.fd
+	NetFDToSysfd   uint32 // net.netFD.pfd + internal/poll.FD.Sysfd
 }
 
 // goTLSOffsetTableBase stores architecture-independent offsets plus the
@@ -42,6 +55,14 @@ type goTLSOffsetEntry struct {
 	AEADIfaceOff uint32
 	PDBase       uint32 // GCM + gcmPlatformData + productTable + 224 (H×2 entry)
 	ConnVersOff  uint32 // Conn.vers offset (uint16 TLS version)
+	// The socket chain (GoTLSOffsets.ConnToNetConn ...). The type hash is
+	// the compiler's, a function of the type's name that changed in Go 1.24
+	// and 1.25: the same in every binary of a version.
+	ConnToNetConn  uint32
+	ItabToHash     uint32
+	TCPConnHash    uint32
+	TCPConnToNetFD uint32
+	NetFDToSysfd   uint32
 }
 
 // goTLSOffsetTableBase maps Go major.minor versions to base struct offsets.
@@ -70,15 +91,15 @@ type goTLSOffsetEntry struct {
 //	then mirror the JSON values into a new entry below.
 var goTLSOffsetTableBase = map[string]goTLSOffsetEntry{
 	// Go 1.20–1.23: crypto/aes.gcmAsm (PDBase = 24 + 224 = 248).
-	"1.20": {ConnToCipher: 552, AEADIfaceOff: 24, PDBase: 248, ConnVersOff: 64},
-	"1.21": {ConnToCipher: 568, AEADIfaceOff: 24, PDBase: 248, ConnVersOff: 72},
-	"1.22": {ConnToCipher: 568, AEADIfaceOff: 24, PDBase: 248, ConnVersOff: 72},
-	"1.23": {ConnToCipher: 576, AEADIfaceOff: 24, PDBase: 248, ConnVersOff: 72},
+	"1.20": {ConnToCipher: 552, AEADIfaceOff: 24, PDBase: 248, ConnVersOff: 64, ConnToNetConn: 0, ItabToHash: 16, TCPConnHash: 0xbc020cb9, TCPConnToNetFD: 0, NetFDToSysfd: 16},
+	"1.21": {ConnToCipher: 568, AEADIfaceOff: 24, PDBase: 248, ConnVersOff: 72, ConnToNetConn: 0, ItabToHash: 16, TCPConnHash: 0xbc020cb9, TCPConnToNetFD: 0, NetFDToSysfd: 16},
+	"1.22": {ConnToCipher: 568, AEADIfaceOff: 24, PDBase: 248, ConnVersOff: 72, ConnToNetConn: 0, ItabToHash: 16, TCPConnHash: 0xbc020cb9, TCPConnToNetFD: 0, NetFDToSysfd: 16},
+	"1.23": {ConnToCipher: 576, AEADIfaceOff: 24, PDBase: 248, ConnVersOff: 72, ConnToNetConn: 0, ItabToHash: 16, TCPConnHash: 0xbc020cb9, TCPConnToNetFD: 0, NetFDToSysfd: 16},
 	// Go 1.24+: FIPS module, gcmPlatformData (PDBase = 504 + 0 + 224 = 728).
-	"1.24": {ConnToCipher: 576, AEADIfaceOff: 24, PDBase: 728, ConnVersOff: 72},
-	"1.25": {ConnToCipher: 560, AEADIfaceOff: 24, PDBase: 728, ConnVersOff: 72},
-	"1.26": {ConnToCipher: 560, AEADIfaceOff: 24, PDBase: 728, ConnVersOff: 72},
-	"1.27": {ConnToCipher: 584, AEADIfaceOff: 24, PDBase: 728, ConnVersOff: 72},
+	"1.24": {ConnToCipher: 576, AEADIfaceOff: 24, PDBase: 728, ConnVersOff: 72, ConnToNetConn: 0, ItabToHash: 16, TCPConnHash: 0x425ea6e6, TCPConnToNetFD: 0, NetFDToSysfd: 16},
+	"1.25": {ConnToCipher: 560, AEADIfaceOff: 24, PDBase: 728, ConnVersOff: 72, ConnToNetConn: 0, ItabToHash: 16, TCPConnHash: 0x43fdf3b9, TCPConnToNetFD: 0, NetFDToSysfd: 16},
+	"1.26": {ConnToCipher: 560, AEADIfaceOff: 24, PDBase: 728, ConnVersOff: 72, ConnToNetConn: 0, ItabToHash: 16, TCPConnHash: 0x43fdf3b9, TCPConnToNetFD: 0, NetFDToSysfd: 16},
+	"1.27": {ConnToCipher: 584, AEADIfaceOff: 24, PDBase: 728, ConnVersOff: 72, ConnToNetConn: 0, ItabToHash: 16, TCPConnHash: 0x43fdf3b9, TCPConnToNetFD: 0, NetFDToSysfd: 16},
 }
 
 // goTLSOffsetsForArch converts a base entry to arch-specific GoTLSOffsets
@@ -91,6 +112,12 @@ func goTLSOffsetsForArch(entry goTLSOffsetEntry, goarch string) GoTLSOffsets {
 		ConnToCipher: entry.ConnToCipher,
 		AEADIfaceOff: entry.AEADIfaceOff,
 		ConnVersOff:  entry.ConnVersOff,
+
+		ConnToNetConn:  entry.ConnToNetConn,
+		ItabToHash:     entry.ItabToHash,
+		TCPConnToNetFD: entry.TCPConnToNetFD,
+		NetFDToSysfd:   entry.NetFDToSysfd,
+		TCPConnHash:    entry.TCPConnHash,
 	}
 	switch goarch {
 	case "amd64":
@@ -114,6 +141,41 @@ func DetectGoTLSOffsets(exePath string) (version string, offsets GoTLSOffsets, e
 
 	// Fall back to buildinfo version lookup.
 	return detectGoTLSByVersion(exePath)
+}
+
+// attrGoRuntimeType is DW_AT_go_runtime_type, on a type's DWARF entry:
+// where its runtime descriptor (internal/abi.Type) is, as an offset from
+// runtime.types (which every Go binary with a symbol table names, while
+// Go 1.27 names no type descriptor or itab).
+const attrGoRuntimeType = dwarf.Attr(0x2904)
+
+// goTypesBase is the address of runtime.types, 0 if none.
+func goTypesBase(f *elf.File) uint64 {
+	syms, err := f.Symbols()
+	if err != nil {
+		return 0
+	}
+	for _, sym := range syms {
+		if sym.Name == "runtime.types" {
+			return sym.Value
+		}
+	}
+	return 0
+}
+
+// readELFU32 reads the uint32 at address addr of f's loaded image.
+func readELFU32(f *elf.File, addr uint64) (uint32, bool) {
+	for _, sec := range f.Sections {
+		if sec.Type != elf.SHT_PROGBITS || sec.Flags&elf.SHF_ALLOC == 0 || addr < sec.Addr || addr+4 > sec.Addr+sec.Size {
+			continue
+		}
+		var b [4]byte
+		if _, err := sec.ReadAt(b[:], int64(addr-sec.Addr)); err != nil {
+			return 0, false
+		}
+		return f.ByteOrder.Uint32(b[:]), true
+	}
+	return 0, false
 }
 
 func detectGoTLSByVersion(exePath string) (string, GoTLSOffsets, error) {
@@ -175,16 +237,21 @@ func detectGoTLSFromDWARF(exePath string) (string, GoTLSOffsets, error) {
 
 	// Walk DWARF to find our target structs.
 	structFields := map[string]map[string]uint32{}
+	var tcpConnType uint64 // *net.TCPConn's runtime type descriptor
 	reader := dw.Reader()
 	for {
 		entry, err := reader.Next()
 		if err != nil || entry == nil {
 			break
 		}
+		name, _ := entry.Val(dwarf.AttrName).(string)
+		if entry.Tag == dwarf.TagPointerType && name == "*net.TCPConn" {
+			tcpConnType, _ = entry.Val(attrGoRuntimeType).(uint64)
+			continue
+		}
 		if entry.Tag != dwarf.TagStructType {
 			continue
 		}
-		name, _ := entry.Val(dwarf.AttrName).(string)
 		if !isGoTLSTargetStruct(name) {
 			reader.SkipChildren()
 			continue
@@ -301,6 +368,31 @@ func detectGoTLSFromDWARF(exePath string) (string, GoTLSOffsets, error) {
 		result.ConnVersOff = versOff
 	}
 
+	// The socket chain. Not required: without it (TCPConnHash 0) the
+	// uprobe stages writes for no socket in particular, as before.
+	connConn, ok1 := getField(structFields, "crypto/tls.Conn", "conn")
+	itabHash, ok2 := getField(structFields, "internal/abi.ITab", "Hash")
+	if !ok2 {
+		itabHash, ok2 = getField(structFields, "runtime.itab", "hash")
+	}
+	tcpConn, ok3 := getField(structFields, "net.TCPConn", "conn")
+	connFD, ok4 := getField(structFields, "net.conn", "fd")
+	pfd, ok5 := getField(structFields, "net.netFD", "pfd")
+	sysfd, ok6 := getField(structFields, "internal/poll.FD", "Sysfd")
+	typeHash, ok7 := getField(structFields, "internal/abi.Type", "Hash")
+	if !ok7 {
+		typeHash, ok7 = getField(structFields, "runtime._type", "hash")
+	}
+	if base := goTypesBase(f); ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && tcpConnType != 0 && base != 0 {
+		if h, ok := readELFU32(f, base+tcpConnType+uint64(typeHash)); ok {
+			result.ConnToNetConn = connConn
+			result.ItabToHash = itabHash
+			result.TCPConnToNetFD = tcpConn + connFD
+			result.NetFDToSysfd = pfd + sysfd
+			result.TCPConnHash = h
+		}
+	}
+
 	if len(missing) > 0 {
 		return goVersion, result, fmt.Errorf("missing DWARF offsets: %s", strings.Join(missing, ", "))
 	}
@@ -338,6 +430,15 @@ func isGoTLSTargetStruct(name string) bool {
 		"crypto/internal/fips140/aes/gcm.GCMForSSH",
 		"crypto/internal/fips140/aes/gcm.gcmAES",
 		"crypto/internal/fips140/aes/gcm.gcmPlatformData",
+		// The socket chain.
+		"internal/abi.ITab",
+		"runtime.itab",
+		"internal/abi.Type",
+		"runtime._type",
+		"net.TCPConn",
+		"net.conn",
+		"net.netFD",
+		"internal/poll.FD",
 	}
 	for _, t := range targets {
 		if name == t {

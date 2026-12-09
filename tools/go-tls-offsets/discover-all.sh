@@ -42,7 +42,7 @@ for elf in "$FIXTURES"/go-*.elf; do
 
   out="$RESULTS/go-$version-$arch.json"
   echo "==> $elf  →  $out"
-  go run ./tools/go-tls-offsets "$elf" > "$out"
+  (cd tools/go-tls-offsets && go run . "../../$elf") > "$out"
 done
 
 echo

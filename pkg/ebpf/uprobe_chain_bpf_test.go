@@ -230,11 +230,12 @@ func TestUprobeChainPerThread(t *testing.T) {
 	end := time.Now().Add(secs * time.Second)
 	for time.Now().Before(end) {
 		for i, w := range writers {
-			var v, again tlsuprobeXorPendingVal
-			if f.objs.XorPending.Lookup(uint32(w.cmd.Process.Pid), &v) != nil ||
-				f.objs.XorPending.Lookup(uint32(w.cmd.Process.Pid), &again) != nil {
+			// Each writer has one connection: one entry.
+			e, ea := pendingOf(f.objs, w.cmd.Process.Pid), pendingOf(f.objs, w.cmd.Process.Pid)
+			if len(e) != 1 || len(ea) != 1 {
 				continue
 			}
+			v, again := e[0], ea[0]
 			if v != again || v.Tgid != uint32(w.cmd.Process.Pid) {
 				recycled[i]++
 				continue

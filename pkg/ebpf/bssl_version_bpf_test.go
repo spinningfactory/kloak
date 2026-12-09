@@ -235,10 +235,13 @@ func TestKprobePublishesBoringSSLVersion(t *testing.T) {
 				pv.Refs[0].Key.Prefix[j] = int8(r.key[j])
 			}
 			pv.Refs[0].Gen, pv.Refs[0].WriteOff, pv.Refs[0].DeltaOff, pv.Refs[0].Len = r.gen, r.writeOff, r.deltaOff, r.len
-			if err := f.objs.XorPending.Put(uint32(os.Getpid()), &pv); err != nil {
+			// For no socket in particular (xor_pending_key): the kprobe of
+			// the process's next send takes it.
+			pk := tlsuprobeXorPendingKey{Tgid: uint32(os.Getpid())}
+			if err := f.objs.XorPending.Put(&pk, &pv); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = f.objs.XorPending.Delete(uint32(os.Getpid())) })
+			t.Cleanup(func() { _ = f.objs.XorPending.Delete(&pk) })
 
 			before := f.counters(t, "ledger_publish", "kprobe_send_too_small")
 			// The send carries the write's record: header, explicit nonce,

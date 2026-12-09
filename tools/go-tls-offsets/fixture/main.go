@@ -15,6 +15,8 @@ import (
 	"crypto/cipher"
 	"crypto/tls"
 	"fmt"
+	"net"
+	"os"
 )
 
 // sink prevents the linker from dead-code-eliminating the references below.
@@ -24,6 +26,13 @@ func main() {
 	// Pull crypto/tls.Conn and friends into the binary (and DWARF).
 	sink = &tls.Config{}
 	sink = &tls.Conn{}
+
+	// The socket chain: net.Dial returns a *net.TCPConn as a net.Conn (its
+	// itab, and netFD and poll.FD in DWARF). Never called: only linked (a
+	// constant conversion here would not need the itab from Go 1.25 on).
+	if len(os.Args) > 1<<20 {
+		sink, _ = net.Dial("tcp", "")
+	}
 
 	// Construct an AES-GCM cipher to force the linker to retain
 	// crypto/cipher.gcmAES (Go <1.24) or

@@ -19,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	ciliumebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"golang.org/x/net/http2/hpack"
@@ -253,9 +252,9 @@ func TestPrescanConfirmsSlots(t *testing.T) {
 	t.Run("delta", func(t *testing.T) {
 		payload := []byte("GET / HTTP/1.1\r\n" + decoys + "X-Secret: " + bound[3].Shadow + "\r\n")
 		_ = prescanWrite(t, objs, addr, payload)
-		var v tlsuprobeXorPendingVal
-		if err := objs.XorPending.Lookup(uint32(os.Getpid()), &v); err != nil {
-			t.Fatal(err)
+		v, ok := lookupPending(t, objs)
+		if !ok {
+			t.Fatal("no xor_pending entry")
 		}
 		s := bound[3]
 		if v.RefCount != 1 || v.Refs[0].Len != uint32(len(s.Real)) || v.Refs[0].DeltaOff != 0 {
@@ -342,10 +341,7 @@ func goTLSWriteOffsets(t *testing.T) (exe string, entry, body uint64) {
 // addr, and returns the patches the uprobe staged in xor_pending for it.
 func prescanWrite(t *testing.T, objs *tlsuprobeObjects, addr string, payload []byte) []prescanPatch {
 	t.Helper()
-	tgid := uint32(os.Getpid())
-	if err := objs.XorPending.Delete(tgid); err != nil && !errors.Is(err, ciliumebpf.ErrKeyNotExist) {
-		t.Fatal(err)
-	}
+	clearPending(t, objs)
 	conn := dialTLS(t, addr, "")
 	defer func() { _ = conn.Close() }()
 	// The uprobe runs at Write's entry, on the whole buffer. The server reads
@@ -353,11 +349,9 @@ func prescanWrite(t *testing.T, objs *tlsuprobeObjects, addr string, payload []b
 	// that does not change what was staged.
 	_, _ = conn.Write(payload)
 
-	var v tlsuprobeXorPendingVal
-	if err := objs.XorPending.Lookup(tgid, &v); errors.Is(err, ciliumebpf.ErrKeyNotExist) {
+	v, ok := lookupPending(t, objs)
+	if !ok {
 		return nil
-	} else if err != nil {
-		t.Fatal(err)
 	}
 	var patches []prescanPatch
 	for i := 0; i < int(v.RefCount) && i < len(v.Refs); i++ {
