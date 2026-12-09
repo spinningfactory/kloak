@@ -20,11 +20,40 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/spinningfactory/kloak/pkg/secrets"
 )
 
 // e2eJWTSizes are the JWT lengths TestEBPFJWTBearer tries: about 1, 2, 4 and
-// 8 KiB, as identity providers issue with many claims (groups, roles).
-var e2eJWTSizes = []int{1 << 10, 2 << 10, 4 << 10, 8 << 10}
+// 8 KiB, as identity providers issue with many claims (groups, roles); and,
+// with E2E_MAX_SECRET_LEN raised (the nightly 1 MiB job), 128 KiB, 512 KiB
+// and just under 1 MiB (signJWT rounds a length up by a few bytes, and 1 MiB
+// is the most a Secret holds), so that every client sends the longest
+// secrets kloak takes (kloak#383).
+var e2eJWTSizes = []int{1 << 10, 2 << 10, 4 << 10, 8 << 10, 128 << 10, 512 << 10, 1<<20 - 16}
+
+// http2InitialMaxFrame is HTTP/2's initial SETTINGS_MAX_FRAME_SIZE: the
+// largest frame a client sends before it has the server's SETTINGS.
+const http2InitialMaxFrame = 16 << 10
+
+// envValueMax is the longest value an environment variable can hold: Linux
+// caps each string execve copies at MAX_ARG_STRLEN (32 pages), "NAME=" and
+// its NUL included. A longer secret must be mounted as a file.
+const envValueMax = 32*4096 - len("SECRET_ALLOWED=") - 1
+
+// jwtExpect is what a request's token must arrive as.
+type jwtExpect int
+
+const (
+	// jwtRewritten: the real token, whole, its signature verified.
+	jwtRewritten jwtExpect = iota
+	// jwtAsWritten: the placeholder, whole (a documented limit: kloak
+	// leaves it as the application wrote it, and counts it).
+	jwtAsWritten
+	// jwtEither: request by request, the real token or the placeholder,
+	// both whole: where a limit applies to some requests only.
+	jwtEither
+)
 
 // tlsRecordPlaintext is the most plaintext one TLS record carries.
 const tlsRecordPlaintext = 16 << 10
@@ -123,6 +152,14 @@ type jwtClient struct {
 	// record (empty: in any number). A longer write must go out as written:
 	// the placeholder whole, never the real value or a mix.
 	oneRecord string
+	// framed: why a placeholder of this client's may be cut by an HTTP/2
+	// frame header (empty: not HTTP/2). Go's client cuts a header block
+	// into a HEADERS frame and CONTINUATION frames of the peer's
+	// SETTINGS_MAX_FRAME_SIZE once it has the server's SETTINGS (the
+	// echo's: 1 MiB), and of 16 KiB before, which a fresh connection's
+	// first request races: a placeholder a frame header cuts goes out as
+	// written, one within a frame is rewritten.
+	framed    string
 	keepAlive bool
 	// concurrent: the demo sends this many requests at once, each on its
 	// own connection (CONCURRENCY): each write's references must be
@@ -141,15 +178,20 @@ type jwtClient struct {
 // The clients whose writes are rewritten within one TLS record only.
 const oneRecordMemoryBIO = "TODO(kloak#383): a memory-BIO write is rewritten only within one TLS record"
 
+// The HTTP/2 clients, whose header blocks past a frame are cut by frame
+// headers.
+const framedHTTP2 = "TODO(kloak#383): a placeholder cut by an HTTP/2 frame header is not rewritten (frame-aware matching)"
+
 var jwtClients = []jwtClient{
 	{name: "go-http1-fresh", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
 		env: [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}}, blockedHeader: "X-Secret-Blocked"},
 	{name: "go-http1-keepalive", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
 		env: [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}, {"KEEP_ALIVE", "true"}}, blockedHeader: "X-Secret-Blocked", keepAlive: true},
 	{name: "go-http2-fresh", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
-		env: [][2]string{{"AUTH_HEADER_ONLY", "true"}}, blockedHeader: "X-Secret-Blocked"},
+		env: [][2]string{{"AUTH_HEADER_ONLY", "true"}}, blockedHeader: "X-Secret-Blocked", framed: framedHTTP2},
 	{name: "go-http2-keepalive", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
-		env: [][2]string{{"AUTH_HEADER_ONLY", "true"}, {"KEEP_ALIVE", "true"}}, blockedHeader: "X-Secret-Blocked", keepAlive: true},
+		env: [][2]string{{"AUTH_HEADER_ONLY", "true"}, {"KEEP_ALIVE", "true"}}, blockedHeader: "X-Secret-Blocked", keepAlive: true,
+		framed: framedHTTP2},
 	{name: "go-http1-concurrent", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
 		env:           [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}, {"CONCURRENCY", "8"}},
 		blockedHeader: "X-Secret-Blocked", concurrent: 8},
@@ -175,7 +217,9 @@ var jwtClients = []jwtClient{
 // logs its length and SHA-256 (VERIFY_JWT_KEY): the real token arrived whole
 // and byte-exact. A copy restricted to another host must arrive as its
 // shadow, and so must a token in a write longer than a client rewrites
-// (oneRecord). Gated like the length cases (E2E_MAX_SECRET_LEN).
+// (oneRecord) or cut by an HTTP/2 frame header (framed), counted by the
+// data plane as unrewritten. Gated like the length cases
+// (E2E_MAX_SECRET_LEN): past 64 KiB only in the nightly 1 MiB job.
 func TestEBPFJWTBearer(t *testing.T) {
 	skipLongerThanSupported(t, e2eJWTSizes[0])
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -204,12 +248,17 @@ func TestEBPFJWTBearer(t *testing.T) {
 						t.Skip(c.skip)
 					}
 					// One write carries the request's copies of the token.
-					asWritten := false
+					expect := jwtRewritten
 					if w := c.tokens*len(allowed) + 512; c.oneRecord != "" && w > tlsRecordPlaintext {
 						t.Logf("a write of ~%d bytes, more than one TLS record: the token must go out as written (%s)", w, c.oneRecord)
-						asWritten = true
+						expect = jwtAsWritten
 					}
-					runJWTClient(t, c, echoFQDN, echoPod, allowed, blocked, asWritten, &key.PublicKey)
+					// The header block: both tokens, Huffman-coded.
+					if b := (secrets.HuffmanBits("Bearer "+allowed)+secrets.HuffmanBits(blocked))/8 + 128; c.framed != "" && b > http2InitialMaxFrame {
+						t.Logf("a header block of ~%d bytes, more than one HTTP/2 frame: a token may go out as written (%s)", b, c.framed)
+						expect = jwtEither
+					}
+					runJWTClient(t, c, echoFQDN, echoPod, allowed, blocked, expect, &key.PublicKey)
 				})
 			}
 		})
@@ -217,8 +266,8 @@ func TestEBPFJWTBearer(t *testing.T) {
 }
 
 // runJWTClient runs one client and checks what the echo got: the real token,
-// or with asWritten the token's placeholder, whole.
-func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked string, asWritten bool, pub *rsa.PublicKey) {
+// or the token's placeholder, whole, as expect says.
+func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked string, expect jwtExpect, pub *rsa.PublicKey) {
 	gcCtx, gcCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer gcCancel()
 	for _, n := range []string{"secret-allowed", "secret-blocked", "secret-allowed-kloak", "secret-blocked-kloak"} {
@@ -252,7 +301,12 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 		}
 	case !c.raw:
 		transform = httpEchoTargetURL(echoFQDN, c.env...)
+		if c.manifest == "demo-go/deployment.yaml" && max(len(allowed), len(blocked)) > envValueMax {
+			toEcho := transform
+			transform = func(m string) string { return demoGoSecretFiles(t, toEcho(m)) }
+		}
 	}
+	unrewrittenBefore := dataplaneEvents(t, "unrewritten")
 	if err := applyManifestTransformed(t, manifest, transform); err != nil {
 		t.Fatalf("deploying %s: %v", c.deployment, err)
 	}
@@ -266,14 +320,27 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 	}
 
 	if c.raw {
-		checkJWTRawEcho(t, c, allowed, blocked, allowedShadow, blockedShadow, asWritten, pub)
+		checkJWTRawEcho(t, c, allowed, blocked, allowedShadow, blockedShadow, expect == jwtAsWritten, pub)
+		checkUnrewrittenCounted(t, expect, unrewrittenBefore)
 		return
 	}
 
-	wantAuth, what := sha256Hex("Bearer "+allowed), "the real %d-byte JWT, whole and verified"
-	if asWritten {
-		wantAuth, what = sha256Hex("Bearer "+allowedShadow), "the %d-byte JWT's placeholder, whole"
+	realAuth, shadowAuth := sha256Hex("Bearer "+allowed), sha256Hex("Bearer "+allowedShadow)
+	// want: a line with the token as expected.
+	want := func(e echoJWTLine) bool {
+		switch e.Headers["Authorization"].SHA256 {
+		case realAuth:
+			return expect != jwtAsWritten && e.JWT == "valid"
+		case shadowAuth:
+			return expect != jwtRewritten
+		}
+		return false
 	}
+	what := map[jwtExpect]string{
+		jwtRewritten: "the real %d-byte JWT, whole and verified",
+		jwtAsWritten: "the %d-byte JWT's placeholder, whole",
+		jwtEither:    "the real %d-byte JWT (verified) or its placeholder, whole",
+	}[expect]
 	pollCtx, pollCancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer pollCancel()
 	var lines []echoJWTLine
@@ -287,7 +354,7 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 				lines = append(lines, e)
 			}
 		}
-		if jwtEchoDone(lines, wantAuth, c.keepAlive, !asWritten) && countMatching(lines, wantAuth, !asWritten) >= 3*c.concurrent {
+		if jwtEchoDone(lines, want, c.keepAlive) && countMatching(lines, want) >= 3*c.concurrent {
 			break
 		}
 		select {
@@ -305,12 +372,19 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 		}
 	}
 
-	wantBlocked, realAuth := sha256Hex(blockedShadow), sha256Hex("Bearer "+allowed)
+	wantBlocked := sha256Hex(blockedShadow)
 	for _, e := range lines {
-		if asWritten && e.Headers["Authorization"].SHA256 == realAuth {
+		switch auth := e.Headers["Authorization"]; {
+		case expect == jwtAsWritten && auth.SHA256 == realAuth:
 			t.Errorf("%s: the real JWT arrived in a write kloak does not rewrite (%s)", e.Remote, c.oneRecord)
+		case auth.SHA256 != realAuth && auth.SHA256 != shadowAuth:
+			// A token patched in part, or not as the placeholder: never.
+			t.Errorf("%s: the JWT arrived as neither the real value nor its placeholder (%d bytes, want %d)",
+				e.Remote, auth.Len, len("Bearer ")+len(allowed))
+		case auth.SHA256 == realAuth && e.JWT != "valid":
+			t.Errorf("%s: the real JWT arrived, yet its signature does not verify (%s)", e.Remote, e.JWT)
 		}
-		if e.Headers["Authorization"].SHA256 != wantAuth {
+		if !want(e) {
 			continue
 		}
 		b, ok := e.Headers[c.blockedHeader]
@@ -328,7 +402,7 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 		shadowAuth := sha256Hex("Bearer " + allowedShadow)
 		lost, verified := 0, false
 		for i, e := range lines {
-			verified = verified || (e.JWT == "valid" && e.Headers["Authorization"].SHA256 == wantAuth)
+			verified = verified || (e.JWT == "valid" && e.Headers["Authorization"].SHA256 == realAuth)
 			if !verified {
 				continue
 			}
@@ -344,17 +418,42 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 			t.Errorf("concurrent requests failed in %s:\n%s", c.deployment, clipLog(demo))
 		}
 	}
-	t.Logf("%d requests with "+what+" (%s)", countMatching(lines, wantAuth, !asWritten), len(allowed), lines[len(lines)-1].Proto)
+	n, rewritten := countMatching(lines, want), 0
+	for _, e := range lines {
+		if want(e) && e.Headers["Authorization"].SHA256 == realAuth {
+			rewritten++
+		}
+	}
+	t.Logf("%d requests with "+what+", %d of them rewritten (%s)", n, len(allowed), rewritten, lines[len(lines)-1].Proto)
+	checkUnrewrittenCounted(t, expect, unrewrittenBefore)
 }
 
-// jwtEchoDone reports whether the echo got the Authorization value whose
-// SHA-256 is wantAuth (with valid, a JWT whose signature verifies): in one
+// checkUnrewrittenCounted checks that a token kloak must leave as written was
+// counted: the data plane's unrewritten events grew since before (an
+// operator alerts on them).
+func checkUnrewrittenCounted(t *testing.T, expect jwtExpect, before map[string]uint64) {
+	t.Helper()
+	if expect != jwtAsWritten || before == nil {
+		return
+	}
+	after := dataplaneEvents(t, "unrewritten")
+	if after == nil {
+		return
+	}
+	if eventsTotal(after) <= eventsTotal(before) {
+		t.Errorf("the placeholder went out as written, but no unrewritten event was counted (%v)", after)
+		return
+	}
+	t.Logf("unrewritten events counted: %v", eventsDelta(before, after))
+}
+
+// jwtEchoDone reports whether the echo got a line want accepts: in one
 // request, or, for keepAlive, in two requests from one connection (the same
 // client address and port).
-func jwtEchoDone(lines []echoJWTLine, wantAuth string, keepAlive, valid bool) bool {
+func jwtEchoDone(lines []echoJWTLine, want func(echoJWTLine) bool, keepAlive bool) bool {
 	perConn := map[string]int{}
 	for _, e := range lines {
-		if (valid && e.JWT != "valid") || e.Headers["Authorization"].SHA256 != wantAuth {
+		if !want(e) {
 			continue
 		}
 		perConn[e.Remote]++
@@ -365,14 +464,42 @@ func jwtEchoDone(lines []echoJWTLine, wantAuth string, keepAlive, valid bool) bo
 	return false
 }
 
-func countMatching(lines []echoJWTLine, wantAuth string, valid bool) int {
+func countMatching(lines []echoJWTLine, want func(echoJWTLine) bool) int {
 	n := 0
 	for _, e := range lines {
-		if (!valid || e.JWT == "valid") && e.Headers["Authorization"].SHA256 == wantAuth {
+		if want(e) {
 			n++
 		}
 	}
 	return n
+}
+
+// demoGoSecretFiles has demo-go read its secrets from files (a Secret volume
+// each, which the webhook points at the shadows) instead of environment
+// variables, for a value too long for one (envValueMax).
+func demoGoSecretFiles(t *testing.T, m string) string {
+	t.Helper()
+	for _, name := range []string{"allowed", "blocked"} {
+		env := "SECRET_" + strings.ToUpper(name)
+		old := "            - name: " + env + "\n" +
+			"              valueFrom:\n" +
+			"                secretKeyRef:\n" +
+			"                  name: secret-" + name + "\n" +
+			"                  key: api-key\n"
+		if !strings.Contains(m, old) {
+			t.Fatalf("demo-go's manifest has no %s secretKeyRef to replace", env)
+		}
+		m = strings.Replace(m, old, "            - name: "+env+"_FILE\n"+
+			"              value: /etc/secrets/"+name+"/api-key\n", 1)
+	}
+	// The env list ends the container and the manifest.
+	return strings.TrimRight(m, "\n") + "\n" +
+		"          volumeMounts:\n" +
+		"            - {name: allowed, mountPath: /etc/secrets/allowed, readOnly: true}\n" +
+		"            - {name: blocked, mountPath: /etc/secrets/blocked, readOnly: true}\n" +
+		"      volumes:\n" +
+		"        - {name: allowed, secret: {secretName: secret-allowed}}\n" +
+		"        - {name: blocked, secret: {secretName: secret-blocked}}\n"
 }
 
 // checkJWTRawEcho checks demo-boringssl's log: its echo returns the bytes it

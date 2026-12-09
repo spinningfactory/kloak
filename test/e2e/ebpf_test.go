@@ -631,9 +631,12 @@ const defaultE2EMaxSecretLen = 64 << 10
 // e2eSecretLengths are the secret lengths the length cases try: the short
 // ones, the boundary of the data plane's limit before kloak#383, and the sizes where a secret no
 // longer fits one segment (~1.4 KB), Go's first records (~1.2-2.4 KB), one
-// TLS record (16 KiB of plaintext), and up to the default per-secret
-// maximum of kloak#383 (64 KiB).
-var e2eSecretLengths = []int{8, 16, 21, 42, 100, 127, 128, 129, 1024, 4096, 16383, 16384, 16385, 65536}
+// TLS record (16 KiB of plaintext), up to the default per-secret maximum of
+// kloak#383 (64 KiB), and past it up to the hard limit (1 MiB, Kubernetes'
+// limit on a Secret: secrets.MaxLenLimit), which run only with
+// E2E_MAX_SECRET_LEN raised (the nightly 1 MiB job).
+var e2eSecretLengths = []int{8, 16, 21, 42, 100, 127, 128, 129, 1024, 4096, 16383, 16384, 16385, 65536,
+	128 << 10, 256 << 10, 512 << 10, 1 << 20}
 
 // e2eMaxSecretLen returns E2E_MAX_SECRET_LEN, or defaultE2EMaxSecretLen.
 func e2eMaxSecretLen(t *testing.T) int {

@@ -61,9 +61,15 @@ func TestEBPFLossyNetwork(t *testing.T) {
 	// Two allowed secrets for the echo host, of 128 bytes (the data
 	// plane's maximum before kloak#383) and 100 bytes; and one for another
 	// host, which must never be rewritten towards the echo.
+	// And the longest secret this run takes (E2E_MAX_SECRET_LEN: 64 KiB,
+	// 1 MiB in the nightly job): a write of some 45 records and, at a
+	// 1000-byte MTU, ~70 segments per 64 KiB, a few of them lost per
+	// request at 1%.
+	longLen := e2eMaxSecretLen(t)
 	reals := map[string]string{
 		"lossy-128":     secretOfLen("LOSSY", 128),
 		"lossy-100":     secretOfLen("LOSSY", 100),
+		"lossy-long":    secretOfLen("LOSSY", longLen),
 		"lossy-blocked": secretOfLen("BLOCKE", 100),
 	}
 	for name, real := range reals {
@@ -94,6 +100,10 @@ func TestEBPFLossyNetwork(t *testing.T) {
 		// record sizing): the secret is in its second record.
 		{name: "new Go connections, 1.3 KiB before the secret", secret: "lossy-100", fresh: true, before: 1300, requests: 100},
 		{name: "new Go connections, 1.3 KiB before the secret, 1000-byte MTU", secret: "lossy-100", fresh: true, before: 1300, mtu: 1000, requests: 100},
+		{name: fmt.Sprintf("clean network, %d-byte secret", longLen), secret: "lossy-long", requests: 20, timeout: 20 * time.Second, control: true},
+		{name: fmt.Sprintf("1%% loss, %d-byte secret", longLen), secret: "lossy-long", loss: "1%", requests: 40, timeout: 20 * time.Second},
+		{name: fmt.Sprintf("%d-byte secret, 1000-byte MTU, 1%% loss", longLen), secret: "lossy-long", mtu: 1000, loss: "1%", requests: 40,
+			timeout: 20 * time.Second},
 	}
 	var results []lossyResult
 	for i, sc := range scenarios {
@@ -146,16 +156,19 @@ type lossyScenario struct {
 	after     int    // filler bytes after the secrets
 	spread    int    // vary after over this many bytes, request to request
 	requests  int
-	control   bool // a clean network: every request must be rewritten
+	timeout   time.Duration // a request's (0: the client's default, 3 s)
+	noKloak   bool          // the client opts out of kloak: it reads the real secret
+	control   bool          // a clean network: every request must be rewritten
 }
 
 // lossyResult is the client's RESULT line (test/e2e/lossy-tls).
 type lossyResult struct {
-	Scenario     string         `json:"scenario"`
-	Requests     int            `json:"requests"`
-	Counts       map[string]int `json:"counts"`
-	Errors       []string       `json:"errors,omitempty"`
-	WarmupMillis int64          `json:"warmup_ms"`
+	Scenario     string           `json:"scenario"`
+	Requests     int              `json:"requests"`
+	Counts       map[string]int   `json:"counts"`
+	Errors       []string         `json:"errors,omitempty"`
+	WarmupMillis int64            `json:"warmup_ms"`
+	Latency      map[string]int64 `json:"latency_us,omitempty"`
 }
 
 func (r lossyResult) pct(outcomes ...string) string {
@@ -348,6 +361,9 @@ func runLossyClient(t *testing.T, shell nodeShell, node string, echo lossyEcho, 
 	if sc.mtu > 0 {
 		envs["WAIT_MTU"] = strconv.Itoa(sc.mtu)
 	}
+	if sc.timeout > 0 {
+		envs["TIMEOUT_MS"] = strconv.FormatInt(sc.timeout.Milliseconds(), 10)
+	}
 	var env []corev1.EnvVar
 	for k, v := range envs {
 		env = append(env, corev1.EnvVar{Name: k, Value: v})
@@ -356,8 +372,13 @@ func runLossyClient(t *testing.T, shell nodeShell, node string, echo lossyEcho, 
 	secretVolume := func(vol, secret string) corev1.Volume {
 		return corev1.Volume{Name: vol, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: secret}}}
 	}
+	labels := map[string]string{"app": "lossy-client"}
+	if sc.noKloak {
+		// The webhook leaves its Secret volumes as they are.
+		labels["getkloak.io/enabled"] = "false"
+	}
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, Labels: map[string]string{"app": "lossy-client"}},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, Labels: labels},
 		Spec: corev1.PodSpec{
 			NodeName:      node,
 			RestartPolicy: corev1.RestartPolicyNever,
@@ -382,7 +403,8 @@ func runLossyClient(t *testing.T, shell nodeShell, node string, echo lossyEcho, 
 		_ = clientset.CoreV1().Pods(testNamespace).Delete(context.Background(), name, metav1.DeleteOptions{})
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	// Every request may time out (a scenario's timeout, or the client's 3 s).
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute+time.Duration(sc.requests)*sc.timeout)
 	defer cancel()
 	segmented := sc.mtu == 0
 	for {
