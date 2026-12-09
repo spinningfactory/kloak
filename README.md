@@ -336,6 +336,28 @@ groups:
 
 With the Prometheus Operator, a `PodMonitor` selecting the controller pods (`app.kubernetes.io/component: controller`) on the `metrics` port scrapes them.
 
+## Sizing
+
+Two per-node kernel budgets bound how much secret traffic kloak rewrites. Both are charged to the controller pod's memory (`controller.resources.limits.memory`), and changing either loads the node's data plane again at the next controller restart.
+
+**Secret store** (`controller.ebpf.secretStoreBytes`, default 16 MiB, reserved up front). It holds, for every secret a node's pods use, its placeholder and its patch in 256-byte chunks of about 600 bytes of kernel memory each, twice: as the value is written, and in its HPACK-Huffman form (what HTTP/2 clients send). A secret of *L* bytes takes
+
+    chunks = ⌈L / 256⌉ + ⌈H / 256⌉
+
+where *H* is its HPACK-Huffman length: about 0.8 *L* for tokens (base64, hex, JWTs), 0.85 *L* for PEM (each newline takes 30 bits), and never more than 2 ⌈*L* / 256⌉ chunks for text. When a secret changes, its previous value stays for 30 s (data in flight may still need it), so leave room for the secrets that change at the same time:
+
+    secretStoreBytes ≥ 600 B × (Σ chunks of the node's secrets + Σ chunks of those that change at once)
+
+| Secrets on the node | Chunks | Store | All rotating at once | Default (16 MiB, 27,594 chunks) |
+|---|---|---|---|---|
+| 100 × 1 KiB | 800 | 0.5 MiB | 0.9 MiB | fits |
+| 10 × 64 KiB | 4,360 | 2.5 MiB | 5 MiB | fits |
+| 2 × 1 MiB | 14,737 | 8.5 MiB | 17 MiB | fits, but rotating both at once does not: set 24Mi |
+
+A secret that doesn't fit is left out until there is room (its placeholder goes out unchanged), logged, and counted in `kloak_secret_store_refused_entries{reason="full"}`; `kloak_secret_store_used_chunks` against `kloak_secret_store_capacity_chunks` shows how full the store is.
+
+**tc ledger** (`controller.ebpf.ledgerBytes`, default 16 MiB, allocated as used). It holds about 256 bytes for each TLS record that carries part of a placeholder, from the moment it leaves until the peer acknowledges it (one round trip; 25 s at most), so that a retransmission is patched too. A request whose secret is *L* bytes holds ⌈*L* / *R*⌉ records, *R* being the TLS library's record size: 16 KiB for OpenSSL and BoringSSL, and for Go once a connection has sent 128 KiB (smaller records before); 4 KiB for Go's HTTP/1.1 client, which writes its headers 4 KiB at a time. The default (65,536 records) holds, in flight at once, some 65,000 requests with a 1 KiB secret, 4,000 to 16,000 with a 64 KiB one, or 256 to 1,000 with a 1 MiB one. A record that finds the ledger full goes out unpatched, counted in the `ledger_refused_full` event: raise `ledgerBytes` on a node that sends many long secrets at once.
+
 ## Development
 
 ```bash
