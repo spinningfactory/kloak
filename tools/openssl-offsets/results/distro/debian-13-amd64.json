@@ -1,0 +1,30 @@
+{
+  "image": "debian:13",
+  "arch": "amd64",
+  "openssl_version": "OpenSSL 3.5.10 1 Dec 2026",
+  "packages": [
+    "libssl3t64-dbgsym_3.5.10-1~deb13u1_amd64.deb",
+    "libssl3t64_3.5.10-1~deb13u1_amd64.deb"
+  ],
+  "build_ids": {
+    "libcrypto.so.3": "799633d5ff109cfb886a0b60a2506d2f4a852350",
+    "libssl.so.3": "1786f426558e4b7f07f6597736c8bb3044fa42de"
+  },
+  "chain": "4-hop",
+  "vaes_hkey1_status": "ok",
+  "sizes": {
+    "PROV_GCM_CTX": 704
+  },
+  "kloak_config": {
+    "SSLToWRL": 3208,
+    "WRLToEncCtx": 4128,
+    "EncCtxToAlgctx": 176,
+    "AlgctxToH": 328,
+    "SSLToVersion": 72,
+    "SSLToWBIO": 88,
+    "AlgctxToGCMKey": 640,
+    "AlgctxToKeySched": 704,
+    "AlgctxToVAESHKey1": 584,
+    "EncCtxToEncrypt": 16
+  }
+}

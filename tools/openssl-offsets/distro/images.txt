@@ -1,0 +1,13 @@
+# Distro base images whose system libssl kloak checks (discover.sh, the OpenSSL
+# nightly's distro job). <name>=<image>: results are <name>-<arch>.json.
+ubuntu-22.04=ubuntu:22.04
+ubuntu-24.04=ubuntu:24.04
+debian-12=debian:12
+debian-13=debian:13
+ubi9=registry.access.redhat.com/ubi9/ubi
+ubi10=registry.access.redhat.com/ubi10/ubi
+amazonlinux-2023=amazonlinux:2023
+alpine-3.20=alpine:3.20
+alpine-3.21=alpine:3.21
+alpine-3.22=alpine:3.22
+alpine-3.23=alpine:3.23

@@ -1,0 +1,30 @@
+{
+  "image": "ubuntu:24.04",
+  "arch": "amd64",
+  "openssl_version": "OpenSSL 3.0.13 30 Jan 2024",
+  "packages": [
+    "libssl3t64-dbgsym_3.0.13-0ubuntu3.16_amd64.ddeb",
+    "libssl3t64_3.0.13-0ubuntu3.18_amd64.deb"
+  ],
+  "build_ids": {
+    "libcrypto.so.3": "114bda52add56f05c5df7a9c7c02fe0e57091a34",
+    "libssl.so.3": "4b2a8dc392bc42b518726b7e5ee3a08a828f418d"
+  },
+  "chain": "3-hop",
+  "vaes_hkey1_status": "ok",
+  "sizes": {
+    "PROV_GCM_CTX": 696
+  },
+  "kloak_config": {
+    "SSLToWRL": 2168,
+    "WRLToEncCtx": 0,
+    "EncCtxToAlgctx": 168,
+    "AlgctxToH": 328,
+    "SSLToVersion": 0,
+    "SSLToWBIO": 24,
+    "AlgctxToGCMKey": 632,
+    "AlgctxToKeySched": 696,
+    "AlgctxToVAESHKey1": 584,
+    "EncCtxToEncrypt": 16
+  }
+}
