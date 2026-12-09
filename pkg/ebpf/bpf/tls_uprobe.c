@@ -363,6 +363,7 @@ enum {
   DBG_MEMBIO_NO_HELLO,       // a send on a socket whose ClientHello kloak did not see: a memory-BIO write is not bound to it
   DBG_MEMBIO_ANCHOR_SENT,    // a memory-BIO write's place in the TLS stream is before the send: not published
   DBG_MEMBIO_UNBOUND,        // a memory-BIO write with no ClientHello random (offsets): published on any connection
+  DBG_MEMBIO_JOINED,         // a memory-BIO write joined to its connection's previous one, which no send published yet
   DBG_MAX,
 };
 
@@ -832,8 +833,11 @@ struct xor_pending_val {
 //     decides it on the one whose next record has its exact length
 //     (ledger_membio_done). Node.js and Bun encrypt and send on their event
 //     loop's thread, so writes reach the kprobe in the order they were
-//     staged; a second connection's write staged before the first one's send
-//     replaces it (counted, xor_pending_replaced): it goes out as written.
+//     staged. The connection's next write staged before the first one's send
+//     is joined to it when the records stay those of one write
+//     (membio_join_pending: Bun's 16 KiB writes of one request); a second
+//     connection's write, or one that cannot be joined, replaces it
+//     (counted, xor_pending_replaced): it goes out as written.
 //     TODO(kloak#383): key memory-BIO writes by the BIO and match the
 //     application's send to it, for event loops on several threads.
 //   - a Go Conn whose net.Conn is not a *net.TCPConn (a wrapper: a SOCKS
@@ -2508,6 +2512,56 @@ int bpf_h_extract(void *ctx) {
   return 0;
 }
 
+// membio_join_pending makes one write, in cur, of a memory-BIO write (cur)
+// and the one its connection staged before it (old), which no send
+// published yet: an application can encrypt several writes before it sends
+// them all at once (Bun cuts a request into 16 KiB SSL_writes and sends
+// them in one tcp_sendmsg), and the second's staging would otherwise replace
+// the first's references (xor_pending is per process for a memory BIO).
+// Returns 1 when joined.
+//
+// The joined write's records must still be the ones tc expects of one
+// write: records of frag bytes, the last the rest (ledger_membio_rec_len).
+// That holds when the first write's records are all full (its length a
+// multiple of frag), as with Bun's writes of max_send_fragment bytes. Other
+// writes are not joined (counted, xor_pending_replaced: the first goes out
+// as written), nor anchored ones (OpenSSL's: each write's place in the
+// stream is exact, but the kprobe publishes one write per send).
+// TODO(kloak#383): publish each anchored write of a send in its own slot,
+// and join framed writes of any length with their record boundaries.
+static __always_inline int membio_join_pending(const struct xor_pending_val *old,
+                                               struct xor_pending_val *cur) {
+  if (!old->memory_bio || !cur->memory_bio || old->ssl_ptr != cur->ssl_ptr ||
+      old->chain_type != cur->chain_type || old->membio_bind != cur->membio_bind ||
+      (cur->membio_bind & MEMBIO_BIND_WRITTEN) || old->frag == 0 ||
+      old->frag != cur->frag || old->h_valid != cur->h_valid ||
+      old->nonce_len != cur->nonce_len || old->cipher_type != cur->cipher_type)
+    return 0;
+  __u32 prev_len = old->plaintext_len;
+  __u32 frag = old->frag;
+  if (prev_len == 0 || prev_len % frag != 0 ||
+      prev_len + cur->plaintext_len < prev_len)
+    return 0;
+  if ((cur->membio_bind & MEMBIO_BIND_RANDOM) &&
+      !tls_random_eq(old->client_random, cur->client_random))
+    return 0;
+  if (old->h_valid) {
+    __u64 a[2], b[2];
+    __builtin_memcpy(a, old->ghash_h, sizeof(a));
+    __builtin_memcpy(b, cur->ghash_h, sizeof(b));
+    if (a[0] != b[0] || a[1] != b[1])
+      return 0;
+  }
+  __u32 n = xor_refs_prepend(cur->refs, cur->ref_count, old->refs,
+                             old->ref_count, prev_len);
+  if (n == 0)
+    return 0;
+  cur->ref_count = n;
+  cur->plaintext_len += prev_len;
+  cur->created_at = old->created_at; // its oldest reference's lookup
+  return 1;
+}
+
 SEC("uprobe/xor_path")
 int bpf_xor_path(void *ctx) {
   struct uprobe_chain *ch = uprobe_chain_get(0);
@@ -2621,14 +2675,19 @@ next:
   // write whose send has not come (see xor_pending_key), a write whose sends
   // all failed, or two goroutines writing to one Go Conn at once (Write's
   // uprobe runs before its lock: TODO(kloak#383) key Go writes by goroutine).
-  struct xor_pending_val *old = bpf_map_lookup_elem(&xor_pending, &pk);
-  if (old && !old->published &&
-      !tc_entry_expired(bpf_ktime_get_ns(), old->created_at, XOR_PENDING_TTL_NS))
-    dbg_inc(DBG_XOR_PENDING_REPLACED);
-
+  // A memory-BIO write whose connection's previous one is still waiting
+  // for its send is joined to it when it can be (membio_join_pending).
   ch = uprobe_chain_get(0);
   if (!ch)
     return 0;
+  struct xor_pending_val *old = bpf_map_lookup_elem(&xor_pending, &pk);
+  if (old && !old->published &&
+      !tc_entry_expired(bpf_ktime_get_ns(), old->created_at, XOR_PENDING_TTL_NS)) {
+    if (membio && membio_join_pending(old, &ch->pending))
+      dbg_inc(DBG_MEMBIO_JOINED);
+    else
+      dbg_inc(DBG_XOR_PENDING_REPLACED);
+  }
   ch->pending.sk_cookie = cookie;
   // ssl_ptr, tgid, active already set during mi=0 initialization.
   bpf_map_update_elem(&xor_pending, &pk, &ch->pending, BPF_ANY);

@@ -181,6 +181,9 @@ var debugEvents = []dataplaneEvent{
 	// A memory-BIO write whose library gives no ClientHello random: published
 	// on every connection of the process, found by its records' lengths.
 	{"membio_unbound", eventInfo},
+	// A memory-BIO write joined to the previous write of its connection,
+	// which no send had published yet (both go out in one send).
+	{"membio_joined", eventInfo},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum
