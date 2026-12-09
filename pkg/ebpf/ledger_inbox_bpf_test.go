@@ -20,7 +20,6 @@ import (
 	"io"
 	"math/big"
 	"net"
-	"os"
 	"reflect"
 	"strings"
 	"syscall"
@@ -163,9 +162,7 @@ func (f *inboxFixture) dial(t *testing.T, withCookie bool) *inboxConn {
 // before it. Returns CLOCK_MONOTONIC (bpf_ktime_get_ns) before and after.
 func (c *inboxConn) write(t *testing.T, payload []byte) (before, after uint64) {
 	t.Helper()
-	if err := c.fix.objs.XorPending.Delete(uint32(os.Getpid())); err != nil && !errors.Is(err, ciliumebpf.ErrKeyNotExist) {
-		t.Fatal(err)
-	}
+	clearPending(t, c.fix.objs)
 	before = monotonicNow(t)
 	if _, err := c.Write(payload); err != nil {
 		t.Fatal(err)

@@ -157,6 +157,18 @@ var debugEvents = []dataplaneEvent{
 	// or offsets without the gate. No H: kprobe_bridge_h_fail counts the
 	// write, which goes out as written.
 	{"ossl_direction_gate_fail", eventInfo},
+	// A write's references replaced by the next write's before a send
+	// published them, or a memory-BIO write no send published in time: its
+	// placeholders go out as written.
+	{"xor_pending_replaced", eventUnrewritten},
+	{"xor_pending_expired", eventUnrewritten},
+	// A write's references for a socket closed since: the socket that now
+	// has its address does not take them.
+	{"xor_pending_stale_sock", eventUnrewritten},
+	// A socket write whose socket the uprobe could not resolve (a Go
+	// net.Conn that is not a *net.TCPConn): its references are staged for
+	// the process's next send on any socket.
+	{"xor_conn_unbound", eventInfo},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum

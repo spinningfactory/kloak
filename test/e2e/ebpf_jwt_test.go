@@ -124,7 +124,18 @@ type jwtClient struct {
 	// the placeholder whole, never the real value or a mix.
 	oneRecord string
 	keepAlive bool
-	skip      string
+	// concurrent: the demo sends this many requests at once, each on its
+	// own connection (CONCURRENCY): each write's references must be
+	// published on its own connection (kloak#383). Done after 3 rounds'
+	// worth, and then no request after the first verified one may have
+	// arrived as its placeholder (a lost rewrite), and none may have failed
+	// in the demo (a rewrite on the wrong connection breaks its record's
+	// tag). The requests before it can go out as written: the Go offsets
+	// are pushed once the controller finds the process, which the first
+	// round can beat (TODO(kloak#383): push them when NRI prepares the
+	// container).
+	concurrent int
+	skip       string
 }
 
 // The clients whose writes are rewritten within one TLS record only.
@@ -139,6 +150,9 @@ var jwtClients = []jwtClient{
 		env: [][2]string{{"AUTH_HEADER_ONLY", "true"}}, blockedHeader: "X-Secret-Blocked"},
 	{name: "go-http2-keepalive", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
 		env: [][2]string{{"AUTH_HEADER_ONLY", "true"}, {"KEEP_ALIVE", "true"}}, blockedHeader: "X-Secret-Blocked", keepAlive: true},
+	{name: "go-http1-concurrent", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
+		env:           [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}, {"CONCURRENCY", "8"}},
+		blockedHeader: "X-Secret-Blocked", concurrent: 8},
 	{name: "python-openssl", manifest: "demo-python/deployment.yaml", deployment: "demo-python",
 		blockedHeader: "X-Secret-Blocked"},
 	{name: "node-memory-bio", manifest: "demo-js/deployment.yaml", deployment: "demo-js",
@@ -273,7 +287,7 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 				lines = append(lines, e)
 			}
 		}
-		if jwtEchoDone(lines, wantAuth, c.keepAlive, !asWritten) {
+		if jwtEchoDone(lines, wantAuth, c.keepAlive, !asWritten) && countMatching(lines, wantAuth, !asWritten) >= 3*c.concurrent {
 			break
 		}
 		select {
@@ -308,6 +322,26 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 		case b.SHA256 != wantBlocked:
 			t.Errorf("%s: %s arrived as neither the shadow nor the real value (%d bytes, want %d)",
 				e.Remote, c.blockedHeader, b.Len, len(blockedShadow))
+		}
+	}
+	if c.concurrent > 0 {
+		shadowAuth := sha256Hex("Bearer " + allowedShadow)
+		lost, verified := 0, false
+		for i, e := range lines {
+			verified = verified || (e.JWT == "valid" && e.Headers["Authorization"].SHA256 == wantAuth)
+			if !verified {
+				continue
+			}
+			if e.Headers["Authorization"].SHA256 == shadowAuth {
+				t.Errorf("%s (request %d of %d): a concurrent request's JWT arrived as its placeholder", e.Remote, i+1, len(lines))
+				lost++
+			}
+		}
+		if lost > 0 {
+			t.Logf("=== Controller logs ===\n%s", clipLog(controllerLogs()))
+		}
+		if demo, err := kubectl("logs", "-n", testNamespace, "deploy/"+c.deployment); err == nil && strings.Contains(demo, "Error:") {
+			t.Errorf("concurrent requests failed in %s:\n%s", c.deployment, clipLog(demo))
 		}
 	}
 	t.Logf("%d requests with "+what+" (%s)", countMatching(lines, wantAuth, !asWritten), len(allowed), lines[len(lines)-1].Proto)

@@ -6,12 +6,8 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/tls"
-	"errors"
-	"os"
 	"testing"
 	"time"
-
-	ciliumebpf "github.com/cilium/ebpf"
 
 	"github.com/spinningfactory/kloak/pkg/secrets"
 )
@@ -35,14 +31,10 @@ type refRecorder struct {
 }
 
 func (r *refRecorder) Write(p []byte) (int, error) {
-	tgid := uint32(os.Getpid())
-	if err := r.f.objs.XorPending.Delete(tgid); err != nil && !errors.Is(err, ciliumebpf.ErrKeyNotExist) {
-		r.t.Fatal(err)
-	}
+	clearPending(r.t, r.f.objs)
 	n, err := r.conn.Write(p)
-	var v tlsuprobeXorPendingVal
 	var refs []ref
-	if r.f.objs.XorPending.Lookup(tgid, &v) == nil {
+	if v, ok := lookupPending(r.t, r.f.objs); ok {
 		for i := 0; i < int(v.RefCount) && i < len(v.Refs); i++ {
 			x := v.Refs[i]
 			var k [secrets.ShadowPrefixLen]byte

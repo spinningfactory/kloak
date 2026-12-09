@@ -175,10 +175,13 @@ func TestKprobeOpenSSLDirectionGate(t *testing.T) {
 				pv.Refs[0].Key.Prefix[j] = int8(r.key[j])
 			}
 			pv.Refs[0].Gen, pv.Refs[0].WriteOff, pv.Refs[0].DeltaOff, pv.Refs[0].Len = r.gen, r.writeOff, r.deltaOff, r.len
-			if err := f.objs.XorPending.Put(uint32(os.Getpid()), &pv); err != nil {
+			// Socket 0: a write whose socket the uprobe did not resolve, which
+			// the process's next send takes (xor_pending_key).
+			pk := tlsuprobeXorPendingKey{Tgid: uint32(os.Getpid())}
+			if err := f.objs.XorPending.Put(&pk, &pv); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = f.objs.XorPending.Delete(uint32(os.Getpid())) })
+			t.Cleanup(func() { _ = f.objs.XorPending.Delete(&pk) })
 
 			names := []string{"ledger_publish", "ossl_direction_gate_fail", "kprobe_bridge_h_fail"}
 			before := f.counters(t, names...)

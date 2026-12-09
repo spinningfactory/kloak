@@ -1794,6 +1794,10 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 		// for ciphertext patching. Both are required for the XOR-patch path.
 		// Key by cgroup_id, not PID — the BPF kprobe sees root-NS PIDs and
 		// can't look up by our local-NS PID in nested deployments (kind/k3d).
+		// TODO(kloak#383): this needs the process, so a Go client writing
+		// at once beats it (no H and no socket for its first writes, seen
+		// in e2e go-http1-concurrent): push them when NRI prepares the
+		// container, from its root filesystem's executable.
 		m.pushGoTLSOffsets(pid, cgroupID)
 		if err := m.attachTCEgress(pid, cgroupID); err != nil {
 			m.log.Errorw("Failed to attach tc egress for Go TLS — secrets will not be rewritten", "error", err, "pid", pid)

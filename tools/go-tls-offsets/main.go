@@ -37,7 +37,15 @@ type OffsetResult struct {
 	H2HiOff      uint32 `json:"h2_hi_off"`      // GCM + off → high 64 bits of H×2
 	H2LoOff      uint32 `json:"h2_lo_off"`      // GCM + off → low 64 bits of H×2
 	ConnVersOff  uint32 `json:"conn_vers_off"`  // Conn.vers (uint16 TLS version)
-	Notes        string `json:"notes,omitempty"`
+	// The socket a Conn writes to (go_conn_sock in tls_uprobe.c): Conn.conn
+	// (a net.Conn), its itab's type hash, which must be *net.TCPConn's, then
+	// the TCPConn's netFD and its fd.
+	ConnToNetConn  uint32 `json:"conn_to_netconn"`  // Conn.conn
+	ItabToHash     uint32 `json:"itab_to_hash"`     // itab.hash
+	TCPConnHash    uint32 `json:"tcpconn_hash"`     // *net.TCPConn's type hash (its itabs')
+	TCPConnToNetFD uint32 `json:"tcpconn_to_netfd"` // TCPConn.conn + conn.fd
+	NetFDToSysfd   uint32 `json:"netfd_to_sysfd"`   // netFD.pfd + poll.FD.Sysfd
+	Notes          string `json:"notes,omitempty"`
 
 	// GoWrite is crypto/tls.(*Conn).Write's machine code, which kloak's
 	// uprobe attaches to past its stack-split check: the unit tests of
@@ -100,16 +108,21 @@ func main() {
 
 	// Walk DWARF entries to find target structs.
 	structs := map[string]map[string]uint32{}
+	var tcpConnType uint64 // *net.TCPConn's runtime type descriptor
 	reader := dw.Reader()
 	for {
 		entry, err := reader.Next()
 		if err != nil || entry == nil {
 			break
 		}
+		name, _ := entry.Val(dwarf.AttrName).(string)
+		if entry.Tag == dwarf.TagPointerType && name == "*net.TCPConn" {
+			tcpConnType, _ = entry.Val(attrGoRuntimeType).(uint64)
+			continue
+		}
 		if entry.Tag != dwarf.TagStructType {
 			continue
 		}
-		name, _ := entry.Val(dwarf.AttrName).(string)
 		if !isTargetStruct(name) {
 			reader.SkipChildren()
 			continue
@@ -171,6 +184,38 @@ func main() {
 	if versOff, ok := getField(structs, "crypto/tls.Conn", "vers"); ok {
 		result.ConnVersOff = versOff
 		fmt.Fprintf(os.Stderr, "ConnVersOff = %d (Conn.vers)\n", versOff)
+	}
+
+	// The socket chain.
+	connConn, ok1 := getField(structs, "crypto/tls.Conn", "conn")
+	itabHash, ok2 := getField(structs, "internal/abi.ITab", "Hash")
+	if !ok2 {
+		itabHash, ok2 = getField(structs, "runtime.itab", "hash")
+	}
+	tcpConn, ok3 := getField(structs, "net.TCPConn", "conn")
+	connFD, ok4 := getField(structs, "net.conn", "fd")
+	pfd, ok5 := getField(structs, "net.netFD", "pfd")
+	sysfd, ok6 := getField(structs, "internal/poll.FD", "Sysfd")
+	typeHash, ok7 := getField(structs, "internal/abi.Type", "Hash")
+	if !ok7 {
+		typeHash, ok7 = getField(structs, "runtime._type", "hash")
+	}
+	if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && tcpConnType != 0 && typesBase(f) != 0 {
+		result.ConnToNetConn = connConn
+		result.ItabToHash = itabHash
+		result.TCPConnToNetFD = tcpConn + connFD
+		result.NetFDToSysfd = pfd + sysfd
+		result.TCPConnHash = readU32(f, typesBase(f)+tcpConnType+uint64(typeHash))
+		// Every itab of the type copies its hash: check it on one, when the
+		// linker names them (not from Go 1.27 on).
+		if h, ok := itabTypeHash(f, "*net.TCPConn", itabHash); ok && h != result.TCPConnHash {
+			missing = append(missing, fmt.Sprintf("*net.TCPConn hash: type %#x, itab %#x", result.TCPConnHash, h))
+		}
+		fmt.Fprintf(os.Stderr, "Socket chain: conn %d, itab hash %d (*net.TCPConn %#x), netFD %d, Sysfd %d\n",
+			result.ConnToNetConn, result.ItabToHash, result.TCPConnHash, result.TCPConnToNetFD, result.NetFDToSysfd)
+	}
+	if result.TCPConnHash == 0 {
+		missing = append(missing, "socket chain (Conn.conn, itab.hash, *net.TCPConn itab, netFD.pfd.Sysfd)")
 	}
 
 	// 3. H×2 word offsets from productTable.
@@ -362,6 +407,15 @@ func isTargetStruct(name string) bool {
 		"crypto/internal/fips140/aes/gcm.GCM",
 		"crypto/internal/fips140/aes/gcm.gcmAES",
 		"crypto/internal/fips140/aes/gcm.gcmPlatformData",
+		// The socket chain.
+		"internal/abi.ITab",
+		"runtime.itab",
+		"internal/abi.Type",
+		"runtime._type",
+		"net.TCPConn",
+		"net.conn",
+		"net.netFD",
+		"internal/poll.FD",
 	}
 	for _, t := range targets {
 		if name == t {
@@ -373,4 +427,52 @@ func isTargetStruct(name string) bool {
 		return true
 	}
 	return false
+}
+
+// attrGoRuntimeType is DW_AT_go_runtime_type: where a Go type's runtime
+// descriptor (internal/abi.Type) is, as an offset from runtime.types.
+const attrGoRuntimeType = dwarf.Attr(0x2904)
+
+// typesBase is the address of runtime.types, 0 if none.
+func typesBase(f *elf.File) uint64 {
+	syms, err := f.Symbols()
+	if err != nil {
+		return 0
+	}
+	for _, sym := range syms {
+		if sym.Name == "runtime.types" {
+			return sym.Value
+		}
+	}
+	return 0
+}
+
+// readU32 reads the uint32 at address addr of f's loaded image, 0 if none.
+func readU32(f *elf.File, addr uint64) uint32 {
+	for _, sec := range f.Sections {
+		if sec.Type != elf.SHT_PROGBITS || sec.Flags&elf.SHF_ALLOC == 0 || addr < sec.Addr || addr+4 > sec.Addr+sec.Size {
+			continue
+		}
+		var b [4]byte
+		if _, err := sec.ReadAt(b[:], int64(addr-sec.Addr)); err != nil {
+			return 0
+		}
+		return f.ByteOrder.Uint32(b[:])
+	}
+	return 0
+}
+
+// itabTypeHash returns the type hash an itab for type name ("*net.TCPConn")
+// holds at itabToHash, if the linker named one.
+func itabTypeHash(f *elf.File, name string, itabToHash uint32) (uint32, bool) {
+	syms, err := f.Symbols()
+	if err != nil {
+		return 0, false
+	}
+	for _, sym := range syms {
+		if strings.HasPrefix(sym.Name, "go:itab."+name+",") || strings.HasPrefix(sym.Name, "go.itab."+name+",") {
+			return readU32(f, sym.Value+uint64(itabToHash)), true
+		}
+	}
+	return 0, false
 }

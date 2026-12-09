@@ -81,9 +81,9 @@ type stagedPatch struct {
 // this process's last write.
 func (f *xorPathFixture) stagedPatch(t *testing.T) stagedPatch {
 	t.Helper()
-	var v tlsuprobeXorPendingVal
-	if err := f.objs.XorPending.Lookup(uint32(os.Getpid()), &v); err != nil {
-		t.Fatalf("no staged patch: %v", err)
+	v, ok := lookupPending(t, f.objs)
+	if !ok {
+		t.Fatal("no staged patch")
 	}
 	if v.RefCount != 1 {
 		t.Fatalf("%d staged references, want 1", v.RefCount)

@@ -39,6 +39,9 @@ func TestGoTLSOffsetTableEntries(t *testing.T) {
 		if entry.PDBase == 0 {
 			t.Errorf("goTLSOffsetTableBase[%q].PDBase is 0", version)
 		}
+		if entry.TCPConnHash == 0 || entry.ItabToHash == 0 || entry.NetFDToSysfd == 0 {
+			t.Errorf("goTLSOffsetTableBase[%q] has no socket chain: %+v", version, entry)
+		}
 
 		// Verify arch-specific resolution produces non-zero H2 offsets.
 		for _, arch := range []string{"amd64", "arm64"} {
@@ -86,7 +89,14 @@ type referenceJSON struct {
 	H2HiOff      uint32 `json:"h2_hi_off"`
 	H2LoOff      uint32 `json:"h2_lo_off"`
 	ConnVersOff  uint32 `json:"conn_vers_off"`
-	Notes        string `json:"notes,omitempty"`
+
+	ConnToNetConn  uint32 `json:"conn_to_netconn"`
+	ItabToHash     uint32 `json:"itab_to_hash"`
+	TCPConnHash    uint32 `json:"tcpconn_hash"`
+	TCPConnToNetFD uint32 `json:"tcpconn_to_netfd"`
+	NetFDToSysfd   uint32 `json:"netfd_to_sysfd"`
+
+	Notes string `json:"notes,omitempty"`
 }
 
 // parseFixtureFilename extracts (version, arch) from a `go-<v>-<arch>.json`
@@ -145,21 +155,14 @@ func TestGoTLSOffsets_AgainstReferenceJSON(t *testing.T) {
 				t.Fatalf("goTLSOffsetTableBase has no entry for Go %s — add it from %s", majorMinor, base)
 			}
 			got := goTLSOffsetsForArch(entry, arch)
-
-			if got.ConnToCipher != ref.ConnToCipher {
-				t.Errorf("ConnToCipher mismatch: table=%d ref=%d", got.ConnToCipher, ref.ConnToCipher)
+			want := GoTLSOffsets{
+				ConnToCipher: ref.ConnToCipher, AEADIfaceOff: ref.AEADIfaceOff,
+				H2HiOff: ref.H2HiOff, H2LoOff: ref.H2LoOff, ConnVersOff: ref.ConnVersOff,
+				ConnToNetConn: ref.ConnToNetConn, ItabToHash: ref.ItabToHash, TCPConnHash: ref.TCPConnHash,
+				TCPConnToNetFD: ref.TCPConnToNetFD, NetFDToSysfd: ref.NetFDToSysfd,
 			}
-			if got.AEADIfaceOff != ref.AEADIfaceOff {
-				t.Errorf("AEADIfaceOff mismatch: table=%d ref=%d", got.AEADIfaceOff, ref.AEADIfaceOff)
-			}
-			if got.H2HiOff != ref.H2HiOff {
-				t.Errorf("H2HiOff mismatch: table=%d ref=%d", got.H2HiOff, ref.H2HiOff)
-			}
-			if got.H2LoOff != ref.H2LoOff {
-				t.Errorf("H2LoOff mismatch: table=%d ref=%d", got.H2LoOff, ref.H2LoOff)
-			}
-			if got.ConnVersOff != ref.ConnVersOff {
-				t.Errorf("ConnVersOff mismatch: table=%d ref=%d", got.ConnVersOff, ref.ConnVersOff)
+			if got != want {
+				t.Errorf("table %+v\nref   %+v", got, want)
 			}
 		})
 	}
@@ -199,6 +202,9 @@ func TestGoTLSOffsets_AgainstFixtureDWARF(t *testing.T) {
 				t.Fatalf("goTLSOffsetTableBase has no entry for Go %s", majorMinor)
 			}
 			tableOffsets := goTLSOffsetsForArch(entry, arch)
+			if dwarfOffsets != tableOffsets {
+				t.Errorf("dwarf %+v\ntable %+v", dwarfOffsets, tableOffsets)
+			}
 
 			if dwarfOffsets.ConnToCipher != tableOffsets.ConnToCipher {
 				t.Errorf("ConnToCipher: dwarf=%d table=%d", dwarfOffsets.ConnToCipher, tableOffsets.ConnToCipher)
