@@ -48,9 +48,9 @@ func TestOpensslOffsetTable_SSLToWBIO(t *testing.T) {
 		{"3.5", 88},
 	}
 	for _, c := range cases {
-		got, ok := opensslOffsetTable[c.majMin]
+		got, _, ok := lookupOpenSSLOffsets(c.majMin + ".0")
 		if !ok {
-			t.Fatalf("opensslOffsetTable missing %q", c.majMin)
+			t.Fatalf("opensslOffsetTable has no release of %q", c.majMin)
 		}
 		if got.SSLToWBIO != c.want {
 			t.Errorf("opensslOffsetTable[%q].SSLToWBIO = %d, want %d "+
@@ -92,7 +92,77 @@ type opensslReferenceJSON struct {
 		AlgctxToGCMKey    *uint32 `json:"AlgctxToGCMKey"`
 		AlgctxToKeySched  *uint32 `json:"AlgctxToKeySched"`
 		AlgctxToVAESHKey1 *uint32 `json:"AlgctxToVAESHKey1"`
+		EncCtxToEncrypt   *uint32 `json:"EncCtxToEncrypt"`
 	} `json:"kloak_config"`
+}
+
+// readOpenSSLReferenceJSON parses one discovery result.
+func readOpenSSLReferenceJSON(t *testing.T, path string) opensslReferenceJSON {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var ref opensslReferenceJSON
+	if err := json.Unmarshal(data, &ref); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	return ref
+}
+
+// checkOpenSSLRow fails t where a table row differs from a discovery result,
+// or the result cannot make a working row. Shared by the committed results'
+// test and the nightly's check of fresh discoveries against the row kloak
+// would use.
+func checkOpenSSLRow(t *testing.T, entry TLSOffsets, ref opensslReferenceJSON, base, version string) {
+	t.Helper()
+	k := ref.KloakConfig
+	if k.SSLToWRL == nil || k.WRLToEncCtx == nil || k.EncCtxToAlgctx == nil || k.AlgctxToH == nil ||
+		k.SSLToVersion == nil || k.SSLToWBIO == nil || k.AlgctxToGCMKey == nil ||
+		k.AlgctxToKeySched == nil || k.AlgctxToVAESHKey1 == nil || k.EncCtxToEncrypt == nil {
+		t.Fatalf("one or more offsets are null/missing in %s — re-run discovery", base)
+	}
+
+	// The data plane inverts HashKey_1 only for the AVX-512 GCM layout
+	// discovery verified; anything else must keep recovery disabled.
+	switch ref.VAESHKey1Status {
+	case "ok":
+		if *k.AlgctxToVAESHKey1 == 0 {
+			t.Errorf("vaes_hkey1_status=ok but AlgctxToVAESHKey1=0 in %s", base)
+		}
+	case "not_applicable":
+		if *k.AlgctxToVAESHKey1 != 0 {
+			t.Errorf("vaes_hkey1_status=not_applicable but AlgctxToVAESHKey1=%d in %s", *k.AlgctxToVAESHKey1, base)
+		}
+	case "unrecognized":
+		t.Errorf("%s: OpenSSL's AVX-512 GCM layout was not recognised by discovery (%s), so "+
+			"HashKey_1 recovery is disabled and OpenSSL %s cannot be rewritten on AVX-512+VAES CPUs. "+
+			"If upstream only moved code, update the checks in tools/openssl-offsets/extract_offsets.sh; "+
+			"if the HashKey_1 precompute changed, review crypto/modes/asm/aes-gcm-avx512.pl against "+
+			"gf128_halve_to_h", base, ref.VAESHKey1Reason, version)
+	default:
+		t.Errorf("unexpected vaes_hkey1_status %q in %s — re-run discovery", ref.VAESHKey1Status, base)
+	}
+
+	for _, f := range []struct {
+		name       string
+		table, ref uint32
+	}{
+		{"SSLToWRL", entry.SSLToWRL, *k.SSLToWRL},
+		{"WRLToEncCtx", entry.WRLToEncCtx, *k.WRLToEncCtx},
+		{"EncCtxToAlgctx", entry.EncCtxToAlgctx, *k.EncCtxToAlgctx},
+		{"AlgctxToH", entry.AlgctxToH, *k.AlgctxToH},
+		{"SSLToVersion", entry.SSLToVersion, *k.SSLToVersion},
+		{"SSLToWBIO", entry.SSLToWBIO, *k.SSLToWBIO},
+		{"AlgctxToGCMKey", entry.AlgctxToGCMKey, *k.AlgctxToGCMKey},
+		{"AlgctxToKeySched", entry.AlgctxToKeySched, *k.AlgctxToKeySched},
+		{"AlgctxToVAESHKey1", entry.AlgctxToVAESHKey1, *k.AlgctxToVAESHKey1},
+		{"EncCtxToEncrypt", entry.EncCtxToEncrypt, *k.EncCtxToEncrypt},
+	} {
+		if f.table != f.ref {
+			t.Errorf("%s mismatch: table=%d discovered=%d", f.name, f.table, f.ref)
+		}
+	}
 }
 
 // parseOpenSSLFixtureFilename extracts (version, arch) from an
@@ -109,15 +179,12 @@ func parseOpenSSLFixtureFilename(base string) (version, arch string, ok bool) {
 
 // TestOpenSSLOffsets_AgainstReferenceJSON is the primary CI check for OpenSSL
 // offsets: every committed reference JSON in tools/openssl-offsets/results/
-// must agree with opensslOffsetTable. Catches drift between the static table
-// and the canonical discovery output (tools/openssl-offsets/extract_offsets.sh).
+// has its own opensslOffsetTable row (rows are per release: a patch release
+// can move a field, as 4.1.1 did) and agrees with it, and every row has its
+// reference JSONs for both arches.
 //
 // Runs as a plain Go test — no Docker, no network. Subtests are named
 // <version>-<arch> so failures pinpoint the exact cell that drifted.
-//
-// If SSLToVersion in the table is 0xFFFFFFFF (sentinel for "not yet verified,
-// use BPF heuristic") but the JSON has a real offset, update the table entry
-// with the discovered value and remove the sentinel.
 func TestOpenSSLOffsets_AgainstReferenceJSON(t *testing.T) {
 	pattern := filepath.Join("..", "..", "tools", "openssl-offsets", "results", "openssl-*.json")
 	paths, err := filepath.Glob(pattern)
@@ -125,9 +192,61 @@ func TestOpenSSLOffsets_AgainstReferenceJSON(t *testing.T) {
 		t.Fatalf("glob %q: %v", pattern, err)
 	}
 	if len(paths) == 0 {
-		t.Skipf("no reference JSONs at %s — run the openssl-offsets workflow and commit results", pattern)
+		t.Fatalf("no reference JSONs at %s", pattern)
 	}
 
+	arches := map[string]map[string]bool{}
+	for _, p := range paths {
+		base := filepath.Base(p)
+		version, arch, ok := parseOpenSSLFixtureFilename(base)
+		if !ok {
+			t.Errorf("unparseable result filename: %s", base)
+			continue
+		}
+		if arches[version] == nil {
+			arches[version] = map[string]bool{}
+		}
+		arches[version][arch] = true
+		t.Run(fmt.Sprintf("%s-%s", version, arch), func(t *testing.T) {
+			ref := readOpenSSLReferenceJSON(t, p)
+			if !strings.HasPrefix(ref.OpenSSLVersion, "OpenSSL "+version+" ") {
+				t.Errorf("%s holds %q, not OpenSSL %s", base, ref.OpenSSLVersion, version)
+			}
+			entry, ok := opensslOffsetTable[version]
+			if !ok {
+				t.Fatalf("opensslOffsetTable has no row for OpenSSL %s — add it from %s "+
+					"(tools/openssl-offsets/apply-new-versions.sh %s)", version, base, version)
+			}
+			checkOpenSSLRow(t, entry, ref, base, version)
+		})
+	}
+	for v := range opensslOffsetTable {
+		if !arches[v]["amd64"] || !arches[v]["arm64"] {
+			t.Errorf("opensslOffsetTable row %s has no reference JSON for both arches "+
+				"(tools/openssl-offsets/results/openssl-%s-{amd64,arm64}.json)", v, v)
+		}
+	}
+}
+
+// TestOpenSSLOffsets_Discovered checks fresh discovery results (the nightly's,
+// in $KLOAK_OPENSSL_DISCOVERED) against the row kloak would use for each
+// version: its own, or for a release without one, its nearest release's
+// (lookupOpenSSLOffsets). A release whose layout differs from that row fails
+// here, the night it comes out, instead of breaking its users' rewrites
+// behind the direction gate until someone notices. Skipped without the
+// variable.
+func TestOpenSSLOffsets_Discovered(t *testing.T) {
+	dir := os.Getenv("KLOAK_OPENSSL_DISCOVERED")
+	if dir == "" {
+		t.Skip("KLOAK_OPENSSL_DISCOVERED not set (the OpenSSL nightly sets it to its discovery results)")
+	}
+	paths, err := filepath.Glob(filepath.Join(dir, "openssl-*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) == 0 {
+		t.Fatalf("no openssl-*.json in %s", dir)
+	}
 	for _, p := range paths {
 		base := filepath.Base(p)
 		version, arch, ok := parseOpenSSLFixtureFilename(base)
@@ -136,83 +255,72 @@ func TestOpenSSLOffsets_AgainstReferenceJSON(t *testing.T) {
 			continue
 		}
 		t.Run(fmt.Sprintf("%s-%s", version, arch), func(t *testing.T) {
-			data, err := os.ReadFile(p)
-			if err != nil {
-				t.Fatalf("read %s: %v", p, err)
-			}
-			var ref opensslReferenceJSON
-			if err := json.Unmarshal(data, &ref); err != nil {
-				t.Fatalf("parse %s: %v", p, err)
-			}
-
-			majorMinor := extractMajorMinor(version)
-			entry, ok := opensslOffsetTable[majorMinor]
+			ref := readOpenSSLReferenceJSON(t, p)
+			entry, row, ok := lookupOpenSSLOffsets(version)
 			if !ok {
-				t.Fatalf("opensslOffsetTable has no entry for OpenSSL %s — add it from %s", majorMinor, base)
+				t.Fatalf("OpenSSL %s is not supported: no release of its minor in opensslOffsetTable", version)
 			}
-
-			if ref.KloakConfig.SSLToWRL == nil || ref.KloakConfig.WRLToEncCtx == nil ||
-				ref.KloakConfig.EncCtxToAlgctx == nil || ref.KloakConfig.AlgctxToH == nil ||
-				ref.KloakConfig.SSLToVersion == nil || ref.KloakConfig.SSLToWBIO == nil ||
-				ref.KloakConfig.AlgctxToGCMKey == nil || ref.KloakConfig.AlgctxToKeySched == nil ||
-				ref.KloakConfig.AlgctxToVAESHKey1 == nil {
-				t.Fatalf("one or more offsets are null/missing in reference JSON %s — re-run discovery", base)
+			if row != version {
+				t.Logf("OpenSSL %s has no row of its own: kloak uses %s's", version, row)
 			}
-
-			// The data plane inverts HashKey_1 only for the AVX-512 GCM layout
-			// discovery verified; anything else must keep recovery disabled.
-			switch ref.VAESHKey1Status {
-			case "ok":
-				if *ref.KloakConfig.AlgctxToVAESHKey1 == 0 {
-					t.Errorf("vaes_hkey1_status=ok but AlgctxToVAESHKey1=0 in %s", base)
-				}
-			case "not_applicable":
-				if *ref.KloakConfig.AlgctxToVAESHKey1 != 0 {
-					t.Errorf("vaes_hkey1_status=not_applicable but AlgctxToVAESHKey1=%d in %s", *ref.KloakConfig.AlgctxToVAESHKey1, base)
-				}
-			case "unrecognized":
-				t.Errorf("%s: OpenSSL's AVX-512 GCM layout was not recognised by discovery (%s), so "+
-					"HashKey_1 recovery is disabled and OpenSSL %s cannot be rewritten on AVX-512+VAES CPUs. "+
-					"If upstream only moved code, update the checks in tools/openssl-offsets/extract_offsets.sh; "+
-					"if the HashKey_1 precompute changed, review crypto/modes/asm/aes-gcm-avx512.pl against "+
-					"gf128_halve_to_h", base, ref.VAESHKey1Reason, version)
-			default:
-				t.Errorf("unexpected vaes_hkey1_status %q in %s — re-run discovery", ref.VAESHKey1Status, base)
-			}
-
-			if entry.SSLToWRL != *ref.KloakConfig.SSLToWRL {
-				t.Errorf("SSLToWRL mismatch: table=%d ref=%d", entry.SSLToWRL, *ref.KloakConfig.SSLToWRL)
-			}
-			if entry.WRLToEncCtx != *ref.KloakConfig.WRLToEncCtx {
-				t.Errorf("WRLToEncCtx mismatch: table=%d ref=%d", entry.WRLToEncCtx, *ref.KloakConfig.WRLToEncCtx)
-			}
-			if entry.EncCtxToAlgctx != *ref.KloakConfig.EncCtxToAlgctx {
-				t.Errorf("EncCtxToAlgctx mismatch: table=%d ref=%d", entry.EncCtxToAlgctx, *ref.KloakConfig.EncCtxToAlgctx)
-			}
-			if entry.AlgctxToH != *ref.KloakConfig.AlgctxToH {
-				t.Errorf("AlgctxToH mismatch: table=%d ref=%d", entry.AlgctxToH, *ref.KloakConfig.AlgctxToH)
-			}
-			// SSLToVersion: 0xFFFFFFFF in the table means "not yet verified, BPF uses
-			// heuristic". If the JSON has a real offset, update the table entry.
-			if entry.SSLToVersion != 0xFFFFFFFF && entry.SSLToVersion != *ref.KloakConfig.SSLToVersion {
-				t.Errorf("SSLToVersion mismatch: table=%d ref=%d", entry.SSLToVersion, *ref.KloakConfig.SSLToVersion)
-			}
-			if entry.SSLToVersion == 0xFFFFFFFF && *ref.KloakConfig.SSLToVersion != 0xFFFFFFFF {
-				t.Logf("SSLToVersion for %s is unverified (table=0xFFFFFFFF); discovered offset=%d — update opensslOffsetTable", majorMinor, *ref.KloakConfig.SSLToVersion)
-			}
-			if entry.SSLToWBIO != *ref.KloakConfig.SSLToWBIO {
-				t.Errorf("SSLToWBIO mismatch: table=%d ref=%d", entry.SSLToWBIO, *ref.KloakConfig.SSLToWBIO)
-			}
-			if entry.AlgctxToGCMKey != *ref.KloakConfig.AlgctxToGCMKey {
-				t.Errorf("AlgctxToGCMKey mismatch: table=%d ref=%d", entry.AlgctxToGCMKey, *ref.KloakConfig.AlgctxToGCMKey)
-			}
-			if entry.AlgctxToKeySched != *ref.KloakConfig.AlgctxToKeySched {
-				t.Errorf("AlgctxToKeySched mismatch: table=%d ref=%d", entry.AlgctxToKeySched, *ref.KloakConfig.AlgctxToKeySched)
-			}
-			if entry.AlgctxToVAESHKey1 != *ref.KloakConfig.AlgctxToVAESHKey1 {
-				t.Errorf("AlgctxToVAESHKey1 mismatch: table=%d ref=%d", entry.AlgctxToVAESHKey1, *ref.KloakConfig.AlgctxToVAESHKey1)
+			checkOpenSSLRow(t, entry, ref, base, version)
+			if t.Failed() && row != version {
+				t.Errorf("OpenSSL %s's layout differs from the row kloak uses for it (%s): add its "+
+					"results and row (the nightly's watcher opens that PR; by hand: "+
+					"tools/openssl-offsets/apply-new-versions.sh %s)", version, row, version)
 			}
 		})
+	}
+}
+
+// TestLookupOpenSSLOffsets pins the rows releases get: their own, else the
+// nearest release of their minor, preferring the newest one before them.
+func TestLookupOpenSSLOffsets(t *testing.T) {
+	for _, tt := range []struct {
+		version, row string
+	}{
+		{"4.1.1", "4.1.1"},
+		{"4.1.0", "4.1.0"},
+		{"4.1.2", "4.1.1"},     // unknown patch: newest release before it
+		{"4.1.2-dev", "4.1.1"}, // a suffix does not make it 4.1.2's own
+		{"3.0.22", "3.0.16"},   // newer than every row of its minor
+		{"3.0.13", "3.0.16"},   // older than every row (Ubuntu 24.04): the oldest after it
+		{"3.5.5", "3.5.0"},     // statically linked into Node.js
+		{"4.0.4", "4.0.1"},
+		{"3.7.0", ""}, // a minor without rows is unsupported
+		{"1.1.1w", ""},
+		{"4.1", ""}, // not a release
+	} {
+		off, row, ok := lookupOpenSSLOffsets(tt.version)
+		if ok != (tt.row != "") || row != tt.row {
+			t.Errorf("lookupOpenSSLOffsets(%q) = row %q ok %v, want row %q", tt.version, row, ok, tt.row)
+			continue
+		}
+		if ok && off != opensslOffsetTable[tt.row] {
+			t.Errorf("lookupOpenSSLOffsets(%q) offsets are not row %s's", tt.version, tt.row)
+		}
+	}
+}
+
+// TestOpensslOffsetTable_DirectionGate checks that every row calibrates the
+// data plane's direction gate (ossl_enc_ctx_encrypts, which fails closed on
+// 0): EVP_CIPHER_CTX.encrypt sits after the cipher pointer (and 3.x's engine
+// pointer), before algctx.
+func TestOpensslOffsetTable_DirectionGate(t *testing.T) {
+	for v, o := range opensslOffsetTable {
+		if o.EncCtxToEncrypt == 0 {
+			t.Errorf("%s: EncCtxToEncrypt not calibrated: the data plane refuses every write", v)
+		}
+		want := map[string]uint32{
+			"3": 16, // const EVP_CIPHER *cipher; ENGINE *engine; int encrypt;
+			"4": 8,  // 4.0 removed ENGINE: const EVP_CIPHER *cipher; int encrypt;
+		}[strings.SplitN(v, ".", 2)[0]]
+		if want != 0 && o.EncCtxToEncrypt != want {
+			t.Errorf("%s: EncCtxToEncrypt = %d, want %d", v, o.EncCtxToEncrypt, want)
+		}
+		if o.EncCtxToEncrypt >= o.EncCtxToAlgctx {
+			t.Errorf("%s: EncCtxToEncrypt %d is not before EncCtxToAlgctx %d", v, o.EncCtxToEncrypt, o.EncCtxToAlgctx)
+		}
 	}
 }
 

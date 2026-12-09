@@ -2034,7 +2034,15 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 
 	for _, libPath := range paths {
 		// OpenSSL: read the version string, look up the 3-/4-hop chain offsets.
-		if version, offsets, err := DetectOpenSSLVersion(pid, libPath); err == nil {
+		if version, row, offsets, err := DetectOpenSSLVersion(pid, libPath); err == nil {
+			if row != version {
+				if _, logged := opensslNearestRowLogged.LoadOrStore(version, struct{}{}); !logged {
+					m.log.Warnw("OpenSSL release has no offsets of its own: using its nearest release's, "+
+						"behind the data plane's direction gate (refused writes count as kprobe_bridge_h_fail); "+
+						"add it with tools/openssl-offsets",
+						"version", version, "row", row, "lib", libPath)
+				}
+			}
 			val := bpfTLSOffsets{
 				SSLToWRL:              offsets.SSLToWRL,
 				WRLToEncCtx:           offsets.WRLToEncCtx,
@@ -2046,6 +2054,7 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 				OsslAlgctxToGCMKey:    offsets.AlgctxToGCMKey,
 				OsslAlgctxToKS:        offsets.AlgctxToKeySched,
 				OsslAlgctxToVAESHKey1: offsets.AlgctxToVAESHKey1,
+				OsslEncCtxToEncrypt:   offsets.EncCtxToEncrypt,
 			}
 			m.pushOffsetVal(val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
@@ -2112,7 +2121,15 @@ type bpfTLSOffsets struct {
 	BsslS3ToVersion uint32
 	// BIO → num, the socket fd (0 = OpenSSL's offset; see ssl_read_fd).
 	BioToNum uint32
+	// OpenSSL: EVP_CIPHER_CTX → encrypt, the direction gate
+	// (ossl_enc_ctx_encrypts; 0 fails closed).
+	OsslEncCtxToEncrypt uint32
 }
+
+// opensslNearestRowLogged holds the OpenSSL versions already reported as
+// using a nearest release's offsets, so the warning is logged once per
+// version, not at every process attach.
+var opensslNearestRowLogged sync.Map
 
 // pushOffsetVal writes the offsets for this binary (keyed by exe inode) plus a
 // per-cgroup fallback entry (ExeInode=0) for short-lived processes spawned into

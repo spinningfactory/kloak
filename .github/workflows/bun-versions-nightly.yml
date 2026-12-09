@@ -104,12 +104,16 @@ jobs:
             echo "::warning::no committed reference for bun-${{ matrix.version }}-${{ matrix.arch }}"
             exit 0
           fi
+          drift=0
           if ! diff <(jq -S '.ssl_write_offset' "$existing") <(jq -S '.ssl_write_offset' "$new"); then
-            echo "::warning::ssl_write_offset drifted for bun-${{ matrix.version }}-${{ matrix.arch }} — review artifact"
+            echo "::error::ssl_write_offset drifted for bun-${{ matrix.version }}-${{ matrix.arch }} — review artifact"
+            drift=1
           fi
           if ! diff <(jq -S '.boringssl' "$existing") <(jq -S '.boringssl' "$new"); then
-            echo "::warning::BoringSSL struct offsets drifted for bun-${{ matrix.version }}-${{ matrix.arch }}"
+            echo "::error::BoringSSL struct offsets drifted for bun-${{ matrix.version }}-${{ matrix.arch }}"
+            drift=1
           fi
+          exit "$drift"
 
       - name: Upload result
         uses: actions/upload-artifact@v7
