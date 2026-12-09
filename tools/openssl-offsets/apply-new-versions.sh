@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Append opensslOffsetTable entries + matrix list updates for newly-supported
-# OpenSSL versions, after their JSON reference files have been generated.
+# Add opensslOffsetTable rows + matrix list updates for newly-supported
+# OpenSSL releases (new minors and new patch releases alike: rows are per
+# release, since a patch release can move a field), after their JSON
+# reference files have been generated.
 #
 # Inputs:
-#   $1 — comma-separated list of new full versions (e.g. "3.6.0,3.7.0")
+#   $1 — comma-separated list of new full versions (e.g. "3.6.0,4.1.1")
 #
 # Reads tools/openssl-offsets/results/openssl-<v>-amd64.json (must exist)
 # and updates:
-#   - pkg/ebpf/openssl_offsets.go         (inserts into opensslOffsetTable, newest-first)
+#   - pkg/ebpf/openssl_offsets.go         (inserts into opensslOffsetTable, in descending version order)
 #   - .github/workflows/openssl-offsets.yml  (appends to matrix.openssl)
 #
 # Note: openssl-versions-nightly.yml is NOT updated here — its discover/e2e
@@ -47,12 +49,9 @@ for v in "${NEW_VERSIONS[@]}"; do
     exit 1
   fi
 
-  # Derive major.minor table key (e.g. "3.6" from "3.6.0").
-  major_minor=$(echo "$v" | awk -F. '{ printf "%d.%d", $1, $2 }')
-
   # ── opensslOffsetTable insert ──────────────────────────────────────────────
-  if grep -qE "^[[:space:]]+\"${major_minor}\":[[:space:]]*\{" "$OFFSETS_GO"; then
-    echo "==> $major_minor already in $OFFSETS_GO — skipping table insert"
+  if grep -qF "\"$v\":" "$OFFSETS_GO"; then
+    echo "==> $v already in $OFFSETS_GO — skipping table insert"
   else
     ssl_to_wrl=$(jq -r '.kloak_config.SSLToWRL' "$json")
     wrl_to_enc=$(jq -r '.kloak_config.WRLToEncCtx' "$json")
@@ -66,9 +65,11 @@ for v in "${NEW_VERSIONS[@]}"; do
     algctx_to_gcm_key=$(jq -r '.kloak_config.AlgctxToGCMKey' "$json")
     algctx_to_ks=$(jq -r '.kloak_config.AlgctxToKeySched' "$json")
     algctx_to_vaes_hkey1=$(jq -r '.kloak_config.AlgctxToVAESHKey1' "$json")
+    # Direction gate (ossl_enc_ctx_encrypts): EVP_CIPHER_CTX.encrypt.
+    enc_ctx_to_encrypt=$(jq -r '.kloak_config.EncCtxToEncrypt' "$json")
 
     for field in ssl_to_wrl wrl_to_enc enc_to_algctx algctx_to_h ssl_to_ver ssl_to_wbio \
-                 algctx_to_gcm_key algctx_to_ks algctx_to_vaes_hkey1; do
+                 algctx_to_gcm_key algctx_to_ks algctx_to_vaes_hkey1 enc_ctx_to_encrypt; do
       val="${!field}"
       if [ -z "$val" ] || [ "$val" = "null" ]; then
         echo "ERROR: $json is missing field $field — re-run offset discovery" >&2
@@ -76,30 +77,38 @@ for v in "${NEW_VERSIONS[@]}"; do
       fi
     done
     if [ "$(jq -r '.vaes_hkey1_status' "$json")" = "unrecognized" ]; then
-      echo "WARNING: $json: AVX-512 GCM layout unrecognized — HashKey_1 recovery disabled for $major_minor until reviewed" >&2
+      echo "WARNING: $json: AVX-512 GCM layout unrecognized — HashKey_1 recovery disabled for $v until reviewed" >&2
     fi
 
-    entry=$(printf '\t"%s": {SSLToWRL: %s, WRLToEncCtx: %s, EncCtxToAlgctx: %s, AlgctxToH: %s, SSLToVersion: %s, SSLToWBIO: %s, AlgctxToGCMKey: %s, AlgctxToKeySched: %s, AlgctxToVAESHKey1: %s},' \
-      "$major_minor" "$ssl_to_wrl" "$wrl_to_enc" "$enc_to_algctx" "$algctx_to_h" "$ssl_to_ver" "$ssl_to_wbio" \
-      "$algctx_to_gcm_key" "$algctx_to_ks" "$algctx_to_vaes_hkey1")
+    entry=$(printf '\t"%s": {SSLToWRL: %s, WRLToEncCtx: %s, EncCtxToAlgctx: %s, AlgctxToH: %s, SSLToVersion: %s, SSLToWBIO: %s, AlgctxToGCMKey: %s, AlgctxToKeySched: %s, AlgctxToVAESHKey1: %s, EncCtxToEncrypt: %s},' \
+      "$v" "$ssl_to_wrl" "$wrl_to_enc" "$enc_to_algctx" "$algctx_to_h" "$ssl_to_ver" "$ssl_to_wbio" \
+      "$algctx_to_gcm_key" "$algctx_to_ks" "$algctx_to_vaes_hkey1" "$enc_ctx_to_encrypt")
 
-    # Insert before the first existing entry so new (newer) versions land at the
-    # top of the table, keeping it in descending version order.
+    # Insert before the first existing row of a lower version, keeping the
+    # table in descending version order (a patch release of an older minor
+    # goes next to its minor's rows, not at the top).
     #
     # Comments need care: the leading *general* doc comments (separated from the
     # entries by blank lines) must stay at the top, but a *version-specific*
-    # comment block sitting immediately above the first entry (e.g.
-    # "// OpenSSL 3.5.x — …") documents that entry and must move down with it,
+    # comment block sitting immediately above a row (e.g.
+    # "// OpenSSL 3.5.x — …") documents that row and must stay with it,
     # below the newly inserted line. So we buffer comment lines, flush them in
-    # place at each blank line (general blocks), and emit whatever remains
-    # buffered *after* the new entry (the version-specific block). Falls back to
-    # before the closing `}` if the table somehow has no entries yet.
-    awk -v new="$entry" '
+    # place at each blank line (general blocks) or above a row the new one
+    # does not precede, and emit whatever remains buffered *after* the new
+    # entry. Falls back to before the closing `}` if no row is lower.
+    awk -v new="$entry" -v nv="$v" '
+      function vcmp(a, b,   x, y, i) {
+        split(a, x, "."); split(b, y, ".")
+        for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) return (x[i] + 0 < y[i] + 0) ? -1 : 1
+        return 0
+      }
       /^var opensslOffsetTable = map\[string\]TLSOffsets\{/ { in_map=1; print; next }
       in_map && !done && /^[[:space:]]*\/\// { comment_buf = comment_buf $0 "\n"; next }
       in_map && !done && /^[[:space:]]*$/ { printf "%s%s\n", comment_buf, $0; comment_buf=""; next }
-      in_map && !done && /^[[:space:]]*"[0-9]+\.[0-9]+":[[:space:]]*\{/ {
-        print new; printf "%s", comment_buf; comment_buf=""; done=1
+      in_map && !done && /^[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+":[[:space:]]*\{/ {
+        match($0, /"[0-9]+\.[0-9]+\.[0-9]+"/)
+        if (vcmp(substr($0, RSTART + 1, RLENGTH - 2), nv) < 0) { print new; done=1 }
+        printf "%s", comment_buf; comment_buf=""
       }
       in_map && /^\}$/ {
         if (!done) { printf "%s", comment_buf; comment_buf=""; print new; done=1 }
@@ -108,7 +117,7 @@ for v in "${NEW_VERSIONS[@]}"; do
       { print }
     ' "$OFFSETS_GO" > "$OFFSETS_GO.tmp"
     mv "$OFFSETS_GO.tmp" "$OFFSETS_GO"
-    echo "==> Inserted OpenSSL $major_minor entry into $OFFSETS_GO"
+    echo "==> Inserted OpenSSL $v row into $OFFSETS_GO"
   fi
 
   # ── matrix.openssl append ─────────────────────────────────────────────────

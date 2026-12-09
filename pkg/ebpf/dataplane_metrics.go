@@ -152,6 +152,11 @@ var debugEvents = []dataplaneEvent{
 	// first part went out rewritten (on the socket its policy allowed).
 	{"xor_cont_mismatch", eventUnrewritten},
 	{"xor_cont_expired", eventUnrewritten},
+	// An OpenSSL chain walk reached a cipher context that does not encrypt:
+	// the read side (offsets off by a field: a release without its own row),
+	// or offsets without the gate. No H: kprobe_bridge_h_fail counts the
+	// write, which goes out as written.
+	{"ossl_direction_gate_fail", eventInfo},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum

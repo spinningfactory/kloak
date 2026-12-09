@@ -113,7 +113,8 @@ jobs:
             exit 0
           fi
           if ! diff <(jq -S .kloak_config "$existing") <(jq -S .kloak_config "$new"); then
-            echo "::warning::offsets drifted for BoringSSL ${{ matrix.tag }} ${{ steps.arch.outputs.arch }} — review the artifact"
+            echo "::error::offsets drifted for BoringSSL ${{ matrix.tag }} ${{ steps.arch.outputs.arch }} — review the artifact"
+            exit 1
           fi
 
       - name: Upload result
