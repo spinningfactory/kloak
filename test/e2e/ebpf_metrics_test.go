@@ -15,7 +15,8 @@ import (
 )
 
 // dataplaneEvents returns the controllers' kloak_dataplane_events_total of
-// class, by event, summed over the nodes: read from each controller pod's
+// class (every class: "", the events then named "class/event"), by event,
+// summed over the nodes: read from each controller pod's
 // metrics port through the API server's pod proxy. nil when a controller's
 // metrics can't be read (the chart's controller.metrics.port is 0), so that
 // callers skip what they would check with them.
@@ -83,7 +84,9 @@ func parseDataplaneEvents(text, class string) map[string]uint64 {
 				cls = v
 			}
 		}
-		if cls != class {
+		if class == "" {
+			event = cls + "/" + event
+		} else if cls != class {
 			continue
 		}
 		// Counters are exposed as floats (1e+06 past a million).
@@ -111,4 +114,17 @@ func eventsDelta(before, after map[string]uint64) map[string]uint64 {
 		}
 	}
 	return d
+}
+
+// logEventsDuring logs, when t ends, what the data plane counted while it
+// ran, every class: why a placeholder was or was not rewritten.
+func logEventsDuring(t *testing.T) {
+	t.Helper()
+	before := dataplaneEvents(t, "")
+	if before == nil {
+		return
+	}
+	t.Cleanup(func() {
+		t.Logf("data-plane events during %s: %v", t.Name(), eventsDelta(before, dataplaneEvents(t, "")))
+	})
 }

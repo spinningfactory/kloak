@@ -712,6 +712,7 @@ func TestEBPFSecretLengths(t *testing.T) {
 
 			assertShadowSecret(t, "secret-allowed", allowedData)
 			assertShadowSecret(t, "secret-blocked", blockedData)
+			logEventsDuring(t)
 
 			demoManifest := filepath.Join(repoRoot, "examples", "demo-python-raw-tls", "deployment.yaml")
 			if err := applyManifest(t, demoManifest); err != nil {
@@ -736,7 +737,10 @@ func TestEBPFSecretLengths(t *testing.T) {
 			blockedCheck := blocked[:min(len(blocked), 20)]
 
 			// Poll app logs for the allowed secret. Each request logs four
-			// lines; 40 keep the last ten.
+			// lines; 40 keep the last ten. The runtime keeps a line longer
+			// than 16 KiB as 16 KiB entries, which --tail counts: the echo
+			// line (twice the secret) takes some more.
+			tail := strconv.Itoa(40 + 3*(2*n/(16<<10)+1))
 			pollCtx, pollCancel := context.WithTimeout(context.Background(), 90*time.Second)
 			defer pollCancel()
 			var out string
@@ -748,7 +752,7 @@ func TestEBPFSecretLengths(t *testing.T) {
 					t.Fatalf("allowed secret (%d bytes) not rewritten in full: %q... not echoed", n, wantAllowed[:min(len(wantAllowed), 40)])
 				default:
 				}
-				out, _ = kubectl("logs", "-n", testNamespace, "-l", "app=demo-python-raw-tls", "--tail=40")
+				out, _ = kubectl("logs", "-n", testNamespace, "-l", "app=demo-python-raw-tls", "--tail="+tail)
 				if strings.Contains(out, wantAllowed) {
 					break
 				}
