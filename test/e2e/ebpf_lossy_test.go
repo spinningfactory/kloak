@@ -361,6 +361,10 @@ func runLossyClient(t *testing.T, shell nodeShell, node string, echo lossyEcho, 
 	if sc.mtu > 0 {
 		envs["WAIT_MTU"] = strconv.Itoa(sc.mtu)
 	}
+	if sc.noKloak {
+		// It reads the real values, the blocked one's included.
+		delete(envs, "BLOCKED_REAL_SHA256")
+	}
 	if sc.timeout > 0 {
 		envs["TIMEOUT_MS"] = strconv.FormatInt(sc.timeout.Milliseconds(), 10)
 	}

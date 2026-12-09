@@ -23,7 +23,7 @@ import (
 //     read with the node's bpftool), per request and per KiB of secret: the
 //     TLS write uprobe (its dispatch trampoline, which tail-calls the
 //     verification and staging), the tcp_sendmsg kprobes, and tc (the patch
-//     entry, which tail-calls the ledger and its GHASH stage); and the
+//     entry, which tail-calls the ledger and its GHASH stage); and their
 //     total per GB of secret bytes rewritten.
 //
 // E2E_PERF=1 runs it (it needs the node shell of the lossy test: a
@@ -35,7 +35,7 @@ func TestEBPFPerformance(t *testing.T) {
 	}
 	echo, node := deployLossyEcho(t)
 	shell := newNodeShell(t, node)
-	prev, err := shell.run("command -v bpftool >/dev/null; cat /proc/sys/kernel/bpf_stats_enabled; sysctl -qw kernel.bpf_stats_enabled=1")
+	prev, err := shell.run(findBpftool + "cat /proc/sys/kernel/bpf_stats_enabled; sysctl -qw kernel.bpf_stats_enabled=1")
 	if err != nil {
 		t.Skipf("the node lacks bpftool or kernel.bpf_stats_enabled: %v\n%s", err, prev)
 	}
@@ -109,10 +109,21 @@ type bpfProg struct {
 	RunCnt    uint64 `json:"run_cnt"`
 }
 
+// findBpftool sets $bpftool to a bpftool that runs on the node: Ubuntu's
+// /usr/sbin/bpftool is a wrapper that only runs the one of the kernel's
+// linux-tools package, which a kernel of another source has not; any
+// release's bpftool reads program stats.
+const findBpftool = `bpftool=
+for b in bpftool /usr/lib/linux-tools/*/bpftool; do
+  if "$b" version >/dev/null 2>&1; then bpftool=$b; break; fi
+done
+[ -n "$bpftool" ] || { echo "no working bpftool on the node" >&2; exit 1; }
+`
+
 // bpfProgStats reads every program's stats on the node.
 func bpfProgStats(t *testing.T, shell nodeShell) map[int]bpfProg {
 	t.Helper()
-	out, err := shell.run("bpftool -j prog show")
+	out, err := shell.run(findBpftool + `"$bpftool" -j prog show`)
 	if err != nil {
 		t.Fatalf("bpftool prog show: %v\n%s", err, clipLog(out))
 	}
@@ -173,8 +184,9 @@ type perfResult struct {
 	KprobeNsPerReq   int64
 	TCNsPerReq       int64
 	TCNsPerKiB       int64
-	// SecondsPerGB is the CPU time of all of kloak's programs per GB of
-	// secret bytes rewritten.
+	// SecondsPerGB is the CPU time of kloak's programs on a request's path
+	// (uprobe, kprobes, tc) per GB of secret bytes rewritten. The others
+	// (tracepoints, cgroup hooks) run for the whole node, not per request.
 	SecondsPerGB float64
 }
 
@@ -185,7 +197,9 @@ func (r *perfResult) summarize() {
 		g := perfProgGroup(p.Name)
 		ns[g] += p.RunTimeNs
 		runs[g] += p.RunCnt
-		total += p.RunTimeNs
+		if g != "other" {
+			total += p.RunTimeNs
+		}
 	}
 	req := uint64(r.Requests)
 	r.UprobeNsPerReq = int64(ns["uprobe"] / req)

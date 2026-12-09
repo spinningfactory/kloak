@@ -358,6 +358,20 @@ A secret that doesn't fit is left out until there is room (its placeholder goes 
 
 **tc ledger** (`controller.ebpf.ledgerBytes`, default 16 MiB, allocated as used). It holds about 256 bytes for each TLS record that carries part of a placeholder, from the moment it leaves until the peer acknowledges it (one round trip; 25 s at most), so that a retransmission is patched too. A request whose secret is *L* bytes holds ⌈*L* / *R*⌉ records, *R* being the TLS library's record size: 16 KiB for OpenSSL and BoringSSL, and for Go once a connection has sent 128 KiB (smaller records before); 4 KiB for Go's HTTP/1.1 client, which writes its headers 4 KiB at a time. The default (65,536 records) holds, in flight at once, some 65,000 requests with a 1 KiB secret, 4,000 to 16,000 with a 64 KiB one, or 256 to 1,000 with a 1 MiB one. A record that finds the ledger full goes out unpatched, counted in the `ledger_refused_full` event: raise `ledgerBytes` on a node that sends many long secrets at once.
 
+## Performance
+
+What kloak adds to a request carrying a secret, by the secret's length (measured on a 4-vCPU arm64 VM on Apple silicon, Linux 7.2, a Go `crypto/tls` client sending the secret and a 100-byte one for another host in one write over a kept-alive connection to an echo on the same node, clean network; `TestEBPFPerformance` in `test/e2e`, with `E2E_PERF=1`):
+
+| Secret | Round trip p50 (without kloak) | p99 (without) | TLS write uprobe | tcp_sendmsg kprobes | tc | CPU per GB rewritten |
+|---|---|---|---|---|---|---|
+| 1 KiB | 68 µs (24 µs) | 117 µs (116 µs) | 2.6 µs | 3.4 µs | 9.4 µs | 15 s |
+| 16 KiB | 197 µs (76 µs) | 318 µs (591 µs) | 10.6 µs | 4.1 µs | 101 µs | 7.1 s |
+| 64 KiB | 555 µs (175 µs) | 896 µs (3.7 ms) | 31 µs | 6.3 µs | 393 µs | 6.6 s |
+| 256 KiB | 2.1 ms (0.6 ms) | 6.6 ms (8.2 ms) | 112 µs | 13 µs | 1.5 ms | 6.4 s |
+| 1 MiB | 8.6 ms (2.4 ms) | 14.2 ms (8.6 ms) | 0.52 ms | 34 µs | 6.2 ms | 6.5 s |
+
+The program columns are kernel time per request, from the kernel's BPF statistics (`kernel.bpf_stats_enabled`, read with `bpftool prog show`): the uprobe's dispatch program (which runs the placeholder's verification against the secret store, 256 bytes per step, and stages it), both `tcp_sendmsg` kprobes, and the tc program on the pod's veth (which follows the connection's TLS records and, for each record that carries part of a placeholder, patches it and computes its new GCM tag). Past a few KiB, tc costs about 6 µs per KiB of secret, most of it the tag: about 82 µs for a whole 16 KiB record (`BenchmarkTCGhashStage` in `pkg/ebpf`, `BPF_PROG_TEST_RUN`). The uprobe costs about 0.5 µs per KiB of the write. A send without a secret still runs the kprobes (0.1 to 0.7 µs each here). The p99s without kloak are as noisy as the VM; kloak adds roughly its program time to each request (the client and the echo run on the same 4 vCPUs). Older kernels were not measured (the 6.1 and 6.6 VMs available were emulated, whose timings say nothing).
+
 ## Development
 
 ```bash
