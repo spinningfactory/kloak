@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -442,13 +443,29 @@ func TestEBPFSecretLengthsNode(t *testing.T) {
 			if err := applyManifestTransformed(t, manifest, httpEchoTargetURL(echoFQDN)); err != nil {
 				t.Fatalf("deploying demo-js: %v", err)
 			}
+			// The echo is shared by the subtests: wait for this one's
+			// client pods to exit, so the next one reads only its own
+			// requests (a deleted Deployment's pod keeps sending until it
+			// is killed).
 			t.Cleanup(func() {
 				_, _ = kubectl("delete", "-f", manifest, "-n", testNamespace, "--ignore-not-found", "--wait=true")
+				_, _ = kubectl("wait", "--for=delete", "pod", "-l", "app=demo-js", "-n", testNamespace, "--timeout=90s")
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 			defer cancel()
 			if err := waitForDeploymentReady(ctx, testNamespace, "demo-js"); err != nil {
 				t.Fatalf("demo-js not ready: %v", err)
+			}
+			// And take only lines from this subtest's pods, in case an
+			// earlier one outlived its cleanup.
+			ipsOut, err := kubectl("get", "pods", "-l", "app=demo-js", "-n", testNamespace,
+				"-o", "jsonpath={range .items[*]}{.status.podIP}{\"\\n\"}{end}")
+			if err != nil {
+				t.Fatalf("demo-js pod IPs: %v", err)
+			}
+			podIPs := map[string]bool{}
+			for _, ip := range strings.Fields(ipsOut) {
+				podIPs[ip] = true
 			}
 
 			wantAllowed, wantAuth := sha256Hex(allowed), sha256Hex("Bearer "+allowed)
@@ -462,7 +479,7 @@ func TestEBPFSecretLengthsNode(t *testing.T) {
 				lines = lines[:0]
 				for _, l := range all[min(skipLines, len(all)):] {
 					var e echoJWTLine
-					if json.Unmarshal([]byte(l), &e) == nil && e.Check == "jwt" {
+					if json.Unmarshal([]byte(l), &e) == nil && e.Check == "jwt" && podIPs[remoteIP(e.Remote)] {
 						lines = append(lines, e)
 						if e.Headers["X-Secret-Allowed"].SHA256 == wantAllowed && e.Headers["Authorization"].SHA256 == wantAuth {
 							got = &e
@@ -489,4 +506,12 @@ func TestEBPFSecretLengthsNode(t *testing.T) {
 			}
 		})
 	}
+}
+
+// remoteIP is the address of an echo line's "ip:port" (IPv6 in brackets).
+func remoteIP(remote string) string {
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		return host
+	}
+	return remote
 }
