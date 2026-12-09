@@ -1,6 +1,6 @@
 name: OpenSSL Versions Nightly
 
-# Four jobs on an OpenSSL-version cadence, in one workflow:
+# Five jobs on an OpenSSL-version cadence, in one workflow:
 #
 #   0. resolve-matrix — fetch the latest stable patch per tracked minor from the
 #                       GitHub releases API. Feeds discover and e2e so they always
@@ -11,15 +11,20 @@ name: OpenSSL Versions Nightly
 #                       enough for it to appear in the matrix automatically.
 #   1. discover  — rebuild offset JSONs for every supported (OpenSSL, arch) cell
 #                  and diff against the committed tools/openssl-offsets/results/.
-#                  Catches struct-layout drift in patch releases.
+#      drift     — check each discovered latest patch against the table row
+#                  kloak would use for it (its own, or its nearest release's)
+#                  and fail on any difference. Catches struct-layout drift in
+#                  patch releases: 4.1.1 moved SSL_CONNECTION.rlayer by 8 bytes,
+#                  and the 4.1 row then read the read record layer.
 #      prerelease-canary — run discovery on the newest pre-release of an
 #                  unreleased minor and fail if its result is unusable, so an
 #                  upstream refactor is handled weeks before watcher's PR.
 #   2. e2e       — exercise demo-python-raw-tls end-to-end against every supported
 #                  OpenSSL version. Catches BPF-interaction regressions that the
 #                  unit tests (offset arithmetic only) cannot see.
-#   3. watcher   — query GitHub releases for newly-released OpenSSL minor versions,
-#                  run discovery + table updates for them, open a Dependabot-style PR.
+#   3. watcher   — query GitHub releases for new OpenSSL releases (a new minor, or
+#                  a tracked minor's new patch: rows are per release), run
+#                  discovery + table updates for them, open a Dependabot-style PR.
 #
 # Runs daily at 07:00 UTC. Manual triggers via workflow_dispatch are also
 # supported. fail-fast: false everywhere — one matrix cell flaking should not
@@ -95,8 +100,8 @@ jobs:
 
   # ────────────────────────────────────────────────────────────────────
   # (1) Offset discovery — same shape as openssl-offsets.yml's matrix,
-  # but on a schedule. Diffs are surfaced as warnings so drift doesn't
-  # block the nightly silently.
+  # but on a schedule. A committed result that rediscovery no longer
+  # reproduces fails the cell; a release without one is judged by drift.
   discover:
     name: Discover ${{ matrix.openssl }} on ${{ matrix.platform }}
     runs-on: ubuntu-latest
@@ -146,11 +151,12 @@ jobs:
           existing=tools/openssl-offsets/results/openssl-${{ matrix.openssl }}-${{ steps.arch.outputs.arch }}.json
           new=out/openssl-${{ matrix.openssl }}-${{ steps.arch.outputs.arch }}.json
           if [ ! -f "$existing" ]; then
-            echo "::warning::no committed reference for OpenSSL ${{ matrix.openssl }} ${{ steps.arch.outputs.arch }}"
+            echo "::notice::no committed reference for OpenSSL ${{ matrix.openssl }} ${{ steps.arch.outputs.arch }}: the drift job checks it against the row kloak uses for it"
             exit 0
           fi
           if ! diff <(jq -S . "$existing") <(jq -S . "$new"); then
-            echo "::warning::offsets drifted for OpenSSL ${{ matrix.openssl }} ${{ steps.arch.outputs.arch }} — review the artifact"
+            echo "::error::OpenSSL ${{ matrix.openssl }} ${{ steps.arch.outputs.arch }}: rediscovery differs from the committed result — review the artifact"
+            exit 1
           fi
 
       - name: Upload result
@@ -159,6 +165,48 @@ jobs:
           name: openssl-offsets-${{ matrix.openssl }}-${{ steps.arch.outputs.arch }}
           path: out/openssl-${{ matrix.openssl }}-${{ steps.arch.outputs.arch }}.json
           retention-days: 30
+
+  # ────────────────────────────────────────────────────────────────────
+  # (1a) Drift — every discovered latest patch against the opensslOffsetTable
+  # row kloak would use for it (lookupOpenSSLOffsets: its own row, or its
+  # nearest release's), through TestOpenSSLOffsets_Discovered. A release
+  # whose layout differs from that row fails here the night it ships; its
+  # users' writes go out unrewritten (the data plane's direction and GCM
+  # gates refuse the wrong context) until the watcher's PR adds its row.
+  drift:
+    name: Check discovered offsets against the table
+    runs-on: ubuntu-latest
+    needs: [discover]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      # pkg/ebpf does not build without its generated bindings.
+      - name: Install clang for eBPF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libbpf-dev
+
+      - name: Generate eBPF bindings
+        run: KLOAK_TARGET_ARCH=x86 go generate ./pkg/ebpf/
+
+      - name: Download discovery results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: openssl-offsets-[0-9]*
+          path: discovered
+          merge-multiple: true
+
+      - name: Compare with the rows kloak uses
+        run: |
+          ls discovered
+          KLOAK_OPENSSL_DISCOVERED="$PWD/discovered" \
+            go test -count=1 -run 'TestOpenSSLOffsets_Discovered' -v ./pkg/ebpf/
 
   # ────────────────────────────────────────────────────────────────────
   # (1b) Pre-release canary — discovery for the newest pre-release of a minor
@@ -376,8 +424,9 @@ jobs:
 
   # ────────────────────────────────────────────────────────────────────
   # (3) New-version watcher — diffs the OpenSSL GitHub release feed against
-  # the minors we currently track. New minor releases trigger a discovery
-  # build + apply-new-versions.sh + auto-PR.
+  # the committed results. The latest patch of each minor without results of
+  # its own (a new minor, or a tracked minor's new patch release) triggers a
+  # discovery build + apply-new-versions.sh + auto-PR.
   detect-new-version:
     name: Detect new OpenSSL versions
     runs-on: ubuntu-latest
@@ -402,7 +451,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Find new minor versions
+      - name: Find new releases
         id: find
         run: |
           set -euo pipefail
@@ -420,25 +469,27 @@ jobs:
             | LC_ALL=C sort -u > upstream-latest.txt
           cat upstream-latest.txt
 
-          # Tracked minors come from the committed reference JSON filenames.
+          # Releases with results of their own, from the committed reference
+          # JSON filenames.
           ls tools/openssl-offsets/results/ \
-            | sed -n 's/^openssl-\([0-9]*\.[0-9]*\)\.[0-9]*-amd64\.json$/\1/p' \
-            | LC_ALL=C sort -u > tracked-minors.txt
-          cat tracked-minors.txt
+            | sed -n 's/^openssl-\([0-9]*\.[0-9]*\.[0-9]*\)-amd64\.json$/\1/p' \
+            | LC_ALL=C sort -u > tracked-releases.txt
+          cat tracked-releases.txt
 
           # MIN_VERSION: anything older is intentionally unsupported.
           MIN_VERSION="3.0"
-          # New = in upstream but no committed reference for that major.minor.
+          # New = a minor's latest release without results of its own: a new
+          # minor, or a tracked minor's new patch (rows are per release, as a
+          # patch release can move a field: 4.1.1 did).
           awk -v m="$MIN_VERSION" -F. '
-            NR==FNR { tracked[$1"."$2]=1; next }
+            NR==FNR { tracked[$0]=1; next }
             {
-              mm=$1"."$2
               split(m, mm_min, ".")
               cur  = $1 + $2/100
               lim  = mm_min[1] + mm_min[2]/100
-              if (cur >= lim && !tracked[mm]) print $0
+              if (cur >= lim && !tracked[$0]) print $0
             }
-          ' tracked-minors.txt upstream-latest.txt > new-versions.txt
+          ' tracked-releases.txt upstream-latest.txt > new-versions.txt
 
           if [ -s new-versions.txt ]; then
             new=$(paste -sd, new-versions.txt)
@@ -511,9 +562,9 @@ jobs:
           # GITHUB_TOKEN is forbidden from pushing.
           token: ${{ secrets.AUTOMATION_PAT }}
           # Only commit the intended artifacts. The "Find new minor versions"
-          # step writes scratch files (upstream-latest.txt, tracked-minors.txt,
+          # step writes scratch files (upstream-latest.txt, tracked-releases.txt,
           # new-versions.txt) to the repo root; without this, create-pull-request
-          # sweeps them into the PR. tracked-minors.txt in particular is derived
+          # sweeps them into the PR. tracked-releases.txt in particular is derived
           # at runtime from the results/*.json filenames, so it must never be
           # committed.
           add-paths: |
@@ -532,12 +583,14 @@ jobs:
             Automated by `.github/workflows/openssl-versions-nightly.yml`.
 
             New OpenSSL release(s) detected on GitHub: **${{ steps.find.outputs.new }}**.
+            Until this merges, kloak gives them their minor's nearest release's row, behind the
+            data plane's direction gate; the nightly's drift job says whether that row fits.
 
             ${{ steps.check.outputs.review }}
 
             Changes in this PR:
             - New `tools/openssl-offsets/results/openssl-<v>-<arch>.json` per (version, arch).
-            - New `opensslOffsetTable` entries in `pkg/ebpf/openssl_offsets.go`.
+            - New `opensslOffsetTable` rows (one per release) in `pkg/ebpf/openssl_offsets.go`.
             - Updated matrix list in `.github/workflows/openssl-offsets.yml`.
             - (The nightly's `discover`/`e2e` matrix is resolved dynamically at runtime — no static version list to update there.)
 

@@ -354,6 +354,7 @@ enum {
   DBG_XOR_CONT_MATCH,        // a write continued a cut placeholder: referenced
   DBG_XOR_CONT_MISMATCH,     // a write did not continue a cut placeholder (or its entry changed): the rest goes out as it is
   DBG_XOR_CONT_EXPIRED,      // a cut placeholder's continuation came after XOR_CONT_TTL_NS: the rest goes out as it is
+  DBG_OSSL_DIRECTION_GATE_FAIL, // OpenSSL: the chain's EVP_CIPHER_CTX does not encrypt (read side, or offsets off): no H
   DBG_MAX,
 };
 
@@ -941,6 +942,13 @@ struct tls_offsets {
   // (ssl_read_fd). BoringSSL's BIO is not OpenSSL's: 0 = OpenSSL's
   // offset (BIO_NUM_OFFSET).
   __u32 bio_to_num;
+
+  // OpenSSL: EVP_CIPHER_CTX* + ossl_enc_ctx_to_encrypt → int encrypt, 1 in
+  // a context that encrypts (the write direction), 0 in one that decrypts.
+  // ossl_enc_ctx_encrypts gates every SSL → enc_ctx walk on it, so a chain
+  // offset that lands on the read side never hands the write the read key's
+  // H. 0 = not calibrated: the gate fails closed.
+  __u32 ossl_enc_ctx_to_encrypt;
 };
 
 #define TLS_LIB_OPENSSL 0
@@ -1019,6 +1027,32 @@ static __always_inline int ossl_read_gcm_h(__u64 algctx,
   }
 #endif
   return OSSL_H_ZERO;
+}
+
+// ossl_enc_ctx_encrypts reports whether the EVP_CIPHER_CTX an OpenSSL chain
+// walk reached (SSL → wrl → enc_ctx, or SSL → enc_write_ctx) encrypts. The
+// write and read sides of a connection hold the same kind of keyed GCM
+// context, next to each other in SSL_CONNECTION (rlayer.rrl sits right before
+// rlayer.wrl; enc_read_ctx near enc_write_ctx in 3.0/3.1), so the GCM gate of
+// ossl_read_gcm_h passes on both. A chain offset off by one pointer, as the
+// 4.1.0 offsets were on 4.1.1 (8 bytes added to SSL_CONNECTION's statem
+// before rlayer), reaches the read side and yields the peer's H: every tag
+// recomputed with it is wrong and the server answers bad_record_mac. The
+// context's own `encrypt` (set from EVP_CipherInit_ex's enc argument,
+// normalised to 0 or 1: the record layer passes its direction) tells them
+// apart. A context that does not encrypt, or offsets without the field, fail
+// closed: no H, the write goes out as written, counted.
+static __always_inline int ossl_enc_ctx_encrypts(__u64 enc_ctx,
+                                                 const struct tls_offsets *o) {
+  __s32 encrypt = 0;
+  if (o->ossl_enc_ctx_to_encrypt == 0 ||
+      bpf_probe_read_user(&encrypt, sizeof(encrypt),
+                          (void *)(enc_ctx + o->ossl_enc_ctx_to_encrypt)) < 0 ||
+      encrypt != 1) {
+    dbg_inc(DBG_OSSL_DIRECTION_GATE_FAIL);
+    return 0;
+  }
+  return 1;
 }
 
 // Per-CPU scratch for reading BoringSSL's AES round-key schedule off the BPF
@@ -2187,6 +2221,10 @@ int bpf_h_extract(void *ctx) {
       return 0;
     }
   }
+  // evp_h_cache holds the H of read contexts too (the EVP_CipherInit_ex hook
+  // sees both directions): only a context that encrypts may be looked up.
+  if (!ossl_enc_ctx_encrypts(enc_ctx, offsets))
+    return 0;
 
   __u64 pid_tgid = bpf_get_current_pid_tgid();
   __u32 tgid = (__u32)(pid_tgid >> 32);
@@ -3343,6 +3381,14 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
 #endif
         return 0;
       }
+    }
+    if (!ossl_enc_ctx_encrypts(ptr, offsets)) {
+#ifdef KLOAK_DEBUG
+      bpf_printk("kloak [2-KPROBE] H-fail: enc_ctx=%llx does not encrypt (off=%u)",
+                 ptr, offsets->ossl_enc_ctx_to_encrypt);
+#endif
+      dbg_inc(DBG_KPROBE_BRIDGE_H_FAIL);
+      return 0;
     }
     if (bpf_probe_read_user(&ptr, 8, (void *)(ptr + offsets->enc_ctx_to_algctx)) < 0 || !ptr) {
 #ifdef KLOAK_DEBUG
