@@ -73,6 +73,9 @@ fi
 
 # EVP_CIPHER_CTX.algctx
 ENC_CTX_TO_ALGCTX=$(get_offset "$EVP_OBJ" "evp_cipher_ctx_st" "algctx")
+# EVP_CIPHER_CTX.encrypt: the data plane's direction gate (1 = encrypts) on the
+# context the chain reaches, so a read-side context is never used for writes.
+ENC_CTX_TO_ENCRYPT=$(get_offset "$EVP_OBJ" "evp_cipher_ctx_st" "encrypt")
 
 # GCM128_CONTEXT.H
 GCM128_H_OFFSET=$(get_offset "$MODES_OBJ" "gcm128_context" "H")
@@ -297,6 +300,7 @@ cat <<EOF
     "ssl_to_enc_write_ctx": ${SSL_TO_ENC_WRITE_CTX:-null},
     "wrl_to_enc_ctx": ${WRL_TO_ENC_CTX:-null},
     "enc_ctx_to_algctx": ${ENC_CTX_TO_ALGCTX:-null},
+    "enc_ctx_to_encrypt": ${ENC_CTX_TO_ENCRYPT:-null},
     "algctx_to_gcm": ${ALGCTX_TO_GCM:-null},
     "gcm128_h_offset": ${GCM128_H_OFFSET:-null},
     "algctx_to_h": ${ALGCTX_TO_H:-null},
@@ -328,7 +332,8 @@ fi)
     "SSLToWBIO": ${SSL_TO_WBIO:-null},
     "AlgctxToGCMKey": ${ALGCTX_TO_GCM_KEY:-null},
     "AlgctxToKeySched": ${ALGCTX_TO_KS:-null},
-    "AlgctxToVAESHKey1": ${ALGCTX_TO_VAES_HKEY1}
+    "AlgctxToVAESHKey1": ${ALGCTX_TO_VAES_HKEY1},
+    "EncCtxToEncrypt": ${ENC_CTX_TO_ENCRYPT:-null}
   }
 }
 EOF
