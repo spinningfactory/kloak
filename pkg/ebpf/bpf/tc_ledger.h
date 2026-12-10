@@ -522,7 +522,7 @@ static __always_inline void ledger_adopt(struct ledger_pkt *p,
         lc->miss_since = p->now;
         break;
       }
-      if (p->now - lc->miss_since <= LEDGER_MISS_NS)
+      if (ledger_age(p->now, lc->miss_since) <= LEDGER_MISS_NS)
         break;
       ldg_inc(LDG_SLOT_LOST);
       lc->miss_since = 0;
@@ -533,7 +533,9 @@ static __always_inline void ledger_adopt(struct ledger_pkt *p,
     bpf_map_delete_elem(&ledger_pending, &p->pk);
     lc->miss_since = 0;
     lc->adopted_seq = s;
-    if (p->now - p->slot.created_at > LEDGER_SLOT_TTL_NS) {
+    // ledger_age: a slot published after this packet read the time (by
+    // another CPU, adopted in the middle of the packet) is not from the past.
+    if (ledger_age(p->now, p->slot.created_at) > LEDGER_SLOT_TTL_NS) {
       ldg_inc(LDG_SLOT_EXPIRED);
       continue;
     }
@@ -670,7 +672,7 @@ static int ledger_follow_step(__u32 i, struct ledger_follow_ctx *c) {
   int membio = w->slot.flags & LEDGER_SLOT_MEMBIO;
   // A write whose first record has not come within its references' life.
   if (lc->cur.pt_done == 0 && lc->acc.have == 0 &&
-      p->now - w->slot.created_at > LEDGER_SLOT_TTL_NS) {
+      ledger_age(p->now, w->slot.created_at) > LEDGER_SLOT_TTL_NS) {
     ledger_lose(lc, LDG_WRITE_EXPIRED);
     return 0;
   }

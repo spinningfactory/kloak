@@ -138,6 +138,28 @@ func TestTCLedgerQueuedWrites(t *testing.T) {
 	}
 }
 
+// TestTCLedgerSlotPublishedAfterNow: a write published by another CPU after
+// tc read the time for the packet it adopts it in (the middle of a GSO
+// packet: its writes ran out) has a created_at later than tc's now. It is
+// new, not 584 years old: adopted and patched, not ledger_slot_expired.
+func TestTCLedgerSlotPublishedAfterNow(t *testing.T) {
+	f := newLedgerFixture(t)
+	rng := rand.New(rand.NewPCG(383, 44))
+	q := newQueuedWrites(t, f, rng, tls.VersionTLS13, 650, 3, 512)
+	for k := range q.slots {
+		q.slots[k].CreatedAt = monotonicNow(t) + uint64(2*time.Second)
+	}
+	expired := ledgerCounter(t, f.objs, "ledger_slot_expired")
+	q.publish(t, 0, 3)
+	out := q.c.send(t, q.frames(0, 3, 2900)...)
+	if v := q.c.judge(t, out, q.recs, q.want); !v.patched() {
+		t.Fatalf("not every record patched: %s", v)
+	}
+	if d := ledgerCounter(t, f.objs, "ledger_slot_expired") - expired; d != 0 {
+		t.Errorf("ledger_slot_expired +%d", d)
+	}
+}
+
 // TestTCLedgerPendingMissing: a slot the inbox counts but tc cannot find
 // (the sweep deleted it: its connection sent nothing for 20 s) is waited
 // for LEDGER_MISS_NS, then given up (ledger_slot_lost): its write goes out
