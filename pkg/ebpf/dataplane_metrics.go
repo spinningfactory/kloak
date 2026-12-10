@@ -169,6 +169,11 @@ var debugEvents = []dataplaneEvent{
 	// net.Conn that is not a *net.TCPConn): its references are staged for
 	// the process's next send on any socket.
 	{"xor_conn_unbound", eventInfo},
+	// The node's pool of published writes was full (--ledger-pending-writes):
+	// the write, and the rest of a placeholder it cut in the connection's
+	// next writes, go out as written.
+	{"ledger_pending_full", eventUnrewritten},
+	{"ledger_pending_cont", eventUnrewritten},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum
@@ -177,8 +182,8 @@ var debugEvents = []dataplaneEvent{
 var ledgerEvents = []dataplaneEvent{
 	{"ledger_enter", eventInfo},
 	{"ledger_adopted", eventInfo},
-	// A published write tc could not adopt: overwritten before tc saw it,
-	// too old, or malformed. It goes out as written.
+	// A published write tc could not adopt: gone from the pool before tc
+	// read it (swept), too old, or malformed. It goes out as written.
 	{"ledger_slot_lost", eventUnrewritten},
 	{"ledger_slot_torn", eventInfo},
 	{"ledger_slot_expired", eventUnrewritten},

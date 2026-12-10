@@ -359,6 +359,8 @@ enum {
   DBG_XOR_PENDING_EXPIRED,   // a memory-BIO write no send published within XOR_PENDING_TTL_NS
   DBG_XOR_PENDING_STALE_SOCK, // a write's references for a socket closed since: another socket has its address
   DBG_XOR_CONN_UNBOUND,      // a socket write whose socket the uprobe could not resolve: any send of the process takes it
+  DBG_LEDGER_PENDING_FULL,   // ledger_pending full (--ledger-pending-writes): the write was not published
+  DBG_LEDGER_PENDING_CONT,   // the rest of a placeholder whose write was not published: not published either
   DBG_MAX,
 };
 
@@ -1364,6 +1366,8 @@ struct kprobe_stage_buf {
   __u8  _pad[3];
   struct xor_ref refs[XOR_MAX_REFS]; // the write's references, then those kept
   struct ledger_inbox inbox;         // the connection's ledger_inbox entry, as published
+  struct ledger_pending_key pk;      // the write's place in ledger_pending
+  struct ledger_slot slot;           // the write, as published
 };
 
 struct {
@@ -1373,22 +1377,37 @@ struct {
   __type(value, struct kprobe_stage_buf);
 } kprobe_stage SEC(".maps");
 
-// The writes waiting for the tc ledger, per connection (ledger_types.h,
-// notes/ledger-design.md "Pending writes"): the tcp_sendmsg kprobe publishes
-// each write that has references, with the H it is encrypted under and its
-// write_seq anchor, in the next of the entry's slots (ledger_publish), and
-// tc adopts them in publication order. The kprobe is the only writer (a TLS
-// library serializes the writes of a connection); tc only reads. Keyed by
-// struct ledger_key; the socket's cookie in the value tells a new connection
-// behind the same key from the old one. An LRU: an entry evicted under
-// pressure takes its unadopted writes with it (they go out unpatched),
-// and the next publication starts a new epoch.
+// The writes waiting for the tc ledger (ledger_types.h, "Pending writes";
+// notes/ledger-design.md §1.2): the tcp_sendmsg kprobe publishes each write
+// that has references, with the H it is encrypted under and its write_seq
+// anchor, in ledger_pending under the connection's next seq, and tc adopts
+// them in publication order. ledger_inbox numbers each connection's: keyed
+// by struct ledger_key, the socket's cookie in the value telling a new
+// connection behind the same key from the old one. The kprobe is the only
+// writer of both (a TLS library serializes the writes of a connection); tc
+// reads the inbox and deletes from the pool what it adopts.
+//
+// ledger_inbox is an LRU: an entry evicted under pressure (4096 connections
+// publishing at once) starts a new epoch at its next write, and the writes
+// of the old one tc has not adopted are never adopted (they go out as
+// written; the lifecycle sweep deletes them). ledger_pending is not: a
+// write that finds it full is refused and counted (ledger_pending_full),
+// rather than evict another connection's. Preallocated, so that the kprobe
+// can insert into it on any kernel; max_entries is set at load
+// (--ledger-pending-writes).
 struct {
   __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __uint(max_entries, 4096);
   __type(key, struct ledger_key);
   __type(value, struct ledger_inbox);
 } ledger_inbox SEC(".maps");
+
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, 16384); // set at load: LedgerConfig.PendingWrites
+  __type(key, struct ledger_pending_key);
+  __type(value, struct ledger_slot);
+} ledger_pending SEC(".maps");
 
 // The GHASH engine's state for one H (helpers.h, "GHASH engine"): H's 4-bit
 // table and its powers H^(2^i), built once per H and cached in
@@ -3113,14 +3132,60 @@ static __attribute__((noinline)) __u32 socket_filter_refs(__u64 sk_key,
   return kept;
 }
 
+#ifndef E2BIG
+#define E2BIG 7 // a full hash map's update (uapi errno; vmlinux.h has no macros)
+#endif
+
+// ledger_poison_set remembers, in the inbox, the placeholder the write's
+// last reference cuts at the write's end (its rest would come in the next
+// write): the write was not published.
+static __always_inline void ledger_poison_set(struct ledger_inbox *in,
+                                              const struct kprobe_stage_buf *st) {
+  __builtin_memset(&in->poison, 0, sizeof(in->poison));
+  __u32 n = st->ref_count;
+  if (n == 0 || n > XOR_MAX_REFS)
+    return;
+  const struct xor_ref *r = &st->refs[(n - 1) & (XOR_MAX_REFS - 1)];
+  if (r->write_off + r->len != st->plaintext_len)
+    return;
+  in->poison.key = r->key;
+  in->poison.gen = r->gen;
+  in->poison.delta_off = r->delta_off + r->len;
+}
+
+// ledger_poison_apply drops the write's first reference when it continues a
+// placeholder whose earlier write was not published (ledger_poison_set),
+// and carries the poison on if it reaches this write's end too. Any other
+// write ends it: a continuation only ever starts the connection's next write.
+static __always_inline void ledger_poison_apply(struct ledger_inbox *in,
+                                                struct kprobe_stage_buf *st) {
+  if (in->poison.gen == 0)
+    return;
+  struct xor_ref *r = &st->refs[0];
+  if (st->ref_count == 0 || r->write_off != 0 || r->gen != in->poison.gen ||
+      r->delta_off != in->poison.delta_off ||
+      __builtin_memcmp(&r->key, &in->poison.key, sizeof(r->key)) != 0) {
+    __builtin_memset(&in->poison, 0, sizeof(in->poison));
+    return;
+  }
+  dbg_inc(DBG_LEDGER_PENDING_CONT);
+  if (r->len == st->plaintext_len)
+    in->poison.delta_off += r->len;
+  else
+    __builtin_memset(&in->poison, 0, sizeof(in->poison));
+  for (__u32 i = 0; i + 1 < XOR_MAX_REFS; i++)
+    st->refs[i] = st->refs[i + 1];
+  st->ref_count--;
+}
+
 // ledger_publish publishes the write staged in kprobe_stage (its references
-// kept by socket_filter_refs) in the connection's ledger_inbox entry, with
-// the H of conn_state_scratch (notes/ledger-design.md "Pending writes",
-// producer protocol): a copy of the entry, the write in the next slot
-// (zeroed, filled, its checksum last), the whole entry stored back at once.
-// No atomics: tc reads an entry the update replaces whole, and checks each
-// slot's seq and checksum against a copy torn by an element recycled under
-// it.
+// kept by socket_filter_refs) for tc, with the H of conn_state_scratch
+// (notes/ledger-design.md §1.2, producer protocol): the write's slot in
+// ledger_pending under the connection's next seq (zeroed, filled, its keyed
+// checksum last), then the connection's inbox, its next_seq advanced,
+// stored whole. No atomics: tc reads an inbox the update replaces whole and
+// a slot inserted whole before the inbox counts it, and checks both
+// checksums against a copy torn by an element recycled under it.
 //
 // Deliberately __noinline: its own stack frame (see socket_filter_refs).
 static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
@@ -3136,21 +3201,22 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
     return;
   }
 
-  // The connection's tc_dest_key plus the destination port (ledger_types.h, struct
-  // ledger_key: two sockets of a container can share a source port).
-  struct ledger_key lk = {};
-  __builtin_memcpy(lk.dst_ip, tdk->dst_ip, sizeof(lk.dst_ip));
-  lk.src_port = tdk->src_port;
-  lk.dst_port = BPF_CORE_READ(sk, __sk_common.skc_dport);
-  lk.cgroup_id = tdk->cgroup_id;
-
   __u32 zero = 0;
   struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
   struct tls_conn_state *conn = bpf_map_lookup_elem(&conn_state_scratch, &zero);
   if (!st || !conn)
     return;
+  // The connection's tc_dest_key plus the destination port (ledger_types.h, struct
+  // ledger_key: two sockets of a container can share a source port).
+  struct ledger_key *lk = &st->pk.conn;
+  __builtin_memset(&st->pk, 0, sizeof(st->pk));
+  __builtin_memcpy(lk->dst_ip, tdk->dst_ip, sizeof(lk->dst_ip));
+  lk->src_port = tdk->src_port;
+  lk->dst_port = BPF_CORE_READ(sk, __sk_common.skc_dport);
+  lk->cgroup_id = tdk->cgroup_id;
+
   struct ledger_inbox *in = &st->inbox;
-  struct ledger_inbox *cur = bpf_map_lookup_elem(&ledger_inbox, &lk);
+  struct ledger_inbox *cur = bpf_map_lookup_elem(&ledger_inbox, lk);
   if (cur && cur->cookie == cookie && cur->next_seq != 0) {
     __builtin_memcpy(in, cur, sizeof(*in));
   } else {
@@ -3167,52 +3233,78 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
   __u64 membio_id = 0;
   if (st->memory_bio) {
     membio_id = ((__u64)tgid << 32) | (__u32)st->write_created_at;
-    for (__u32 k = 0; k < LEDGER_INBOX_SLOTS; k++) {
-      if (in->slot[k].seq && in->slot[k].membio_id == membio_id) {
+    for (__u32 k = 0; k < LEDGER_MEMBIO_RECENT; k++) {
+      if (in->membio_recent[k] == membio_id) {
         dbg_inc(DBG_LEDGER_MEMBIO_DUP);
         return;
       }
     }
   }
 
+  ledger_poison_apply(in, st);
   __u64 seq = in->next_seq;
-  struct ledger_slot *sl = &in->slot[seq & (LEDGER_INBOX_SLOTS - 1)];
+  struct ledger_slot *sl = &st->slot;
   __builtin_memset(sl, 0, sizeof(*sl));
-  sl->seq = seq;
-  sl->created_at = st->write_created_at;
-  sl->membio_id = membio_id;
-  __builtin_memcpy(sl->h, conn->ghash_h, 16);
-  sl->write_seq = wseq;
-  sl->write_len = st->plaintext_len;
-  if (conn->nonce_len == 0) {
-    sl->version = TLS_VERSION_1_3;
-    sl->nonce_len = 0;
-  } else if (conn->nonce_len == 8) {
-    sl->version = TLS_VERSION_1_2;
-    sl->nonce_len = 8;
-  } else {
-    // The version is unknown (a library build with no version offset, or a
-    // version read that failed): tc patches the write only if its first
-    // record is exactly the write, under either layout.
-    sl->version = 0;
-    sl->nonce_len = TLS_NONCE_UNKNOWN;
+  if (st->ref_count) {
+    sl->seq = seq;
+    sl->created_at = st->write_created_at;
+    sl->membio_id = membio_id;
+    __builtin_memcpy(sl->h, conn->ghash_h, 16);
+    sl->write_seq = wseq;
+    sl->write_len = st->plaintext_len;
+    if (conn->nonce_len == 0) {
+      sl->version = TLS_VERSION_1_3;
+      sl->nonce_len = 0;
+    } else if (conn->nonce_len == 8) {
+      sl->version = TLS_VERSION_1_2;
+      sl->nonce_len = 8;
+    } else {
+      // The version is unknown (a library build with no version offset, or
+      // a version read that failed): tc patches the write only if its first
+      // record is exactly the write, under either layout.
+      sl->version = 0;
+      sl->nonce_len = TLS_NONCE_UNKNOWN;
+    }
+    sl->flags = st->memory_bio ? LEDGER_SLOT_MEMBIO : 0;
+    __u32 n = st->ref_count;
+    if (n > XOR_MAX_REFS)
+      n = XOR_MAX_REFS;
+    sl->n_refs = n;
+    for (__u32 r = 0; r < XOR_MAX_REFS; r++)
+      if (r < n)
+        sl->refs[r] = st->refs[r];
+    st->pk.epoch = in->epoch;
+    st->pk.seq = seq;
+    sl->csum = ledger_pending_csum(sl, &st->pk);
+    long err = bpf_map_update_elem(&ledger_pending, &st->pk, sl, BPF_NOEXIST);
+    if (err) {
+      // Full (-E2BIG: the node's --ledger-pending-writes), or the seq taken
+      // (-EEXIST: two writers on one connection at once, which a TLS
+      // library does not do). Not published; a placeholder the write cuts
+      // is not published past it either.
+      dbg_inc(err == -E2BIG ? DBG_LEDGER_PENDING_FULL : DBG_LEDGER_PUBLISH_FAIL);
+      ledger_poison_set(in, st);
+      st->ref_count = 0;
+    } else {
+      in->next_seq = seq + 1;
+      if (membio_id) {
+        for (__u32 k = LEDGER_MEMBIO_RECENT - 1; k > 0; k--)
+          in->membio_recent[k] = in->membio_recent[k - 1];
+        in->membio_recent[0] = membio_id;
+      }
+    }
   }
-  sl->flags = st->memory_bio ? LEDGER_SLOT_MEMBIO : 0;
-  __u32 n = st->ref_count;
-  if (n > XOR_MAX_REFS)
-    n = XOR_MAX_REFS;
-  sl->n_refs = n;
-  for (__u32 r = 0; r < XOR_MAX_REFS; r++)
-    if (r < n)
-      sl->refs[r] = st->refs[r];
-  sl->csum = ledger_slot_csum(sl);
-  in->next_seq = seq + 1;
-
-  if (bpf_map_update_elem(&ledger_inbox, &lk, in, BPF_ANY)) {
+  // Published, or the poison changed: the inbox, whole.
+  in->csum = ledger_inbox_csum(in);
+  if (bpf_map_update_elem(&ledger_inbox, lk, in, BPF_ANY)) {
     dbg_inc(DBG_LEDGER_PUBLISH_FAIL);
+    // tc would never count it: not published.
+    if (st->ref_count)
+      bpf_map_delete_elem(&ledger_pending, &st->pk);
     return;
   }
-  dbg_inc(DBG_LEDGER_PUBLISH);
+  if (st->ref_count)
+    dbg_inc(DBG_LEDGER_PUBLISH);
 }
 
 // -----------------------------------------------------------------------------

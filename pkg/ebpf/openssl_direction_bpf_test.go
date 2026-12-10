@@ -4,7 +4,6 @@ package ebpf
 
 import (
 	"encoding/binary"
-	"errors"
 	"net"
 	"os"
 	"syscall"
@@ -193,10 +192,10 @@ func TestKprobeOpenSSLDirectionGate(t *testing.T) {
 			after := f.counters(t, names...)
 			d := func(n string) uint64 { return after[n] - before[n] }
 
-			var in tlsuprobeLedgerInbox
-			lerr := f.objs.LedgerInbox.Lookup(&lk, &in)
-			if lerr != nil && !errors.Is(lerr, ciliumebpf.ErrKeyNotExist) {
-				t.Fatal(lerr)
+			in, found := readPending(t, f.objs, lk)
+			var lerr error
+			if !found {
+				lerr = ciliumebpf.ErrKeyNotExist
 			}
 			if !tc.published {
 				if d("ledger_publish") != 0 || lerr == nil {

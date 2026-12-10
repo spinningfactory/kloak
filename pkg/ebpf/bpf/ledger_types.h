@@ -1,8 +1,8 @@
 // ledger_types.h — The contract between the three parts of the phase 2 data
 // plane (spinningfactory/kloak#383, notes/ledger-design.md "Contracts"):
 //
-//   uprobe (verify placeholders, xor_ref)  ->  tcp_sendmsg kprobe (ledger_inbox
-//   slots, anchored by write_seq)  ->  tc ledger (ledger_conn in sk_storage,
+//   uprobe (verify placeholders, xor_ref)  ->  tcp_sendmsg kprobe (slots in
+//   ledger_pending, numbered by ledger_inbox, anchored by write_seq)  ->  tc ledger (ledger_conn in sk_storage,
 //   decided records in ledger_recs)  <->  GHASH stage (ghash_job, PLAN.md "GHASH stage", ghash-engine's).
 //
 // Types, constants and pure helpers only: each map is defined once in
@@ -41,18 +41,37 @@ struct xor_ref {
 _Static_assert(sizeof(struct xor_ref) == 24, "xor_ref layout");
 
 // ============================================================================
-// Pending writes (kprobe -> tc): ledger_inbox
+// Pending writes (kprobe -> tc): ledger_inbox + ledger_pending
 //
-// LRU_HASH keyed by struct ledger_key, 4096 entries. Single writer, the tcp_sendmsg
-// kprobe: it copies the connection's entry into its per-CPU scratch, adds the
-// write, and publishes the whole value with bpf_map_update_elem (the hash map
-// links a fully written element under RCU, so a reader sees the old or the new
-// value; no atomics: arm64's JIT has none but add before Linux 6.0, and a
-// kprobe cannot use a map with a bpf_spin_lock). tc never writes it: it keeps
-// what it adopted in its own state (ledger_conn.adopted_seq). A copy can still
-// tear when the element tc is reading is recycled for another update (hash
-// map elements are reused at once, not after an RCU grace period): every slot
-// carries a checksum, and tc ignores a slot whose checksum does not match.
+// The tcp_sendmsg kprobe publishes every write that has references; tc adopts
+// them, in publication order, when it sees the connection's segments. A
+// connection can have any number published and not adopted yet: everything
+// its socket holds back (a new connection's congestion window, a busy one)
+// waits there, hundreds of writes for a long header sent 4 KiB at a time.
+// So the writes are not kept per connection but in one node-wide pool,
+// ledger_pending (BPF_MAP_TYPE_HASH, preallocated, its size set at load from
+// --ledger-pending-writes), keyed by (connection, epoch, seq); per
+// connection, ledger_inbox (LRU_HASH keyed by struct ledger_key) only numbers
+// them. A write that finds the pool full is not published, and neither is
+// the rest of a placeholder it cut (ledger_inbox.poison): fail closed.
+//
+// Single writer, the tcp_sendmsg kprobe (a TLS library serializes the writes
+// of a connection). It inserts the write's slot under the next seq
+// (BPF_NOEXIST), then stores the connection's inbox whole (copied into its
+// per-CPU scratch, next_seq advanced) with bpf_map_update_elem. No atomics:
+// arm64's JIT has none but add before Linux 6.0, and a kprobe cannot use a
+// map with a bpf_spin_lock. tc only reads the inbox; it deletes from the
+// pool what it adopted, and keeps its place in its own state
+// (ledger_conn.adopted_seq). The lifecycle sweep deletes slots past their
+// TTL that tc never adopted (a closed socket's, an evicted inbox's).
+//
+// A copy tc makes can tear: a hash element deleted (or replaced, for the
+// inbox) is reused at once, not after an RCU grace period, so another update
+// can rewrite it while tc copies it. Both carry a checksum, the slot's keyed
+// by its pool key (a slot recycled for another connection, whole, does not
+// pass for this one's); tc ignores a copy whose checksum does not match and
+// reads it again on the next segment. notes/ledger-design.md §1.2 has the
+// protocol and why it holds under concurrency.
 // ============================================================================
 
 // A connection as both sides see it: struct tc_dest_key plus the
@@ -77,7 +96,9 @@ struct ledger_key {
 };
 _Static_assert(sizeof(struct ledger_key) == 32, "ledger_key layout");
 
-#define LEDGER_INBOX_SLOTS 4 // writes published but not yet adopted by tc
+// Memory-BIO writes an inbox remembers, so that a write is published once on
+// a connection (ledger_inbox.membio_recent).
+#define LEDGER_MEMBIO_RECENT 4
 
 // ledger_slot.flags
 #define LEDGER_SLOT_MEMBIO 0x1 // memory-BIO write (Node, Bun): write_seq is only a
@@ -110,16 +131,39 @@ struct ledger_slot {
 };
 _Static_assert(sizeof(struct ledger_slot) == 160, "ledger_slot layout");
 
+// The rest of a placeholder whose write was not published (the pool was
+// full): a later write of the connection that continues it is not published
+// with it either, so that the peer gets the placeholder's rest as written,
+// not a mix of real and placeholder bytes past the refusal.
+struct ledger_poison {
+  struct secret_key key; // the placeholder's store entry
+  __u32 gen;             // 0: none
+  __u32 delta_off;       // where its continuation would start, in the entry's delta
+};
+
 struct ledger_inbox {
-  __u64 epoch;     // random when the entry is created (bpf_get_prandom_u32): tc
-                   // restarts adopted_seq when it changes (LRU eviction, new socket)
-  __u64 next_seq;  // seq of the next slot published; slot[seq % LEDGER_INBOX_SLOTS] holds seq
+  __u64 epoch;     // random when the entry is created (bpf_get_prandom_u32() | 1): tc
+                   // restarts adopted_seq when it changes (LRU eviction, new socket),
+                   // and the pool keys hold it (an older epoch's slots are never read)
+  __u64 next_seq;  // seq of the next write published: ledger_pending holds 1 .. next_seq - 1
+                   // but those tc adopted
   __u64 cookie;    // the socket's cookie (sk->__sk_common.skc_cookie), 0 when not set:
                    // a different socket behind the same ledger_key resets the entry
-  struct ledger_slot slot[LEDGER_INBOX_SLOTS];
+  __u64 membio_recent[LEDGER_MEMBIO_RECENT]; // the last memory-BIO writes published
+                                             // (ledger_slot.membio_id), 0: none
+  struct ledger_poison poison;
+  __u64 csum;      // ledger_inbox_csum of everything above
 };
-_Static_assert(sizeof(struct ledger_inbox) == 24 + 160 * LEDGER_INBOX_SLOTS,
-               "ledger_inbox layout");
+_Static_assert(sizeof(struct ledger_inbox) == 80, "ledger_inbox layout");
+
+// A pending write's place in the pool: its connection, the inbox epoch and
+// the seq it was published under.
+struct ledger_pending_key {
+  struct ledger_key conn;
+  __u64 epoch;
+  __u64 seq;
+};
+_Static_assert(sizeof(struct ledger_pending_key) == 48, "ledger_pending_key layout");
 
 #define LEDGER_SLOT_WORDS ((sizeof(struct ledger_slot) - sizeof(__u64)) / 8)
 
@@ -127,18 +171,39 @@ _Static_assert(sizeof(struct ledger_inbox) == 24 + 160 * LEDGER_INBOX_SLOTS,
 // the slot's fields as words.
 typedef __u64 __attribute__((__may_alias__)) ledger_word;
 
-// ledger_slot_csum: FNV-1a over the slot's 8-byte words but csum. Not a MAC:
-// it only has to tell a torn copy (two slots' bytes mixed) from a whole one.
-// Constant bound, no branch. The words are loaded in place (the slot is
+// ledger_fnv: FNV-1a over n 8-byte words, from h. Not a MAC: the checksums
+// only have to tell a torn copy (two values' bytes mixed) from a whole one.
+// Constant bound, no branch. The words are loaded in place (the structs are
 // 8-byte aligned): copied out with __builtin_memcpy, clang unrolls the loop
 // and gives every copy a stack slot, past the BPF stack limit.
-HELPER_INLINE __u64 ledger_slot_csum(const struct ledger_slot *s) {
-  const ledger_word *w = (const ledger_word *)s;
-  __u64 h = 0xcbf29ce484222325ULL;
-  for (__u32 i = 0; i < LEDGER_SLOT_WORDS; i++)
+#define LEDGER_FNV_OFFSET 0xcbf29ce484222325ULL
+HELPER_INLINE __u64 ledger_fnv(__u64 h, const void *p, __u32 n) {
+  const ledger_word *w = (const ledger_word *)p;
+  for (__u32 i = 0; i < n; i++)
     h = (h ^ w[i]) * 0x100000001b3ULL;
   return h;
 }
+
+// ledger_slot_csum: FNV-1a over the slot's 8-byte words but csum.
+HELPER_INLINE __u64 ledger_slot_csum(const struct ledger_slot *s) {
+  return ledger_fnv(LEDGER_FNV_OFFSET, s, LEDGER_SLOT_WORDS);
+}
+
+// ledger_pending_csum: a pool slot's checksum, over its key, then its words
+// but csum. Keyed: a slot tc copies while its element is reused for another
+// connection's write is torn, or that write whole, which the key tells apart.
+HELPER_INLINE __u64 ledger_pending_csum(const struct ledger_slot *s,
+                                        const struct ledger_pending_key *k) {
+  return ledger_fnv(ledger_fnv(LEDGER_FNV_OFFSET, k, sizeof(*k) / 8), s,
+                    LEDGER_SLOT_WORDS);
+}
+
+// ledger_inbox_csum: FNV-1a over the inbox's 8-byte words but csum.
+HELPER_INLINE __u64 ledger_inbox_csum(const struct ledger_inbox *in) {
+  return ledger_fnv(LEDGER_FNV_OFFSET, in, (sizeof(*in) - sizeof(__u64)) / 8);
+}
+_Static_assert(_Alignof(struct ledger_inbox) == 8, "ledger_inbox is read as words");
+_Static_assert(_Alignof(struct ledger_pending_key) == 8, "ledger_pending_key is read as words");
 _Static_assert(_Alignof(struct ledger_slot) == 8, "ledger_slot is read as words");
 
 // ============================================================================
@@ -263,6 +328,8 @@ struct ledger_conn {
                            // LEDGER_OWNER_STALE_NS is taken over (a failed tail call)
   __u64 inbox_epoch;       // ledger_inbox.epoch adopted_seq counts in
   __u64 adopted_seq;       // last slot seq adopted
+  __u64 miss_since;        // a published slot not found in ledger_pending since then
+                           // (ledger_adopt); 0: none
   struct ledger_cursor cur;     // the record chain of writes[w_head]
   struct ledger_hdr_acc acc;    // the next header, as far as seen
   __u32 state;             // LEDGER_IDLE / _FOLLOWING / _LOST / _NEW
@@ -281,8 +348,8 @@ struct ledger_conn {
   struct ledger_write writes[LEDGER_MAX_WRITES];
 };
 _Static_assert(sizeof(struct ledger_write) == 168, "ledger_write layout");
-_Static_assert(sizeof(struct ledger_conn) == 112 + 168 * LEDGER_MAX_WRITES,
-               "ledger_conn layout (784 bytes)");
+_Static_assert(sizeof(struct ledger_conn) == 120 + 168 * LEDGER_MAX_WRITES,
+               "ledger_conn layout (792 bytes)");
 
 // A holder older than this is taken over (ledger_conn.owner, ledger_chain):
 // only a chain that ended without releasing (the GHASH stage's tail call
@@ -292,6 +359,12 @@ _Static_assert(sizeof(struct ledger_conn) == 112 + 168 * LEDGER_MAX_WRITES,
 // taking it over then would let two chains change one ledger.
 #define LEDGER_OWNER_STALE_NS 1000000000ULL // 1 s: a tc chain takes microseconds
 #define LEDGER_STALL_NS 1000000000ULL     // 1 s waiting for a header: LEDGER_LOST
+// A published slot tc does not find in ledger_pending is not visible yet (a
+// segment of an earlier write, on a CPU that read the inbox ahead of the
+// pool), or was swept, far past its TTL. The first is over in nanoseconds:
+// tc looks again on the next segment, and gives the slot up (ledger_slot_lost)
+// when it is still missing this long after it first was.
+#define LEDGER_MISS_NS 10000000ULL        // 10 ms
 #define LEDGER_MAX_HDRS_PER_SKB 32768     // headers followed per skb (bpf_loop bound):
                                           // 512 KiB BIG TCP skb / 22-byte records
 #define LEDGER_MAX_DECISIONS_PER_SKB 12   // 2 tail calls each, under the limit of 33

@@ -24,6 +24,12 @@ const ledgerIdleSweep = 60_000_000_000
 // expiry, so no BPF program can still hold a pointer to it by then.
 const ledgerRecSweepGrace = 10_000_000_000
 
+// ledgerPendingSweepAge is LEDGER_SLOT_TTL_NS plus ledgerRecSweepGrace: a
+// ledger_pending slot that old was published by a write tc never adopted
+// (its socket closed, or its inbox was evicted and started over), and tc
+// would refuse it as expired anyway.
+const ledgerPendingSweepAge = 10_000_000_000 + ledgerRecSweepGrace
+
 // sweepLedgerConns deletes the ledger_conns entries idle for longer than
 // ledgerIdleSweep at monotonic time now (bpf_ktime_get_ns's clock), and
 // returns how many it deleted. Each is looked up again right before its
@@ -90,6 +96,41 @@ func sweepLedgerRecs(recs *ebpf.Map, now uint64) (int, error) {
 	var errs []error
 	for i := range stale {
 		if err := recs.Delete(&stale[i]); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			errs = append(errs, err)
+			continue
+		}
+		n++
+	}
+	return n, errors.Join(errs...)
+}
+
+// sweepLedgerPending deletes the ledger_pending slots published more than
+// ledgerPendingSweepAge before monotonic time now, and returns how many it
+// deleted. tc may be copying one as it is deleted: the slot's checksum is
+// keyed by its place in the pool, so a copy of the element reused for
+// another write does not pass for it (bpf/ledger_types.h).
+func sweepLedgerPending(pending *ebpf.Map, now uint64) (int, error) {
+	if pending == nil {
+		return 0, nil
+	}
+	var (
+		key   tlsuprobeLedgerPendingKey
+		val   tlsuprobeLedgerSlot
+		stale []tlsuprobeLedgerPendingKey
+	)
+	it := pending.Iterate()
+	for it.Next(&key, &val) {
+		if now > val.CreatedAt && now-val.CreatedAt > ledgerPendingSweepAge {
+			stale = append(stale, key)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return 0, fmt.Errorf("iterating ledger_pending: %w", err)
+	}
+	n := 0
+	var errs []error
+	for i := range stale {
+		if err := pending.Delete(&stale[i]); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			errs = append(errs, err)
 			continue
 		}

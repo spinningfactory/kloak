@@ -37,8 +37,7 @@ _Static_assert(TC_PROG_GHASH_STAGE < TC_PROG_ARRAY_LEN &&
                "tc_prog_array holds the ledger's slots");
 _Static_assert((1u << (LEDGER_REC_SEARCH_STEPS - 1)) >= LEDGER_MAX_RECS_PER_CONN,
                "the binary search covers a whole window");
-_Static_assert((LEDGER_INBOX_SLOTS & (LEDGER_INBOX_SLOTS - 1)) == 0 &&
-                   (LEDGER_MAX_WRITES & (LEDGER_MAX_WRITES - 1)) == 0 &&
+_Static_assert((LEDGER_MAX_WRITES & (LEDGER_MAX_WRITES - 1)) == 0 &&
                    (XOR_MAX_REFS & (XOR_MAX_REFS - 1)) == 0,
                "the ledger's rings are indexed with masks");
 
@@ -50,8 +49,8 @@ _Static_assert((LEDGER_INBOX_SLOTS & (LEDGER_INBOX_SLOTS - 1)) == 0 &&
 enum {
   LDG_ENTER = 0,       // tc_ledger ran for a segment
   LDG_ADOPTED,         // a published write adopted
-  LDG_SLOT_LOST,       // a published write overwritten before tc adopted it
-  LDG_SLOT_TORN,       // a slot's checksum did not match (copied while recycled): retried
+  LDG_SLOT_LOST,       // a published write tc could not read within LEDGER_MISS_NS (swept)
+  LDG_SLOT_TORN,       // an inbox or slot checksum did not match (copied while recycled): retried
   LDG_SLOT_EXPIRED,    // a slot older than LEDGER_SLOT_TTL_NS when adopted
   LDG_SLOT_BAD,        // a slot without references, or with too many
   LDG_WRITE_RETRY,     // a write anchored before what was already followed: a retry, dropped
@@ -113,8 +112,8 @@ static __always_inline void ldg_inc(__u32 idx) {
 // Maps
 // ============================================================================
 
-// Pending writes: ledger_inbox, published by the tcp_sendmsg kprobe
-// (tls_uprobe.c, ledger_publish).
+// Pending writes: ledger_inbox and ledger_pending, published by the
+// tcp_sendmsg kprobe (tls_uprobe.c, ledger_publish).
 
 // The ledger of each socket with writes to patch (ledger_types.h: why
 // sk_storage), created zeroed.
@@ -206,6 +205,8 @@ struct ledger_pkt {
   __u32 rec_new_taint;   // refs the pending record tainted, cleared if it is decided
   struct ledger_rec rec; // the record being decided
   struct ledger_slot slot; // a slot being adopted
+  struct ledger_inbox inbox; // the connection's inbox, as last read (ledger_inbox_read)
+  struct ledger_pending_key pk; // the slot being adopted's key
 };
 
 struct {
@@ -451,6 +452,106 @@ static __always_inline int ledger_start_write(struct ledger_conn *lc) {
 }
 
 // ============================================================================
+// Adopting published writes
+// ============================================================================
+
+// ledger_inbox_read copies the connection's inbox into p->inbox. Returns 1,
+// 0 when it has none (or another socket's: ignored), -1 when the copy is torn
+// (the element was recycled under it: read it again on the next segment).
+static __always_inline int ledger_inbox_read(struct ledger_pkt *p) {
+  struct ledger_inbox *in = bpf_map_lookup_elem(&ledger_inbox, &p->key);
+  if (!in)
+    return 0;
+  __builtin_memcpy(&p->inbox, in, sizeof(p->inbox));
+  if (ledger_inbox_csum(&p->inbox) != p->inbox.csum) {
+    ldg_inc(LDG_SLOT_TORN);
+    return -1;
+  }
+  // An inbox of another socket behind the same key is not this one's.
+  if (p->inbox.cookie && p->inbox.cookie != p->cookie)
+    return 0;
+  return 1;
+}
+
+// ledger_pending_writes reports whether the inbox p->inbox (read) counts
+// writes the ledger has not adopted.
+static __always_inline int ledger_pending_writes(const struct ledger_pkt *p,
+                                                 const struct ledger_conn *lc) {
+  if (lc->inbox_epoch != p->inbox.epoch)
+    return p->inbox.next_seq > 1;
+  return p->inbox.next_seq > lc->adopted_seq + 1;
+}
+
+// ledger_adopt moves the writes the kprobe published since the last
+// adoption from ledger_pending into the ledger, in order, as far as
+// LEDGER_MAX_WRITES (ledger-design.md §1.2, consumer protocol); p->inbox
+// is the connection's inbox, read.
+static __always_inline void ledger_adopt(struct ledger_pkt *p,
+                                         struct ledger_conn *lc) {
+  if (lc->inbox_epoch != p->inbox.epoch) {
+    // A new epoch (the inbox was evicted and created again): the older
+    // epoch's slots tc did not adopt are never read; the sweep deletes them.
+    lc->inbox_epoch = p->inbox.epoch;
+    lc->adopted_seq = 0;
+    lc->miss_since = 0;
+  }
+  for (__u32 k = 0; k < LEDGER_MAX_WRITES; k++) {
+    __u64 s = lc->adopted_seq + 1;
+    if (s >= p->inbox.next_seq)
+      break;
+    if (lc->w_count >= LEDGER_MAX_WRITES) {
+      ldg_inc(LDG_WRITES_FULL);
+      break;
+    }
+    p->pk.conn = p->key;
+    p->pk.epoch = p->inbox.epoch;
+    p->pk.seq = s;
+    struct ledger_slot *sl = bpf_map_lookup_elem(&ledger_pending, &p->pk);
+    int ok = 0;
+    if (sl) {
+      __builtin_memcpy(&p->slot, sl, sizeof(p->slot));
+      ok = p->slot.seq == s && ledger_pending_csum(&p->slot, &p->pk) == p->slot.csum;
+      if (!ok)
+        ldg_inc(LDG_SLOT_TORN);
+    }
+    if (!ok) {
+      // Counted by the inbox, not readable: not visible on this CPU yet,
+      // torn, or swept. Looked at again on the next segments, and given up
+      // after LEDGER_MISS_NS (its records then go out as written).
+      if (lc->miss_since == 0) {
+        lc->miss_since = p->now;
+        break;
+      }
+      if (p->now - lc->miss_since <= LEDGER_MISS_NS)
+        break;
+      ldg_inc(LDG_SLOT_LOST);
+      lc->miss_since = 0;
+      lc->adopted_seq = s;
+      continue;
+    }
+    // The slot is the ledger's now: out of the node's pool.
+    bpf_map_delete_elem(&ledger_pending, &p->pk);
+    lc->miss_since = 0;
+    lc->adopted_seq = s;
+    if (p->now - p->slot.created_at > LEDGER_SLOT_TTL_NS) {
+      ldg_inc(LDG_SLOT_EXPIRED);
+      continue;
+    }
+    if (p->slot.n_refs == 0 || p->slot.n_refs > XOR_MAX_REFS) {
+      ldg_inc(LDG_SLOT_BAD);
+      continue;
+    }
+    struct ledger_write *w =
+        &lc->writes[(lc->w_head + lc->w_count) & (LEDGER_MAX_WRITES - 1)];
+    __builtin_memcpy(&w->slot, &p->slot, sizeof(w->slot));
+    w->refused_refs = 0;
+    w->scanned = 0;
+    lc->w_count++;
+    ldg_inc(LDG_ADOPTED);
+  }
+}
+
+// ============================================================================
 // Following and deciding (bpf_loop over the headers a segment holds)
 // ============================================================================
 
@@ -548,8 +649,21 @@ static __always_inline int ledger_decide(struct ledger_pkt *p,
 static int ledger_follow_step(__u32 i, struct ledger_follow_ctx *c) {
   struct ledger_pkt *p = c->p;
   struct ledger_conn *lc = c->lc;
-  if (lc->state != LEDGER_FOLLOWING && !ledger_start_write(lc))
-    return 1;
+  if (lc->state != LEDGER_FOLLOWING) {
+    // Out of adopted writes: the segment (a GSO packet of many writes) may
+    // carry writes published since the segment's start.
+    if (lc->w_count == 0) {
+      int in = ledger_inbox_read(p);
+      if (in < 0) {
+        p->drop = 1;
+        return 1;
+      }
+      if (in)
+        ledger_adopt(p, lc);
+    }
+    if (!ledger_start_write(lc))
+      return 1;
+  }
   if (lc->state != LEDGER_FOLLOWING)
     return 0; // a retried write was dropped: try the next one
   struct ledger_write *w = ledger_cur_write(lc);
@@ -1016,6 +1130,7 @@ static __always_inline void ledger_reset(struct ledger_conn *lc,
                                          __u64 cookie) {
   lc->inbox_epoch = 0;
   lc->adopted_seq = 0;
+  lc->miss_since = 0;
   lc->cur.hdr_seq = p->pkt_seq;
   lc->cur.pt_done = 0;
   ledger_hdr_acc_reset(&lc->acc);
@@ -1031,53 +1146,6 @@ static __always_inline void ledger_reset(struct ledger_conn *lc,
   lc->id = ((__u64)bpf_get_prandom_u32() << 32 | bpf_get_prandom_u32()) | 1;
   lc->rec_first = 0;
   lc->rec_next = 0;
-}
-
-// ledger_adopt copies the writes the kprobe published since the last
-// adoption into the ledger (ledger-design.md §1.2, consumer protocol).
-static __always_inline void ledger_adopt(struct ledger_pkt *p,
-                                         struct ledger_conn *lc,
-                                         const struct ledger_inbox *in) {
-  if (lc->inbox_epoch != in->epoch) {
-    lc->inbox_epoch = in->epoch;
-    lc->adopted_seq = 0;
-  }
-  for (__u32 k = 0; k < LEDGER_INBOX_SLOTS; k++) {
-    __u64 s = lc->adopted_seq + 1;
-    if (s >= in->next_seq)
-      break;
-    if (lc->w_count >= LEDGER_MAX_WRITES) {
-      ldg_inc(LDG_WRITES_FULL);
-      break;
-    }
-    __builtin_memcpy(&p->slot, &in->slot[s & (LEDGER_INBOX_SLOTS - 1)],
-                     sizeof(p->slot));
-    if (p->slot.seq > s) { // overwritten by a later write
-      ldg_inc(LDG_SLOT_LOST);
-      lc->adopted_seq = s;
-      continue;
-    }
-    if (p->slot.seq != s || ledger_slot_csum(&p->slot) != p->slot.csum) {
-      ldg_inc(LDG_SLOT_TORN);
-      break; // copied while recycled: the next segment reads it again
-    }
-    lc->adopted_seq = s;
-    if (p->now - p->slot.created_at > LEDGER_SLOT_TTL_NS) {
-      ldg_inc(LDG_SLOT_EXPIRED);
-      continue;
-    }
-    if (p->slot.n_refs == 0 || p->slot.n_refs > XOR_MAX_REFS) {
-      ldg_inc(LDG_SLOT_BAD);
-      continue;
-    }
-    struct ledger_write *w =
-        &lc->writes[(lc->w_head + lc->w_count) & (LEDGER_MAX_WRITES - 1)];
-    __builtin_memcpy(&w->slot, &p->slot, sizeof(w->slot));
-    w->refused_refs = 0;
-    w->scanned = 0;
-    lc->w_count++;
-    ldg_inc(LDG_ADOPTED);
-  }
 }
 
 #define LEDGER_CONTINUE 1000
@@ -1120,13 +1188,12 @@ static __always_inline struct ledger_conn *ledger_create(struct __sk_buff *skb,
 // *out set, or the verdict.
 static __always_inline int ledger_begin(struct __sk_buff *skb, struct ledger_pkt *p,
                                         struct ledger_conn **out) {
-  struct ledger_inbox *in = bpf_map_lookup_elem(&ledger_inbox, &p->key);
-  // An inbox of another socket behind the same key is not this one's.
-  if (in && in->cookie && in->cookie != p->cookie)
-    in = NULL;
+  int in = ledger_inbox_read(p);
+  if (in < 0)
+    return TC_ACT_SHOT; // the segment may carry a write it counts: sent again
   struct ledger_conn *lc = ledger_get(skb, &p->key);
   if (!lc) {
-    if (!in || in->next_seq <= 1)
+    if (!in || p->inbox.next_seq <= 1)
       return TC_PASS;
     lc = ledger_create(skb, &p->key);
     if (!lc) {
@@ -1138,27 +1205,28 @@ static __always_inline int ledger_begin(struct __sk_buff *skb, struct ledger_pkt
   // started over only by a socket that published a write of its own (then
   // the key was reused); another one's segments leave it alone.
   if (ledger_storage_hash && lc->last_used && lc->cookie &&
-      lc->cookie != p->cookie && !(in && in->cookie == p->cookie))
+      lc->cookie != p->cookie && !(in && p->inbox.cookie == p->cookie))
     return TC_PASS;
   if (!ledger_own(lc, p->me, p->now)) {
     // Another CPU patches this connection now. A segment of a connection
     // with something to patch is held back: it may carry decided bytes,
-    // or a header the other CPU has not seen.
-    if (lc->w_count || ledger_has_recs(lc)) {
+    // a header the other CPU has not seen, or a write not adopted yet
+    // (read unlocked: at worst a segment more is held back).
+    if (lc->w_count || ledger_has_recs(lc) || (in && ledger_pending_writes(p, lc))) {
       ldg_inc(LDG_BUSY_DROP);
       return TC_ACT_SHOT;
     }
     return TC_PASS;
   }
   if (lc->last_used == 0) {
-    ledger_reset(lc, p, in ? in->cookie : 0);
+    ledger_reset(lc, p, in ? p->inbox.cookie : 0);
   } else if (ledger_storage_hash && lc->cookie && lc->cookie != p->cookie) {
     ldg_inc(LDG_COOKIE_RESET);
     ledger_reset(lc, p, p->cookie);
   }
   lc->last_used = p->now;
   if (in)
-    ledger_adopt(p, lc, in);
+    ledger_adopt(p, lc);
   *out = lc;
   return LEDGER_CONTINUE;
 }
