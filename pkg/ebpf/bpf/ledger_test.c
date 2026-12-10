@@ -1013,6 +1013,306 @@ static void test_xor_refs_prepend(void) {
   assert(ref_eq(&refs[0], &prev[0]));
 }
 
+// A memory-BIO connection's record count (membio_count_write): writes placed
+// by the ciphertext before them, the previous one committed by the records
+// the library sealed since; a retry neither placed nor counted twice; any
+// disagreement with the library's sequence ends the count for good; a TLS
+// 1.3 count that does not start at its epoch's first record is refused.
+static void test_membio_count(void) {
+  struct membio_count c;
+  const __u16 frag = 16384;
+  const __u8 o13 = 22, o12 = 29;
+
+  // TLS 1.3 (start 0): Bun's 16384 + 259 request, then a 100-byte one.
+  assert(membio_count_write(&c, 0, 0, 0, 1, 0, 16384, frag, o13) == 0);
+  assert(c.open_len == 16384 && !c.flags && c.seq0 == 0 && c.n_lens == 1 && c.lens[0] == 16384);
+  assert(membio_count_write(&c, 1, 1, 0, 1, 0, 259, frag, o13) == 16406);
+  assert(membio_count_write(&c, 1, 2, 0, 1, 0, 100, frag, o13) == 16406 + 281);
+  assert(c.recs == 2 && c.ct == 16406 + 281);
+  assert(c.n_lens == 3 && c.lens[1] == 259 && c.lens[2] == 100);
+  // A 40000-byte write is 3 records: 16384, 16384, 7232.
+  assert(membio_count_write(&c, 1, 3, 0, 1, 0, 40000, frag, o13) == 16406 + 281 + 122);
+  assert(membio_count_write(&c, 1, 6, 0, 1, 0, 1, frag, o13) ==
+         16406 + 281 + 122 + 40000 + 3 * 22);
+  assert(membio_ct_of(40000, frag, 22) == 40066 && membio_recs_of(16384, frag) == 1 &&
+         membio_recs_of(16385, frag) == 2 && membio_recs_of(0, frag) == 0);
+  // Once the base is set, the writes' lengths are no longer kept.
+  c.flags |= MEMBIO_CNT_BASE;
+  assert(membio_count_write(&c, 1, 7, 0, 1, 0, 5, frag, o13) > 0 && c.n_lens == 5);
+
+  // TLS 1.2 (start 1: the Finished is the epoch's first record), from its
+  // start or later: its records carry their sequence numbers.
+  assert(membio_count_write(&c, 0, 1, 1, 0, 0, 5000, frag, o12) == 0);
+  assert(c.flags == MEMBIO_CNT_TLS12 && c.seq0 == 1);
+  assert(membio_count_write(&c, 1, 2, 1, 0, 0, 5000, frag, o12) == 5029);
+  assert(membio_count_write(&c, 0, 9, 1, 0, 0, 5000, frag, o12) == 0);
+  assert(c.flags == MEMBIO_CNT_TLS12 && c.seq0 == 9);
+  assert(membio_count_write(&c, 1, 10, 1, 0, 0, 7, frag, o12) == 5029);
+
+  // A TLS 1.3 count that begins late (the uprobe attached after the
+  // connection's first writes, or after a KeyUpdate) counts from there: the
+  // kprobe finds its first record by decrypting it.
+  assert(membio_count_write(&c, 0, 7, 0, 1, 0, 300, frag, o13) == 0);
+  assert(c.flags == 0 && c.seq0 == 7);
+  assert(membio_count_write(&c, 1, 8, 0, 1, 0, 300, frag, o13) == 322);
+
+  // More writes before the base than the count keeps: the base cannot be set.
+  assert(membio_count_write(&c, 0, 0, 0, 1, 0, 10, frag, o13) == 0);
+  for (int i = 1; i <= MEMBIO_BASE_WRITES; i++)
+    assert(membio_count_write(&c, 1, (__u64)i, 0, 1, 0, 10, frag, o13) == 32LL * i);
+  assert(c.n_lens == MEMBIO_BASE_WRITES + 1);
+
+  // A retry (the library holds the open write): not placed, not counted
+  // again; the write after it is placed after the retried one.
+  assert(membio_count_write(&c, 0, 0, 0, 1, 0, 20000, frag, o13) == 0);
+  assert(membio_count_write(&c, 1, 1, 0, 1, 1, 20000, frag, o13) == -1); // one record sealed
+  assert(membio_count_write(&c, 1, 2, 0, 1, 1, 20000, frag, o13) == -1); // both, unflushed
+  assert(!(c.flags & MEMBIO_CNT_BAD));
+  assert(membio_count_write(&c, 1, 2, 0, 1, 0, 10, frag, o13) == 20044);
+  // A retry with another length, or with no open write, ends the count.
+  assert(membio_count_write(&c, 1, 3, 0, 1, 1, 11, frag, o13) == -1 && (c.flags & MEMBIO_CNT_BAD));
+
+  // Disagreements end the count, and nothing is placed after them.
+  for (int k = 0; k < 6; k++) {
+    assert(membio_count_write(&c, 0, 0, 0, 1, 0, 300, frag, o13) == 0);
+    long long r = 0;
+    switch (k) {
+    case 0: r = membio_count_write(&c, 1, 2, 0, 1, 0, 300, frag, o13); break; // a KeyUpdate first
+    case 1: r = membio_count_write(&c, 1, 0, 0, 1, 0, 300, frag, o13); break; // the write sealed nothing
+    case 2: r = membio_count_write(&c, 1, 1, 0, 1, 0, 300, 4096, o13); break; // record size changed
+    case 3: r = membio_count_write(&c, 1, 1, 0, 1, 0, 300, frag, o12); break; // overhead changed
+    case 4:                                                                    // a new epoch (KeyUpdate)
+      assert(membio_count_write(&c, 1, 1, 0, 1, 0, 300, frag, o13) == 322);
+      r = membio_count_write(&c, 1, 0, 0, 1, 0, 300, frag, o13);
+      break;
+    case 5: r = membio_count_write(&c, 1, 1, 0, 1, 1, 300 + 1, frag, o13); break; // longer retry
+    }
+    assert(r == -1 && (c.flags & MEMBIO_CNT_BAD));
+    assert(membio_count_write(&c, 1, 1, 0, 1, 0, 300, frag, o13) == -1);
+  }
+  // A count that starts with a retry, before its epoch, or with no record
+  // size never places a write.
+  assert(membio_count_write(&c, 0, 0, 0, 1, 1, 300, frag, o13) == -1 && (c.flags & MEMBIO_CNT_BAD));
+  assert(membio_count_write(&c, 0, 0, 1, 0, 0, 300, frag, o12) == -1 && (c.flags & MEMBIO_CNT_BAD));
+  assert(membio_count_write(&c, 0, 0, 0, 1, 0, 300, 0, o13) == -1);
+}
+
+// membio_counted_recs: a count's first records, cut by frag.
+static void test_membio_counted_recs(void) {
+  struct membio_count c;
+  __u32 out[MEMBIO_BASE_RECS];
+  assert(membio_count_write(&c, 0, 0, 0, 1, 0, 40000, 16384, 22) == 0);
+  assert(membio_count_write(&c, 1, 3, 0, 1, 0, 259, 16384, 22) > 0);
+  assert(membio_counted_recs(&c, 4, out) == 0);
+  assert(out[0] == 16406 && out[1] == 16406 && out[2] == 7232 + 22 && out[3] == 281);
+  assert(membio_counted_recs(&c, 2, out) == 0 && out[1] == 16406);
+  assert(membio_counted_recs(&c, 5, out) == -1);                    // only 4 records
+  assert(membio_counted_recs(&c, MEMBIO_BASE_RECS + 1, out) == -1); // over the bound
+  c.n_lens = MEMBIO_BASE_WRITES + 1;
+  assert(membio_counted_recs(&c, 1, out) == -1); // the lengths were not all kept
+}
+
+// tls13 keystream: a TLS 1.3 record's first block decrypts to its plaintext
+// under AES_K(IV XOR seq || 2). GCM spec test case 3 (seq 0: the nonce is
+// the IV): K feffe992..., IV cafebabefacedbaddecaf888.
+static void test_membio_keystream(void) {
+  __u8 key[16], iv[12], p[16], c[16], rk[176], ks[16];
+  unhex("feffe9928665731c6d6a8f9467308308", key);
+  unhex("cafebabefacedbaddecaf888", iv);
+  unhex("d9313225f88406e5a55909c5aff5269a", p);
+  unhex("42831ec2217774244b7221b784d0d49c", c);
+  aes128_expand(key, rk);
+  tls13_gcm_ctr_block(iv, 0, ks);
+  assert(ks[15] == 2 && memcmp(ks, iv, 12) == 0);
+  assert(aes_encrypt_rounds(rk, 10, ks) == 1);
+  for (int i = 0; i < 16; i++)
+    assert((__u8)(ks[i] ^ c[i]) == p[i]);
+  assert(membio_ks_match(ks, c, p, 64) == 1);
+  c[3] ^= 1;
+  assert(membio_ks_match(ks, c, p, 64) == 0);
+  c[3] ^= 1;
+  // Another sequence number: another nonce, another keystream.
+  __u8 ks1[16];
+  tls13_gcm_ctr_block(iv, 1, ks1);
+  assert(ks1[11] == (iv[11] ^ 1) && ks1[10] == iv[10]);
+  tls13_gcm_ctr_block(iv, 0x0102030405060708ULL, ks1);
+  assert(ks1[4] == (iv[4] ^ 1) && ks1[11] == (iv[11] ^ 8) && ks1[3] == iv[3]);
+  assert(aes_encrypt_rounds(rk, 10, ks1) == 1);
+  assert(membio_ks_match(ks1, c, p, 64) == 0);
+  assert(aes_encrypt_rounds(rk, 12, ks1) == 0); // AES-192: not TLS's
+  // A record of 7 plaintext bytes: 7 bytes and the inner content type (23)
+  // are known, 8 in all; 6 bytes are too few to check.
+  __u8 short_ct[16];
+  for (int i = 0; i < 16; i++)
+    short_ct[i] = ks[i] ^ (i < 7 ? p[i] : (i == 7 ? 23 : 0x55));
+  assert(membio_ks_match(ks, short_ct, p, 7) == 1);
+  short_ct[7] ^= 1; // another content type
+  assert(membio_ks_match(ks, short_ct, p, 7) == 0);
+  assert(membio_ks_match(ks, short_ct, p, 6) == -1);
+}
+
+// A send's records for membio_layout_check: lengths (type 23 unless < 0:
+// -6 is a ChangeCipherSpec, other negatives a handshake record), each body
+// random but the ones set with rec_body.
+static void send_recs(struct membio_send_recs *sr, const int *lens, __u32 n) {
+  memset(sr, 0, sizeof(*sr));
+  __u32 off = 0;
+  for (__u32 i = 0; i < n; i++) {
+    sr->type[i] = lens[i] == -6 ? 20 : (lens[i] < 0 ? 22 : 23);
+    sr->len[i] = (__u32)(lens[i] < 0 ? -lens[i] : lens[i]);
+    sr->off[i] = off;
+    for (int j = 0; j < 16; j++)
+      sr->body[i][j] = (__u8)(rand() & 0xff);
+    off += sr->len[i];
+  }
+  sr->n = n;
+}
+
+// rec_is sets record i's first block to what the count's first record is:
+// head under ks (TLS 1.3).
+static void rec_is(struct membio_send_recs *sr, __u32 i, const __u8 ks[16], const __u8 head[16]) {
+  for (int j = 0; j < 16; j++)
+    sr->body[i][j] = ks[j] ^ head[j];
+}
+
+static void rec_nonce(struct membio_send_recs *sr, __u32 i, __u64 nonce) {
+  for (int j = 0; j < 8; j++)
+    sr->body[i][j] = (__u8)(nonce >> (56 - 8 * j));
+}
+
+// pick runs the kprobe's selection (membio_count_base's bpf_loop) on a send.
+static int pick(const struct membio_send_recs *sr, const __u32 *cl, __u32 sealed, int tls13,
+                __u64 seq0, const __u8 ks[16], const __u8 head[16], __u32 rec_pt) {
+  int fits = 0, ok = 0, shorts = 0, p = 0;
+  __u32 lim = membio_base_layouts(sr, sealed);
+  for (__u32 m = 1; m <= lim; m++) {
+    int r = membio_layout_check(sr, cl, m, tls13, seq0, ks, head, rec_pt);
+    if (r == MEMBIO_LAYOUT_NONE)
+      continue;
+    fits++;
+    if (r == MEMBIO_LAYOUT_SHORT)
+      shorts++;
+    if (r == MEMBIO_LAYOUT_OK) {
+      ok++;
+      p = (int)m;
+    }
+  }
+  return membio_base_decide(fits, ok, shorts, p);
+}
+
+// membio_layout_check / membio_base_decide: the one layout of a send whose
+// record taken as the count's first is it (TLS 1.3: decrypts to its first
+// write; TLS 1.2: its nonce), whatever came before it on the connection.
+static void test_membio_base_layouts(void) {
+  struct membio_send_recs sr;
+  __u32 cl[MEMBIO_BASE_RECS] = {0};
+  __u8 ks[16], head[16];
+  for (int j = 0; j < 16; j++) {
+    ks[j] = (__u8)(0xa0 + j);
+    head[j] = (__u8)("POST /v1/messages"[j]);
+  }
+  const int F = 58, KU = 27; // a Finished, a KeyUpdate
+
+  // Bun's first send: CCS + Finished + the first request's record.
+  cl[0] = 2329;
+  {
+    int l[] = {-6, F, 2329};
+    send_recs(&sr, l, 3);
+    rec_is(&sr, 2, ks, head);
+    assert(pick(&sr, cl, 1, 1, 0, ks, head, 2307) == 1);
+  }
+  // A count restarted after a KeyUpdate, or one that began late, the
+  // connection's older records in the same send, one of them of the first
+  // record's length: the record that decrypts is the count's.
+  {
+    int l[] = {2329, KU, 2329};
+    send_recs(&sr, l, 3);
+    rec_is(&sr, 2, ks, head);
+    assert(pick(&sr, cl, 1, 1, 0, ks, head, 2307) == 1);
+  }
+  // The send holds the older record only (the count's first sealed, not
+  // sent yet): it has the length but is not the count's first: refused.
+  {
+    int l[] = {2329};
+    send_recs(&sr, l, 1);
+    assert(pick(&sr, cl, 1, 1, 7, ks, head, 2307) == MEMBIO_BASE_MISMATCH);
+  }
+  // No record of the count's lengths: it comes later.
+  {
+    int l[] = {-6, F};
+    send_recs(&sr, l, 2);
+    assert(pick(&sr, cl, 1, 1, 0, ks, head, 2307) == MEMBIO_BASE_WAIT);
+  }
+  // An mTLS flight of several records, then 16384 + 259 (Bun's 8 KiB
+  // request).
+  cl[0] = 16406;
+  cl[1] = 281;
+  {
+    int l[] = {-6, 16406, 900, 16406, 281};
+    send_recs(&sr, l, 5);
+    rec_is(&sr, 3, ks, head);
+    assert(pick(&sr, cl, 2, 1, 0, ks, head, 16384) == 2);
+    // The same send one record short (the 281 sealed, not sent): the flight's
+    // last record has the count's second length but not the first's place.
+    int l2[] = {-6, 16406, 900, 16406};
+    send_recs(&sr, l2, 4);
+    rec_is(&sr, 3, ks, head);
+    assert(pick(&sr, cl, 2, 1, 0, ks, head, 16384) == 1);
+  }
+  // Records of a Finished's length: lengths alone fit two layouts, the
+  // keystream one.
+  cl[0] = F;
+  cl[1] = F;
+  {
+    int l[] = {-6, F, F, F};
+    send_recs(&sr, l, 4);
+    rec_is(&sr, 2, ks, head);
+    assert(pick(&sr, cl, 2, 1, 0, ks, head, 36) == 2);
+    // One record short: [F][r0] could be the count's first two by length;
+    // only the layout ending after r0 decrypts.
+    int l2[] = {-6, F, F};
+    send_recs(&sr, l2, 3);
+    rec_is(&sr, 2, ks, head);
+    assert(pick(&sr, cl, 2, 1, 0, ks, head, 36) == 1);
+    // Neither decrypts (a wrong candidate of the same length): refused.
+    send_recs(&sr, l2, 3);
+    assert(pick(&sr, cl, 2, 1, 0, ks, head, 36) == MEMBIO_BASE_MISMATCH);
+  }
+  // A first write too short to check: refused.
+  cl[0] = 27;
+  {
+    int l[] = {-6, F, 27};
+    send_recs(&sr, l, 3);
+    rec_is(&sr, 2, ks, head);
+    assert(pick(&sr, cl, 1, 1, 0, ks, head, 5) == MEMBIO_BASE_SHORT);
+  }
+  // Two layouts that both decrypt cannot happen with a real keystream (the
+  // same block twice); the decision still refuses it.
+  assert(membio_base_decide(2, 2, 0, 2) == MEMBIO_BASE_AMBIGUOUS);
+
+  // TLS 1.2: the explicit nonces place the records, from the Finished
+  // (sequence 0) on, or for a count that began later.
+  cl[0] = 16413;
+  cl[1] = 16413;
+  {
+    int l[] = {-6, -45, 16413, 16413};
+    send_recs(&sr, l, 4);
+    rec_nonce(&sr, 2, 1);
+    rec_nonce(&sr, 3, 2);
+    assert(pick(&sr, cl, 2, 0, 1, ks, head, 16384) == 2);
+    int l2[] = {16413, 16413, 16413};
+    send_recs(&sr, l2, 3);
+    rec_nonce(&sr, 0, 8);
+    rec_nonce(&sr, 1, 9);
+    rec_nonce(&sr, 2, 10);
+    assert(pick(&sr, cl, 2, 0, 9, ks, head, 16384) == 2);
+    // Nonces that are not the count's: none of its records here.
+    rec_nonce(&sr, 1, 100);
+    rec_nonce(&sr, 2, 101);
+    assert(pick(&sr, cl, 2, 0, 9, ks, head, 16384) == MEMBIO_BASE_WAIT);
+  }
+}
+
 static void test_rec_fits_write(void) {
   // Exhaustive over small writes, with a small minimum fragment.
   for (__u32 wl = 1; wl <= 40; wl++)
@@ -1899,6 +2199,10 @@ int main(void) {
   RUN_TEST(test_rec_fits_write);
   RUN_TEST(test_membio_rec_len);
   RUN_TEST(test_xor_refs_prepend);
+  RUN_TEST(test_membio_count);
+  RUN_TEST(test_membio_counted_recs);
+  RUN_TEST(test_membio_keystream);
+  RUN_TEST(test_membio_base_layouts);
   RUN_TEST(test_rec_window_search);
   RUN_TEST(test_pieces_go_records);
   RUN_TEST(test_pieces_full_records_and_other);

@@ -68,6 +68,23 @@ type BoringSSLOffsets struct {
 	// they fit one record.
 	S3ToClientRandom     uint32
 	SSLToMaxSendFragment uint32
+	// S3ToWriteSequence is SSL3_STATE.write_sequence (uint64_t), the records
+	// sealed in the current epoch, and S3ToUnreportedBytes /
+	// S3ToPendingWrite are unreported_bytes_written (size_t) and pending_write
+	// (Span: data, size), set while a write that returned
+	// SSL_ERROR_WANT_WRITE waits for its retry. They place a memory-BIO
+	// write in its connection's TLS stream exactly (membio_count_entry): 0 =
+	// unknown, and the build's memory-BIO writes are not rewritten.
+	S3ToWriteSequence   uint32
+	S3ToUnreportedBytes uint32
+	S3ToPendingWrite    uint32
+	// AEADToFixedNonce is SSLAEADContext.fixed_nonce_'s offset: in TLS 1.3
+	// the write IV, which with the AES key gives a record's keystream. The
+	// data plane decrypts the first block of the record it takes as a
+	// memory-BIO count's first (Bun) to check it is that record
+	// (membio_count_base): 0 = unknown, and the build's TLS 1.3 memory-BIO
+	// writes are not rewritten.
+	AEADToFixedNonce uint32
 }
 
 // AESKeyRoundsOff is the offset of AES_KEY.rounds past rd_key (rd_key is
@@ -91,7 +108,7 @@ var boringsslOffsetTable = map[string]BoringSSLOffsets{
 	//   SSLAEADContext.ctx_(8) + EVP_AEAD_CTX.state(8) + key(0) + gcm128_key.aes(272) = 288,
 	//   ssl_st.wbio = 32, SSL3_STATE.version = 208 (every tracked tag).
 	// The LP64 struct layout is architecture-independent (same on x86_64).
-	"default": {SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40, S3ToClientRandom: 48, SSLToMaxSendFragment: 16}, // verified against 0.20261105.0
+	"default": {SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40, S3ToClientRandom: 48, SSLToMaxSendFragment: 16, S3ToWriteSequence: 8, S3ToUnreportedBytes: 144, S3ToPendingWrite: 152, AEADToFixedNonce: 584}, // verified against 0.20261105.0
 }
 
 // boringSSLMarkers are .rodata strings that uniquely identify a BoringSSL

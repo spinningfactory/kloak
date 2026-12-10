@@ -362,8 +362,16 @@ enum {
   DBG_MEMBIO_OTHER_CONN,     // a send of the process on a socket whose ClientHello random is not the memory-BIO write's SSL's
   DBG_MEMBIO_NO_HELLO,       // a send on a socket whose ClientHello kloak did not see: a memory-BIO write is not bound to it
   DBG_MEMBIO_ANCHOR_SENT,    // a memory-BIO write's place in the TLS stream is before the send: not published
-  DBG_MEMBIO_UNBOUND,        // a memory-BIO write with no ClientHello random (offsets): published on any connection
   DBG_MEMBIO_JOINED,         // a memory-BIO write joined to its connection's previous one, which no send published yet
+  DBG_MEMBIO_COUNT_RETRY,    // a BoringSSL memory-BIO write retried after SSL_ERROR_WANT_WRITE: counted and staged once
+  DBG_MEMBIO_COUNT_BAD,      // a memory-BIO connection's record count disagreed with the library's: its writes refused
+  DBG_MEMBIO_BASE_MISMATCH,  // the send that places a counted connection is not what its count says (membio_count_base)
+  DBG_MEMBIO_UNPLACED,       // a memory-BIO write with no exact place in the stream: not published
+  DBG_MEMBIO_BASE_AMBIGUOUS, // the send that places a counted connection fits more than one place: refused
+  DBG_MEMBIO_NONCE_MISMATCH, // a TLS 1.2 memory-BIO write's record nonce is not its sequence number: refused
+  DBG_MEMBIO_BASE_NOKEY,     // a TLS 1.3 count's first record cannot be checked (no IV offset, key unreadable): refused
+  DBG_MEMBIO_BASE_KS_MISMATCH, // records of a TLS 1.3 count's lengths, none decrypting to its first write: refused
+  DBG_MEMBIO_BASE_SHORT,     // a TLS 1.3 count whose first write is too short to check its record: refused
   DBG_MAX,
 };
 
@@ -796,13 +804,16 @@ struct xor_pending_val {
   __u8  nonce_len;          // 0=TLS 1.3, 8=TLS 1.2, 0xFF=unknown
   __u8  published;          // 1: the kprobe published the write on a send (xor_pending_replaced)
   __u8  membio_bind;        // memory BIO: MEMBIO_BIND_* (membio_read_conn)
-  __u8  _pad;
+  __u8  membio_ovh;         // MEMBIO_BIND_COUNTED: a record's bytes besides its plaintext
   __u16 frag;               // memory BIO: the library's record size (ledger_slot.frag), 0 unknown
   __u64 sk_cookie;          // the socket's cookie when the uprobe resolved it (0: none yet)
   // Memory BIO (membio_read_conn): the SSL's ClientHello random, which binds
   // the write to its socket, and the bytes the SSL wrote to its BIO before
   // the write, which place it in the connection's TLS stream.
   __u64 bio_written;
+  // MEMBIO_BIND_COUNTED: the sequence number of the write's first record (in
+  // TLS 1.2, its explicit nonce).
+  __u64 membio_seq;
   __u8  client_random[TLS_RANDOM_LEN];
   // The write's verified placeholders, in write_off order, not overlapping:
   // what the tcp_sendmsg kprobe's pending-write slots carry to the tc ledger
@@ -898,6 +909,13 @@ struct uprobe_chain {
   __u8  _scan_pad[3];
   struct secret_key scan_key; // scan_cand's key
   __u32 _pad2;
+  // membio_count_entry: the write's place in its connection's TLS stream (a
+  // BoringSSL memory BIO's), when the connection's count placed it.
+  __u64 membio_pos;
+  __u64 membio_seq;     // the write's first record's sequence number (TLS 1.2: its explicit nonce)
+  __u8  membio_counted;
+  __u8  membio_ovh;     // the count's overhead (struct membio_count)
+  __u8  _pad3[6];
   // The xor_pending entry being built (bpf_xor_path), committed whole.
   struct xor_pending_val pending;
 };
@@ -1015,6 +1033,21 @@ struct tls_offsets {
   __u32 ossl_bio_to_num_write;
   __u32 bssl_s3_to_client_random;
   __u32 bssl_ssl_to_max_send_fragment;
+
+  // BoringSSL (Bun): what places a memory-BIO write in its connection's TLS
+  // stream (membio_count_entry). SSL3_STATE* + off → uint64_t
+  // write_sequence (records sealed in the epoch), size_t
+  // unreported_bytes_written and Span pending_write (data, size): either set
+  // while a write that returned SSL_ERROR_WANT_WRITE waits for its retry.
+  // 0 = unknown: the connection's memory-BIO writes are not rewritten.
+  __u32 bssl_s3_to_write_sequence;
+  __u32 bssl_s3_to_unreported;
+  __u32 bssl_s3_to_pending_write;
+  // SSLAEADContext* + off → fixed_nonce_ (TLS 1.3: the 12-byte write IV).
+  // The tcp_sendmsg kprobe decrypts the first block of the record it takes
+  // as a memory-BIO count's first with it (membio_count_base). 0 = unknown:
+  // TLS 1.3 memory-BIO writes are not rewritten.
+  __u32 bssl_aead_to_fixed_nonce;
 };
 
 #define TLS_LIB_OPENSSL 0
@@ -1122,9 +1155,14 @@ static __always_inline int ossl_enc_ctx_encrypts(__u64 enc_ctx,
 }
 
 // Per-CPU scratch for reading BoringSSL's AES round-key schedule off the BPF
-// stack (240 bytes would otherwise crowd the kprobe stack frame).
+// stack (240 bytes would otherwise crowd the kprobe stack frame), and the
+// write IV and AES block membio_keystream works on: it runs two calls deep
+// (kprobe → membio_count_base → it), where 6.1 / 6.6 count every frame of
+// the chain against the 512-byte stack.
 struct aes_scratch_buf {
   __u8 rd_key[BSSL_AES_RDKEY_BYTES];
+  __u8 iv[16];
+  __u8 blk[16];
 };
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -1725,8 +1763,29 @@ static __always_inline int tls_random_eq(const __u8 *a, const __u8 *b) {
 // connection.
 #define MEMBIO_BIND_RANDOM 0x1  // client_random: the write is for the socket of
                                 // the ClientHello that carried it
+#define MEMBIO_BIND_COUNTED 0x4 // bio_written is the write's place counted by
+                                // membio_count_entry (BoringSSL): the ciphertext
+                                // of its connection's records before it
 #define MEMBIO_BIND_WRITTEN 0x2 // bio_written: the write's records start that
                                 // many bytes into the TLS stream
+
+// tls_offsets_current returns the calling process's TLS offsets: its
+// binary's, else its cgroup's fallback (pushOffsetVal), or NULL when neither
+// is calibrated.
+static __always_inline struct tls_offsets *tls_offsets_current(void) {
+  struct tls_binary_key bk = {};
+  bk.cgroup_id = bpf_get_current_cgroup_id();
+  struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+  bk.exe_inode = BPF_CORE_READ(task, mm, exe_file, f_inode, i_ino);
+  struct tls_offsets *off = bpf_map_lookup_elem(&tls_offset_config, &bk);
+  if (!off || OFFSETS_UNCALIBRATED(off)) {
+    bk.exe_inode = 0;
+    off = bpf_map_lookup_elem(&tls_offset_config, &bk);
+  }
+  if (!off || OFFSETS_UNCALIBRATED(off))
+    return NULL;
+  return off;
+}
 
 // membio_read_conn reads, at a memory-BIO SSL_write's entry, what ties the
 // write to its connection, which the BIO (no socket) cannot: the SSL's
@@ -1737,16 +1796,8 @@ static __always_inline int tls_random_eq(const __u8 *a, const __u8 *b) {
 // the library's offsets lack stays unset (tls_offsets: 0).
 static __always_inline void membio_read_conn(__u64 ssl_ptr,
                                              struct xor_pending_val *pv) {
-  struct tls_binary_key bk = {};
-  bk.cgroup_id = bpf_get_current_cgroup_id();
-  struct task_struct *task = (struct task_struct *)bpf_get_current_task();
-  bk.exe_inode = BPF_CORE_READ(task, mm, exe_file, f_inode, i_ino);
-  struct tls_offsets *off = bpf_map_lookup_elem(&tls_offset_config, &bk);
-  if (!off || OFFSETS_UNCALIBRATED(off)) {
-    bk.exe_inode = 0;
-    off = bpf_map_lookup_elem(&tls_offset_config, &bk);
-  }
-  if (!off || OFFSETS_UNCALIBRATED(off) || !ssl_ptr)
+  struct tls_offsets *off = tls_offsets_current();
+  if (!off || !ssl_ptr)
     return;
   __u64 base = ssl_ptr;
   __u32 cr_off = off->ossl_ssl_to_client_random;
@@ -1771,6 +1822,143 @@ static __always_inline void membio_read_conn(__u64 ssl_ptr,
   if (cr_off && base &&
       bpf_probe_read_user(pv->client_random, TLS_RANDOM_LEN, (void *)(base + cr_off)) == 0)
     pv->membio_bind |= MEMBIO_BIND_RANDOM;
+}
+
+// A memory-BIO connection's record count (struct membio_count, ledger.h),
+// keyed by its ClientHello random, which the tcp_sendmsg kprobe finds for a
+// socket in sni_state. Written by the SSL_write uprobe (membio_count_entry)
+// and, for its base, by the kprobe; both run on the connection's event-loop
+// thread. An LRU: a count evicted mid-connection is not restarted (its next
+// write's sequence is not the epoch's start), and its writes are refused.
+struct tls_random_key {
+  __u8 r[TLS_RANDOM_LEN];
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 16384);
+  __type(key, struct tls_random_key);
+  __type(value, struct membio_count);
+} membio_counts SEC(".maps");
+
+// A new count is built here (it is too large for the uprobe's stack).
+// The uprobe's own: tc, which can interrupt it, never uses it.
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct membio_count);
+} membio_count_scratch SEC(".maps");
+
+// membio_count_entry counts, at its entry, an SSL_write of a BoringSSL
+// memory BIO (Bun) in its connection's record count, and places it there
+// when it can (ch->membio_counted, membio_pos): every write runs it, those
+// with no placeholder too, so the writes after them are placed exactly.
+// Libraries other than BoringSSL, and builds whose offsets lack the
+// sequence, place nothing: their memory-BIO writes are not rewritten (an
+// OpenSSL one is placed by its BIO's byte count, membio_read_conn).
+//
+// The epoch's start: TLS 1.3's application keys start at sequence 0; TLS 1.2's
+// first record under the new keys is the Finished, so its application data
+// starts at 1. A write before the version is negotiated (one that drives
+// the handshake) places nothing, and the count, if it starts later, is not
+// the library's: refused.
+//
+// TODO(kloak#383): a Bun server's connections (memory BIO too) get counts
+// that only a client's sends use; on a busy server they can evict a
+// client's count from membio_counts, whose writes are then refused. Skip
+// server-side SSLs (SSL.server's offset) once the tooling discovers it.
+//
+// Deliberately __noinline: its own stack frame, away from the entry uprobe's.
+static __attribute__((noinline)) void membio_count_entry(struct uprobe_chain *ch) {
+  ch->membio_counted = 0;
+  if (!ch->memory_bio || !ch->ssl_ptr)
+    return;
+  __u64 ssl = ch->ssl_ptr, buf = ch->user_data_ptr;
+  __u32 len = ch->total_data_len;
+  struct tls_offsets *off = tls_offsets_current();
+  if (!off || off->tls_lib != TLS_LIB_BORINGSSL || !off->bssl_ssl_to_s3 ||
+      !off->bssl_s3_to_version || !off->bssl_s3_to_client_random ||
+      !off->bssl_ssl_to_max_send_fragment || !off->bssl_s3_to_write_sequence ||
+      !off->bssl_s3_to_unreported || !off->bssl_s3_to_pending_write)
+    return;
+  __u32 o_ver = off->bssl_s3_to_version, o_cr = off->bssl_s3_to_client_random;
+  __u32 o_frag = off->bssl_ssl_to_max_send_fragment;
+  __u32 o_seq = off->bssl_s3_to_write_sequence;
+  __u32 o_unrep = off->bssl_s3_to_unreported, o_pend = off->bssl_s3_to_pending_write;
+  __u64 s3 = 0;
+  if (bpf_probe_read_user(&s3, sizeof(s3), (void *)(ssl + off->bssl_ssl_to_s3)) < 0 || !s3)
+    return;
+  __u16 ver = 0, frag = 0;
+  __u64 start, seq = 0, unrep = 0, pend = 0;
+  __u8 overhead;
+  if (bpf_probe_read_user(&ver, sizeof(ver), (void *)(s3 + o_ver)) < 0)
+    return;
+  int tls13 = ver == TLS_VERSION_1_3;
+  if (tls13) {
+    start = 0;
+    overhead = TLS_RECORD_HDR_LEN + 1 + 16; // inner content type, tag
+  } else if (ver == TLS_VERSION_1_2) {
+    start = 1;
+    overhead = TLS_RECORD_HDR_LEN + 8 + 16; // explicit nonce, tag (AES-GCM)
+  } else {
+    return;
+  }
+  struct tls_random_key k;
+  if (bpf_probe_read_user(&frag, sizeof(frag), (void *)(ssl + o_frag)) < 0 ||
+      bpf_probe_read_user(&seq, sizeof(seq), (void *)(s3 + o_seq)) < 0 ||
+      bpf_probe_read_user(&unrep, sizeof(unrep), (void *)(s3 + o_unrep)) < 0 ||
+      bpf_probe_read_user(&pend, sizeof(pend), (void *)(s3 + o_pend + 8)) < 0 ||
+      bpf_probe_read_user(k.r, sizeof(k.r), (void *)(s3 + o_cr)) < 0)
+    return;
+  int retry = unrep != 0 || pend != 0;
+  if (retry)
+    dbg_inc(DBG_MEMBIO_COUNT_RETRY);
+
+  long long pos;
+  __u8 flags;
+  struct membio_count *e = bpf_map_lookup_elem(&membio_counts, &k);
+  if (e) {
+    __u8 was = e->flags;
+    pos = membio_count_write(e, 1, seq, start, tls13, retry, len, frag, overhead);
+    flags = e->flags;
+    if (!(was & MEMBIO_CNT_BAD) && (flags & MEMBIO_CNT_BAD))
+      dbg_inc(DBG_MEMBIO_COUNT_BAD);
+  } else {
+    // In the scratch, not on the stack: the count keeps its writes' lengths.
+    __u32 zero = 0;
+    struct membio_count *c = bpf_map_lookup_elem(&membio_count_scratch, &zero);
+    if (!c)
+      return;
+    pos = membio_count_write(c, 0, seq, start, tls13, retry, len, frag, overhead);
+    c->seq_addr = s3 + o_seq;
+    // What the kprobe checks the count's first record on the wire with
+    // (TLS 1.3, membio_count_base): the write key and IV, read through the
+    // SSL's aead_write_ctx when the record is sent, and this write's
+    // opening bytes. An offset that does not fit leaves them unknown: the
+    // count's base is then refused.
+    c->aead_addr = s3 + off->bssl_s3_to_aead;
+    if (off->bssl_aead_to_aeskey < 0x10000 && off->bssl_aead_to_fixed_nonce < 0x10000) {
+      c->aead_to_aeskey = (__u16)off->bssl_aead_to_aeskey;
+      c->aead_to_nonce = (__u16)off->bssl_aead_to_fixed_nonce;
+    }
+    __u32 hn = len < 16 ? len : 16;
+    if (hn > 0 && hn <= 16 && (!buf || bpf_probe_read_user(c->head, hn, (void *)buf) < 0))
+      c->aead_to_nonce = 0; // opening bytes unreadable: the base is refused
+    flags = c->flags;
+    bpf_map_update_elem(&membio_counts, &k, c, BPF_NOEXIST);
+    if (flags & MEMBIO_CNT_BAD)
+      dbg_inc(DBG_MEMBIO_COUNT_BAD);
+  }
+  ch = uprobe_chain_get(0);
+  if (!ch)
+    return;
+  if (pos < 0)
+    return;
+  ch->membio_pos = (__u64)pos;
+  ch->membio_seq = seq;
+  ch->membio_ovh = overhead;
+  ch->membio_counted = 1;
 }
 
 // Read the socket fd directly from the SSL struct's write BIO.
@@ -2521,29 +2709,33 @@ int bpf_h_extract(void *ctx) {
 // Returns 1 when joined.
 //
 // The joined write's records must still be the ones tc expects of one
-// write: records of frag bytes, the last the rest (ledger_membio_rec_len).
-// That holds when the first write's records are all full (its length a
-// multiple of frag), as with Bun's writes of max_send_fragment bytes. Other
-// writes are not joined (counted, xor_pending_replaced: the first goes out
-// as written), nor anchored ones (OpenSSL's: each write's place in the
-// stream is exact, but the kprobe publishes one write per send).
-// TODO(kloak#383): publish each anchored write of a send in its own slot,
-// and join framed writes of any length with their record boundaries.
+// write: records of frag bytes, the last the rest (ledger_membio_rec_len),
+// from the first write's place. That holds when the two are adjacent in
+// their connection's record count (no write between them) and the first
+// write's records are all full (its length a multiple of frag), as with
+// Bun's writes of max_send_fragment bytes. Other writes are not joined
+// (counted, xor_pending_replaced: the first goes out as written), nor
+// OpenSSL's (placed by the BIO's byte count, which the kprobe publishes one
+// write per send of).
+// TODO(kloak#383): publish each write of a send in its own slot (each is
+// placed exactly), and drop the join.
 static __always_inline int membio_join_pending(const struct xor_pending_val *old,
                                                struct xor_pending_val *cur) {
+  const __u8 want = MEMBIO_BIND_RANDOM | MEMBIO_BIND_COUNTED;
   if (!old->memory_bio || !cur->memory_bio || old->ssl_ptr != cur->ssl_ptr ||
-      old->chain_type != cur->chain_type || old->membio_bind != cur->membio_bind ||
-      (cur->membio_bind & MEMBIO_BIND_WRITTEN) || old->frag == 0 ||
-      old->frag != cur->frag || old->h_valid != cur->h_valid ||
-      old->nonce_len != cur->nonce_len || old->cipher_type != cur->cipher_type)
+      old->chain_type != cur->chain_type || old->membio_bind != want ||
+      cur->membio_bind != want || old->frag == 0 || old->frag != cur->frag ||
+      old->h_valid != cur->h_valid || old->nonce_len != cur->nonce_len ||
+      old->cipher_type != cur->cipher_type || old->membio_ovh != cur->membio_ovh)
     return 0;
   __u32 prev_len = old->plaintext_len;
   __u32 frag = old->frag;
   if (prev_len == 0 || prev_len % frag != 0 ||
       prev_len + cur->plaintext_len < prev_len)
     return 0;
-  if ((cur->membio_bind & MEMBIO_BIND_RANDOM) &&
-      !tls_random_eq(old->client_random, cur->client_random))
+  if (cur->bio_written != old->bio_written + membio_ct_of(prev_len, frag, old->membio_ovh))
+    return 0;
+  if (!tls_random_eq(old->client_random, cur->client_random))
     return 0;
   if (old->h_valid) {
     __u64 a[2], b[2];
@@ -2558,7 +2750,8 @@ static __always_inline int membio_join_pending(const struct xor_pending_val *old
     return 0;
   cur->ref_count = n;
   cur->plaintext_len += prev_len;
-  cur->created_at = old->created_at; // its oldest reference's lookup
+  cur->bio_written = old->bio_written; // the joined write's place
+  cur->created_at = old->created_at;   // its oldest reference's lookup
   return 1;
 }
 
@@ -2582,8 +2775,15 @@ int bpf_xor_path(void *ctx) {
     ch->pending.plaintext_len = ch->total_data_len;
     ch->pending.memory_bio = ch->memory_bio;
     ch->pending.created_at = ch->started_at;
-    if (ch->memory_bio && ch->chain_type != CHAIN_GO_TLS)
+    if (ch->memory_bio && ch->chain_type != CHAIN_GO_TLS) {
       membio_read_conn(ch->ssl_ptr, &ch->pending);
+      if (ch->membio_counted) {
+        ch->pending.bio_written = ch->membio_pos;
+        ch->pending.membio_seq = ch->membio_seq;
+        ch->pending.membio_ovh = ch->membio_ovh;
+        ch->pending.membio_bind |= MEMBIO_BIND_COUNTED;
+      }
+    }
 
     // For OpenSSL/BoringSSL, if h_extract just populated tls_conn_state
     // (libcrypto-hook path), carry H through xor_pending so the kprobe
@@ -3370,8 +3570,7 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
     sl->flags = LEDGER_SLOT_MEMBIO;
     if (st->anchored)
       sl->flags |= LEDGER_SLOT_ANCHORED;
-    else
-      sl->frag = st->frag;
+    sl->frag = st->frag; // BoringSSL's: the write's records are cut by it
   }
   __u32 n = st->ref_count;
   if (n > XOR_MAX_REFS)
@@ -3391,6 +3590,291 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
 }
 
 // -----------------------------------------------------------------------------
+// The tcp_sendmsg kprobe's own scratch for a send's records, a count's record
+// lengths and what its first record is checked with (membio_count_base): tc,
+// which can interrupt it, never uses it.
+struct membio_walk_buf {
+  struct membio_send_recs sr;
+  __u32 cl[MEMBIO_BASE_RECS];
+  struct tls_random_key key; // the connection's count (membio_counts), off the stack
+  __u8 ks[16];   // TLS 1.3: the keystream block of the count's first record
+  __u8 head[16]; // the count's first write's opening bytes
+  __u32 rec_pt;  // plaintext bytes of the count's first record
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct membio_walk_buf);
+} membio_walk SEC(".maps");
+
+// membio_walk_send reads the TLS records of a send of size bytes at user
+// address base into sr: each record's offset, length (header included),
+// content type and, for application data, the first 16 bytes after its
+// header. It returns 0 when the send is whole records, at most
+// MEMBIO_BASE_RECS, each with a TLS record header; -1 otherwise.
+//
+// Deliberately __noinline: its own stack frame, away from the kprobe's.
+static __attribute__((noinline)) int membio_walk_send(__u64 base, __u32 size,
+                                                      struct membio_send_recs *sr) {
+  if (!sr)
+    return -1;
+  sr->n = 0;
+  __u32 off = 0;
+  for (__u32 i = 0; i < MEMBIO_BASE_RECS; i++) {
+    if (off >= size)
+      break;
+    if (off + TLS_RECORD_HDR_LEN > size)
+      return -1;
+    __u8 h[TLS_RECORD_HDR_LEN] = {};
+    if (bpf_probe_read_user(h, sizeof(h), (void *)(base + off)) < 0)
+      return -1;
+    if (h[0] < 20 || h[0] > 23 || h[1] != 3)
+      return -1;
+    __u32 rl = TLS_RECORD_HDR_LEN + (((__u32)h[3] << 8) | h[4]);
+    sr->off[i] = off;
+    sr->len[i] = rl;
+    sr->type[i] = h[0];
+    __builtin_memset(sr->body[i], 0, 16);
+    if (h[0] == 23 && rl >= TLS_RECORD_HDR_LEN + 16 && off + TLS_RECORD_HDR_LEN + 16 <= size &&
+        bpf_probe_read_user(sr->body[i], 16, (void *)(base + off + TLS_RECORD_HDR_LEN)) < 0)
+      return -1;
+    off += rl;
+    sr->n = i + 1;
+  }
+  return off == size ? 0 : -1;
+}
+
+// membio_keystream computes the keystream block of a TLS 1.3 record of
+// sequence number seq under the SSL's current write key (BoringSSL: the
+// SSLAEADContext at *aead_loc, its AES_KEY at aeskey_off and fixed nonce, the
+// write IV, at nonce_off): AES_K(IV XOR seq || 2), the record's first
+// plaintext block XORed with its first ciphertext block. It returns 1, or 0
+// when the key cannot be read (or is not an AES one).
+//
+// Deliberately __noinline: the AES rounds and the round-key read need their
+// own stack frame (see bssl_recover_h).
+static __attribute__((noinline)) int membio_keystream(__u64 aead_loc, __u32 aeskey_off,
+                                                      __u32 nonce_off, __u64 seq, __u8 *out) {
+  if (!out)
+    return 0;
+  __u64 aead = 0;
+  if (bpf_probe_read_user(&aead, sizeof(aead), (void *)aead_loc) < 0 || !aead)
+    return 0;
+  __u32 zk = 0;
+  struct aes_scratch_buf *ab = bpf_map_lookup_elem(&aes_scratch, &zk);
+  if (!ab)
+    return 0;
+  __u32 rounds = 0;
+  if (bpf_probe_read_user(ab->rd_key, BSSL_AES_RDKEY_BYTES, (void *)(aead + aeskey_off)) < 0 ||
+      bpf_probe_read_user(&rounds, sizeof(rounds),
+                          (void *)(aead + aeskey_off + BSSL_AESKEY_ROUNDS_OFF)) < 0 ||
+      bpf_probe_read_user(ab->iv, 12, (void *)(aead + nonce_off)) < 0)
+    return 0;
+  tls13_gcm_ctr_block(ab->iv, seq, ab->blk);
+  if (!aes_encrypt_rounds(ab->rd_key, rounds, ab->blk))
+    return 0;
+  __builtin_memcpy(out, ab->blk, 16);
+  return 1;
+}
+
+// The layouts membio_count_base tries (bpf_loop: one verification of the
+// per-layout check); the send's records and the count's lengths are in
+// membio_walk, looked up again in the callback.
+struct membio_pick_ctx {
+  __u64 seq0;
+  int tls13;
+  int fits;   // layouts of the count's lengths (TLS 1.2: and nonces)
+  int ok;     // of them, the count's (TLS 1.3: decrypting to its first write)
+  int shorts; // TLS 1.3: of them, too short to check
+  int pick;   // the last that was the count's
+};
+
+static int membio_pick_step(__u32 i, void *ctx) {
+  struct membio_pick_ctx *pc = ctx;
+  __u32 zero = 0, m = i + 1;
+  struct membio_walk_buf *w = bpf_map_lookup_elem(&membio_walk, &zero);
+  if (!w)
+    return 1;
+  int r = membio_layout_check(&w->sr, w->cl, m, pc->tls13, pc->seq0, w->ks, w->head, w->rec_pt);
+  if (r == MEMBIO_LAYOUT_NONE)
+    return 0;
+  pc->fits++;
+  if (r == MEMBIO_LAYOUT_SHORT)
+    pc->shorts++;
+  if (r != MEMBIO_LAYOUT_OK)
+    return 0;
+  pc->ok++;
+  pc->pick = (int)m;
+  return 0;
+}
+
+// membio_count_refuse ends a count: its writes are refused from now on.
+static __always_inline void membio_count_refuse(const struct tls_random_key *k, __u32 dbg) {
+  struct membio_count *c = bpf_map_lookup_elem(&membio_counts, k);
+  if (c)
+    c->flags |= MEMBIO_CNT_BAD;
+  dbg_inc(dbg);
+}
+
+// membio_count_base gives a counted memory-BIO connection (membio_counts)
+// its place in the TLS stream: the sequence number of its first counted
+// record (base_seq), read from the first send that holds records of the
+// count. Run on every send, before the send's pending write is looked up:
+// the first write usually has no placeholder, and the writes after it are
+// placed from it.
+//
+// The library's write_sequence (read through the count) says how many of
+// the count's records are sealed; the send holds the first of them after
+// bytes the count does not know (the handshake's last flight sent with the
+// first write, or, for a count that began after the connection's first
+// writes or after a KeyUpdate, records of before it), and may stop short of
+// the last. Each layout (the send ends after the count's m-th record) whose
+// last m records have the count's lengths is a candidate, and the record it
+// takes as the count's first must be it: in TLS 1.2 every record's explicit
+// nonce is its sequence number; in TLS 1.3 the record's first block must
+// decrypt, under the write key and the nonce of the count's first sequence
+// number (membio_keystream), to the count's first write's opening bytes
+// (membio_ks_match: a false match is 2^-64 or less). One such layout sets
+// the base. Candidates of which none is the count's, or several, end the
+// count (refused, counted): no write is ever placed by a guess. A send with
+// no candidate holds none of the count's records: the count waits for the
+// next (MEMBIO_BASE_WAITS sends at most).
+//
+// Deliberately __noinline: its own stack frame, away from the kprobe's.
+static __attribute__((noinline)) void membio_count_base(void *sk, struct msghdr *msg,
+                                                        __u32 wseq, __u64 size) {
+  if (!sk || !msg || size == 0 || size > 0xffffffffULL)
+    return;
+  __u64 sk_key = (__u64)sk;
+  struct sni_state_val *ss = bpf_map_lookup_elem(&sni_state, &sk_key);
+  if (!ss || !ss->hello_seen || wseq == ss->hello_seq)
+    return; // no ClientHello seen, or the ClientHello's own send
+  // The send's records, the count's key and what its first record is
+  // checked with live in the kprobe's scratch, not on this frame.
+  __u32 zero = 0;
+  struct membio_walk_buf *w = bpf_map_lookup_elem(&membio_walk, &zero);
+  if (!w)
+    return;
+  struct tls_random_key *k = &w->key;
+  __builtin_memcpy(k->r, ss->client_random, TLS_RANDOM_LEN);
+  struct membio_count *c = bpf_map_lookup_elem(&membio_counts, k);
+  if (!c || (c->flags & (MEMBIO_CNT_BAD | MEMBIO_CNT_BASE)))
+    return;
+
+  __u64 now = 0, addr = c->seq_addr;
+  if (bpf_probe_read_user(&now, sizeof(now), (void *)addr) < 0) {
+    membio_count_refuse(k, DBG_MEMBIO_BASE_MISMATCH);
+    return;
+  }
+  c = bpf_map_lookup_elem(&membio_counts, k);
+  if (!c)
+    return;
+  if (now < c->seq0) {
+    membio_count_refuse(k, DBG_MEMBIO_BASE_MISMATCH);
+    return;
+  }
+  __u64 sealed = now - c->seq0;
+  if (sealed == 0)
+    return; // none of the count's records sealed: a send of before them
+  if (sealed > c->recs + membio_recs_of(c->open_len, c->frag)) {
+    // A record no counted write accounts for.
+    membio_count_refuse(k, DBG_MEMBIO_BASE_MISMATCH);
+    return;
+  }
+  int tls13 = !(c->flags & MEMBIO_CNT_TLS12);
+  __u64 seq0 = c->seq0;
+
+  __u64 base = 0, len = 0;
+  int walked = sendmsg_first_buf(msg, &base, &len) == 0 && len >= size &&
+               membio_walk_send(base, (__u32)size, &w->sr) == 0;
+  c = bpf_map_lookup_elem(&membio_counts, k);
+  if (!c)
+    return;
+  if (!walked) {
+    // Not whole records kloak can read: the count's first record is not
+    // found here; wait for a send that is.
+    if (++c->waits > MEMBIO_BASE_WAITS)
+      membio_count_refuse(k, DBG_MEMBIO_BASE_MISMATCH);
+    return;
+  }
+  __u32 ncl = w->sr.n;
+  if (sealed < ncl)
+    ncl = (__u32)sealed;
+  if (membio_counted_recs(c, ncl, w->cl) < 0) {
+    membio_count_refuse(k, DBG_MEMBIO_BASE_MISMATCH);
+    return;
+  }
+  if (tls13) {
+    __u32 frag = c->frag, first = c->lens[0];
+    __u64 aead_loc = c->aead_addr;
+    __u32 aeskey_off = c->aead_to_aeskey, nonce_off = c->aead_to_nonce;
+    __builtin_memcpy(w->head, c->head, sizeof(w->head));
+    w->rec_pt = first < frag ? first : frag;
+    if (!aeskey_off || !nonce_off ||
+        !membio_keystream(aead_loc, aeskey_off, nonce_off, seq0, w->ks)) {
+      membio_count_refuse(k, DBG_MEMBIO_BASE_NOKEY);
+      return;
+    }
+  }
+
+  struct membio_pick_ctx pc = {.seq0 = seq0, .tls13 = tls13, .fits = 0, .ok = 0, .shorts = 0, .pick = 0};
+  __u32 layouts = membio_base_layouts(&w->sr, sealed > MEMBIO_BASE_RECS ? MEMBIO_BASE_RECS : (__u32)sealed);
+  if (layouts > 0)
+    bpf_loop(layouts, membio_pick_step, &pc, 0);
+  int m = membio_base_decide(pc.fits, pc.ok, pc.shorts, pc.pick);
+  if (m == MEMBIO_BASE_WAIT) {
+    c = bpf_map_lookup_elem(&membio_counts, k);
+    if (c && ++c->waits > MEMBIO_BASE_WAITS)
+      membio_count_refuse(k, DBG_MEMBIO_BASE_MISMATCH);
+    return;
+  }
+  if (m < 0) {
+    __u32 why = m == MEMBIO_BASE_AMBIGUOUS ? DBG_MEMBIO_BASE_AMBIGUOUS
+                : m == MEMBIO_BASE_SHORT   ? DBG_MEMBIO_BASE_SHORT
+                                           : DBG_MEMBIO_BASE_KS_MISMATCH;
+    membio_count_refuse(k, why);
+    return;
+  }
+  w = bpf_map_lookup_elem(&membio_walk, &zero);
+  if (!w)
+    return;
+  __u64 idx = (__u64)w->sr.n - (__u32)m;
+  barrier_var(idx);
+  if (idx >= MEMBIO_BASE_RECS)
+    return;
+  __u32 off = w->sr.off[idx];
+  c = bpf_map_lookup_elem(&membio_counts, k);
+  if (!c)
+    return;
+  c->base_seq = wseq + off;
+  c->flags |= MEMBIO_CNT_BASE;
+}
+
+// membio_nonce_ok checks a TLS 1.2 memory-BIO write's first record, when
+// the send at sequence number wseq (size bytes) holds its header and
+// explicit nonce at anchor: the nonce must be the record's sequence number
+// (BoringSSL's), seq. It returns 1 when it is, or when the send does not
+// hold the record (it was placed by the count, whose base the nonces fixed).
+static __attribute__((noinline)) int membio_nonce_ok(struct msghdr *msg, __u32 wseq,
+                                                     __u64 size, __u32 anchor, __u64 seq) {
+  if (!msg)
+    return 0;
+  __u32 off = anchor - wseq;
+  if ((__u64)off + TLS_RECORD_HDR_LEN + 8 > size)
+    return 1;
+  __u64 base = 0, len = 0;
+  if (sendmsg_first_buf(msg, &base, &len) < 0 || (__u64)off + TLS_RECORD_HDR_LEN + 8 > len)
+    return 1;
+  __u8 h[TLS_RECORD_HDR_LEN + 8] = {};
+  if (bpf_probe_read_user(h, sizeof(h), (void *)(base + off)) < 0)
+    return 0;
+  __u64 nb = 0;
+  __builtin_memcpy(&nb, &h[TLS_RECORD_HDR_LEN], sizeof(nb));
+  return h[0] == 23 && __builtin_bswap64(nb) == seq;
+}
+
 // kprobe/tcp_sendmsg — publish a write's references to the tc ledger.
 //
 // SSL_write → encrypt → write()/send() → tcp_sendmsg (this kprobe) → kernel TCP
@@ -3403,6 +3887,89 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
 // cgroup_id)], where tc finds them by packet headers (ledger_publish).
 // -----------------------------------------------------------------------------
 
+// membio_place places a memory-BIO write in its socket's TLS stream (see
+// the comment at its call) and records the place in kprobe_stage: 1 placed,
+// 0 not published. Out of line, so its locals are not on the tcp_sendmsg
+// kprobe's frame (6.1 / 6.6 add every frame of a call chain against the
+// 512-byte stack).
+static __attribute__((noinline)) int membio_place(void *sk, struct msghdr *msg,
+                                                  struct xor_pending_key *pk,
+                                                  __u32 wseq, __u64 size) {
+  if (!sk || !pk)
+    return 0;
+  __u32 zero = 0;
+  struct xor_pending_val *pending = bpf_map_lookup_elem(&xor_pending, pk);
+  if (!pending)
+    return 0;
+  __u32 anchor = wseq;
+  __u16 frag = pending->frag;
+  __u8 bind = pending->membio_bind;
+  __u32 written = (__u32)pending->bio_written;
+  __u64 wseq_rec = pending->membio_seq;
+  if (!(bind & MEMBIO_BIND_RANDOM) ||
+      !(bind & (MEMBIO_BIND_WRITTEN | MEMBIO_BIND_COUNTED))) {
+    dbg_inc(DBG_MEMBIO_UNPLACED);
+    return 0;
+  }
+  {
+    __u64 sk_key = (__u64)sk;
+    struct sni_state_val *ss = bpf_map_lookup_elem(&sni_state, &sk_key);
+    if (!ss || !ss->hello_seen) {
+      dbg_inc(DBG_MEMBIO_NO_HELLO);
+      return 0;
+    }
+    pending = bpf_map_lookup_elem(&xor_pending, pk);
+    if (!pending)
+      return 0;
+    if (!tls_random_eq(ss->client_random, pending->client_random)) {
+      dbg_inc(DBG_MEMBIO_OTHER_CONN);
+      return 0;
+    }
+    if (bind & MEMBIO_BIND_COUNTED) {
+      // The count's place, if it still holds: a count that disagreed with
+      // the library's since the write was placed may have placed it wrong.
+      struct tls_random_key ck;
+      __builtin_memcpy(ck.r, ss->client_random, TLS_RANDOM_LEN);
+      struct membio_count *c = bpf_map_lookup_elem(&membio_counts, &ck);
+      if (!c || (c->flags & MEMBIO_CNT_BAD) || !(c->flags & MEMBIO_CNT_BASE)) {
+        dbg_inc(DBG_MEMBIO_UNPLACED);
+        return 0;
+      }
+      anchor = c->base_seq + written;
+      int tls12 = c->flags & MEMBIO_CNT_TLS12;
+      // The write's records come after the bytes queued before this send;
+      // a place before them is a stream kloak cannot map: not published.
+      if (ledger_seq_before(anchor, wseq)) {
+        dbg_inc(DBG_MEMBIO_ANCHOR_SENT);
+        return 0;
+      }
+      // TLS 1.2: the record at the place carries the sequence number the
+      // count gives it, or the count is not the library's.
+      if (tls12 && !membio_nonce_ok(msg, wseq, size, anchor, wseq_rec)) {
+        membio_count_refuse(&ck, DBG_MEMBIO_NONCE_MISMATCH);
+        return 0;
+      }
+    } else {
+      anchor = ss->hello_seq + written;
+    }
+    // The write's records come after the bytes queued before this send;
+    // a place before them is a stream kloak cannot map (the BIO is not
+    // the connection's alone, or not the one its ClientHello went
+    // through): not published.
+    if (ledger_seq_before(anchor, wseq)) {
+      dbg_inc(DBG_MEMBIO_ANCHOR_SENT);
+      return 0;
+    }
+  }
+  struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
+  if (!st)
+    return 0;
+  st->anchor = anchor;
+  st->anchored = 1;
+  st->frag = frag;
+  return 1;
+}
+
 SEC("kprobe/tcp_sendmsg")
 int bpf_kprobe_tcp_sendmsg(void *ctx) {
   __u64 pid_tgid = bpf_get_current_pid_tgid();
@@ -3410,17 +3977,26 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
 
   // tcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
   void *sk;
+  struct msghdr *msg = NULL;
   __u64 size = 0;
 #if defined(bpf_target_x86)
   bpf_probe_read_kernel(&sk, sizeof(void *), (char *)ctx + 112); // RDI
+  bpf_probe_read_kernel(&msg, sizeof(msg), (char *)ctx + 104);   // RSI
   bpf_probe_read_kernel(&size, sizeof(size), (char *)ctx + 96);  // RDX
 #elif defined(bpf_target_arm64)
   bpf_probe_read_kernel(&sk, sizeof(void *), (char *)ctx + 0);   // X0
+  bpf_probe_read_kernel(&msg, sizeof(msg), (char *)ctx + 8);     // X1
   bpf_probe_read_kernel(&size, sizeof(size), (char *)ctx + 16);  // X2
 #else
   return 0;
 #endif
   if (!sk) return 0;
+
+  {
+    __u32 seq0 = 0;
+    BPF_CORE_READ_INTO(&seq0, (struct tcp_sock *)sk, write_seq);
+    membio_count_base(sk, msg, seq0, size);
+  }
 
   // This socket's pending write, else one whose socket the uprobe did not
   // know (a memory BIO's: see xor_pending_key).
@@ -3509,61 +4085,31 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   __u8 is_membio = pending->memory_bio;
 
   // A memory-BIO write is for the socket whose first ClientHello carried its
-  // SSL's random: published there only, and when the SSL's BIO byte count is
-  // known, at its place in that socket's TLS stream, the ClientHello's
-  // sequence number plus the bytes the SSL wrote before it (membio_read_conn;
-  // tc then follows its records from there like a socket write's). The
-  // random is the TLS library's own name for the connection, so two
-  // connections of the process are never confused, whatever their writes'
-  // lengths. A write the library's offsets give no random for is published on
-  // every connection the process sends on, and found by its records' lengths
-  // (ledger_membio_done).
-  __u32 anchor = wseq;
-  __u8 anchored = 0;
-  __u16 frag = 0;
+  // SSL's random, and is published there only, at its exact place in that
+  // socket's TLS stream: OpenSSL's, the ClientHello's sequence number plus
+  // the bytes the SSL wrote to its BIO before it (membio_read_conn);
+  // BoringSSL's, the sequence number of its connection's first counted
+  // record plus the ciphertext counted before it (membio_count_entry,
+  // membio_count_base). tc then follows its records from there like a socket
+  // write's. The random is the TLS library's own name for the connection, so
+  // two connections of the process are never confused. A write with no exact
+  // place (no random, no count, a count that disagreed with the library's)
+  // is not published: its placeholders go out as written, never patched into
+  // another write's record of the same length.
   if (is_membio) {
-    __u8 bind = pending->membio_bind;
-    __u32 written = (__u32)pending->bio_written;
-    frag = pending->frag;
-    if (bind & MEMBIO_BIND_RANDOM) {
-      __u64 sk_key = (__u64)sk;
-      struct sni_state_val *ss = bpf_map_lookup_elem(&sni_state, &sk_key);
-      if (!ss || !ss->hello_seen) {
-        dbg_inc(DBG_MEMBIO_NO_HELLO);
-        return 0;
-      }
-      pending = bpf_map_lookup_elem(&xor_pending, &pk);
-      if (!pending)
-        return 0;
-      if (!tls_random_eq(ss->client_random, pending->client_random)) {
-        dbg_inc(DBG_MEMBIO_OTHER_CONN);
-        return 0;
-      }
-      if (bind & MEMBIO_BIND_WRITTEN) {
-        // The write's records come after the bytes queued before this send;
-        // a place before them is a stream kloak cannot map (the BIO is not
-        // the connection's alone, or not the one its ClientHello went
-        // through): not published.
-        anchor = ss->hello_seq + written;
-        if (ledger_seq_before(anchor, wseq)) {
-          dbg_inc(DBG_MEMBIO_ANCHOR_SENT);
-          return 0;
-        }
-        anchored = 1;
-      }
-    } else {
-      dbg_inc(DBG_MEMBIO_UNBOUND);
-    }
+    if (!membio_place(sk, msg, &pk, wseq, size))
+      return 0;
     pending = bpf_map_lookup_elem(&xor_pending, &pk);
     if (!pending)
       return 0;
     st = bpf_map_lookup_elem(&kprobe_stage, &zero);
     if (!st)
       return 0;
+  } else {
+    st->anchor = wseq;
+    st->anchored = 0;
+    st->frag = 0;
   }
-  st->anchor = anchor;
-  st->anchored = anchored;
-  st->frag = frag;
 
   // The inbox is not reset here: it is copied over in ledger_publish.
   st->plaintext_len = plaintext_len;
@@ -4035,6 +4581,14 @@ int bpf_uprobe_ssl_write(void *ctx) {
   // which a server's socket never sent.
   ch->memory_bio = bio_fd == 0 || bio_fd == BIO_NUM_MEM;
   ch->bio_fd = bio_fd;
+  ch->ssl_ptr = (__u64)ssl_ptr;
+
+  // Every memory-BIO write counts in its connection's record count, the
+  // writes with no placeholder too (membio_count_entry).
+  membio_count_entry(ch);
+  ch = uprobe_chain_get(0);
+  if (!ch)
+    return 0;
 
   // Pre-scan for kl:: prefix BEFORE conn_state check, so both
   // h_extract and xor_path have the match positions in the thread's chain.

@@ -1831,6 +1831,10 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 				BioToNum:                 bunOff.BoringSSL.BIOToNum,
 				BsslS3ToClientRandom:     bunOff.BoringSSL.S3ToClientRandom,
 				BsslSSLToMaxSendFragment: bunOff.BoringSSL.SSLToMaxSendFragment,
+				BsslS3ToWriteSequence:    bunOff.BoringSSL.S3ToWriteSequence,
+				BsslS3ToUnreported:       bunOff.BoringSSL.S3ToUnreportedBytes,
+				BsslS3ToPendingWrite:     bunOff.BoringSSL.S3ToPendingWrite,
+				BsslAEADToFixedNonce:     bunOff.BoringSSL.AEADToFixedNonce,
 			}
 			m.pushOffsetVal(&val, cgroupID, p.exeFile.ino)
 			m.log.Debugw("Pushed BoringSSL offsets for Bun process",
@@ -2090,6 +2094,10 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 				BioToNum:                 boff.BIOToNum,
 				BsslS3ToClientRandom:     boff.S3ToClientRandom,
 				BsslSSLToMaxSendFragment: boff.SSLToMaxSendFragment,
+				BsslS3ToWriteSequence:    boff.S3ToWriteSequence,
+				BsslS3ToUnreported:       boff.S3ToUnreportedBytes,
+				BsslS3ToPendingWrite:     boff.S3ToPendingWrite,
+				BsslAEADToFixedNonce:     boff.AEADToFixedNonce,
 			}
 			m.pushOffsetVal(&val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
@@ -2135,12 +2143,19 @@ type bpfTLSOffsets struct {
 	// (ossl_enc_ctx_encrypts; 0 fails closed).
 	OsslEncCtxToEncrypt uint32
 	// A memory-BIO write's connection and place in the TLS stream (see
-	// membio_read_conn): OpenSSL's s3.client_random and BIO.num_write,
-	// BoringSSL's SSL3_STATE.client_random and SSL.max_send_fragment.
+	// membio_read_conn, membio_count_entry): OpenSSL's s3.client_random and
+	// BIO.num_write; BoringSSL's SSL3_STATE.client_random, SSL.max_send_fragment
+	// and the SSL3_STATE fields its record count is checked against.
 	OsslSSLToClientRandom    uint32
 	OsslBIOToNumWrite        uint32
 	BsslS3ToClientRandom     uint32
 	BsslSSLToMaxSendFragment uint32
+	BsslS3ToWriteSequence    uint32
+	BsslS3ToUnreported       uint32
+	BsslS3ToPendingWrite     uint32
+	// BoringSSL SSLAEADContext.fixed_nonce_ (the TLS 1.3 write IV), which
+	// checks a memory-BIO count's first record (membio_count_base).
+	BsslAEADToFixedNonce uint32
 }
 
 // opensslNearestRowLogged holds the OpenSSL versions already reported as

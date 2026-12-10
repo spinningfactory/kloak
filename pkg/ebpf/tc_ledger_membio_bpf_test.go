@@ -3,11 +3,12 @@
 package ebpf
 
 // Memory-BIO writes cut into several TLS records (Node.js, Bun;
-// spinningfactory/kloak#383): the tc ledger finds a write the library encrypted
-// into a buffer the application sent later, by its records' lengths from a
-// candidate anchor (framed: the slot's frag), or follows it from its exact
-// place in the TLS stream (anchored), and decides each of its records all or
-// nothing, retransmissions included.
+// spinningfactory/kloak#383): the tc ledger follows a write the library
+// encrypted into a buffer the application sent later from its exact place in
+// the TLS stream (OpenSSL: its BIO's byte count; BoringSSL: its connection's
+// record count, with the slot's frag: each record exactly of the cut's
+// length), and decides each of its records all or nothing, retransmissions
+// included. A write with no exact place is never followed.
 
 import (
 	"bytes"
@@ -18,16 +19,13 @@ import (
 
 const ledgerSlotAnchored = 2 // LEDGER_SLOT_ANCHORED
 
-// membioSlot marks a published write as a memory-BIO one: framed by frag
-// from the candidate anchor at stream offset at, or anchored there.
-func membioSlot(s *ledgerStream, id uint64, at int, anchored bool, frag uint16) func(*tlsuprobeLedgerSlot) {
+// membioSlot marks a published write as a memory-BIO one anchored at stream
+// offset at: placed by its connection's record count when frag is set
+// (BoringSSL), by its BIO's byte count otherwise (OpenSSL).
+func membioSlot(s *ledgerStream, id uint64, at int, frag uint16) func(*tlsuprobeLedgerSlot) {
 	return func(sl *tlsuprobeLedgerSlot) {
-		sl.Flags = ledgerSlotMembio
-		if anchored {
-			sl.Flags |= ledgerSlotAnchored
-		} else {
-			sl.Frag = frag
-		}
+		sl.Flags = ledgerSlotMembio | ledgerSlotAnchored
+		sl.Frag = frag
 		sl.MembioId = id
 		sl.WriteSeq = s.base + uint32(at)
 	}
@@ -51,47 +49,48 @@ func membioRecs(n, frag int) []int {
 }
 
 // TestTCLedgerMemoryBIOMultiRecord: a memory-BIO write of two and of three or
-// more records, TLS 1.2 and 1.3, framed from a candidate anchor (records of
-// other writes before it, one of the write's last record's length among
-// them) and anchored (a KeyUpdate the library wrote first at the anchor):
-// patched whatever the segments' cuts, retransmissions of every record
-// (the second's in particular) re-patched as decided.
+// more records, TLS 1.2 and 1.3, placed by its connection's record count
+// (records of other writes before it, one of the write's last record's
+// length among them) and by its BIO's byte count (a KeyUpdate the library
+// wrote first at the anchor): patched whatever the segments' cuts,
+// retransmissions of every record (the second's in particular) re-patched
+// as decided.
 func TestTCLedgerMemoryBIOMultiRecord(t *testing.T) {
 	f := newLedgerFixture(t)
 	id := uint64(0x5151_0000_0000)
 	for _, v := range ledgerVersions {
 		for _, w := range []struct {
-			name     string
-			prefix   []int // before the anchor's first record (framed) / the KeyUpdate (anchored)
-			write    []int
-			frag     uint16
-			anchored bool
-			refs     [][3]int
+			name   string
+			prefix []int // before the write's first record (counted) / the KeyUpdate (BIO count)
+			write  []int
+			frag   uint16 // 0: placed by the BIO's byte count, at the KeyUpdate
+			refs   [][3]int
 		}{
-			// Node's 8 KiB JWT case: ~24.6 KB written at once, 16384 + the rest;
-			// a placeholder across the records' boundary.
-			{"framed-2", []int{700, 8216}, membioRecs(24600, 16384), 16384, false,
+			// Bun's 8 KiB JWT case: ~24.6 KB, 16384 + the rest, a placeholder
+			// across the records' boundary; other writes' records first.
+			{"counted-2", []int{700, 8216}, membioRecs(24600, 16384), 16384,
 				[][3]int{{40, 8200, 0}, {8300, 8000, 0}, {16380, 8200, 0}}},
-			{"framed-4", []int{50, 1000}, membioRecs(13000, 4096), 4096, false,
+			{"counted-4", []int{50, 1000}, membioRecs(13000, 4096), 4096,
 				[][3]int{{100, 40, 0}, {4000, 4500, 0}, {12900, 99, 0}}},
-			{"anchored-2", []int{300, foreignRec(5)}, membioRecs(20000, 16384), 0, true,
+			{"bio-count-2", []int{300, foreignRec(5)}, membioRecs(20000, 16384), 0,
 				[][3]int{{16000, 3000, 0}}},
-			{"anchored-3", []int{foreignRec(5)}, []int{16384, 16384, 600}, 0, true,
+			{"bio-count-3", []int{foreignRec(5)}, []int{16384, 16384, 600}, 0,
 				[][3]int{{10, 33000, 0}, {33300, 60, 0}}},
 		} {
 			t.Run(v.name+"/"+w.name, func(t *testing.T) {
 				rng := rand.New(rand.NewPCG(383, 31))
 				s := newLedgerStream(t, rng, v.tls12, 0xFFFFF000, w.prefix, w.write, []int{500}, w.refs)
-				// The candidate anchor is the stream's start (a send that holds
-				// other writes' records first); the exact one the KeyUpdate.
-				at := 0
-				if w.anchored {
+				// A counted write's place is its first record; the BIO's
+				// byte count's is the library's output at the write's start,
+				// the KeyUpdate.
+				at := s.writeOff
+				if w.frag == 0 {
 					at = s.recs[len(w.prefix)-1].off
 				}
 				for k := 0; k < 4; k++ {
 					id++
 					c := f.conn(t, s)
-					c.publish(t, membioSlot(s, id, at, w.anchored, w.frag))
+					c.publish(t, membioSlot(s, id, at, w.frag))
 					var cuts []int
 					if k == 0 { // MSS segments
 						for x := 1448; x < len(s.stream); x += 1448 {
@@ -119,12 +118,10 @@ func TestTCLedgerMemoryBIOMultiRecord(t *testing.T) {
 	}
 }
 
-// TestTCLedgerMemoryBIOSecondConnection: a memory-BIO write the kprobe could
-// not bind to its connection is published on every connection of the
-// process; another connection whose next records have the same lengths
-// (identical requests on two pooled connections) does not get it once the
-// first decided it, and a write decided nowhere yet goes to the first
-// connection whose records fit, never to two.
+// TestTCLedgerMemoryBIOSecondConnection: a memory-BIO write is decided on
+// one connection only. The kprobe publishes it on its own connection (its
+// ClientHello random), but a write published again on another (a socket
+// address reused) is not decided there once the first decided it.
 func TestTCLedgerMemoryBIOSecondConnection(t *testing.T) {
 	f := newLedgerFixture(t)
 	for _, v := range ledgerVersions {
@@ -132,7 +129,7 @@ func TestTCLedgerMemoryBIOSecondConnection(t *testing.T) {
 			rng := rand.New(rand.NewPCG(383, 32))
 			s := newLedgerStream(t, rng, v.tls12, 70000, []int{80}, membioRecs(20000, 16384), []int{40},
 				[][3]int{{16300, 200, 0}})
-			slot := membioSlot(s, 0x5252_0000_0001+uint64(ledgerVersionIndex(v.tls12)), 0, false, 16384)
+			slot := membioSlot(s, 0x5252_0000_0001+uint64(ledgerVersionIndex(v.tls12)), s.writeOff, 16384)
 			a, b := f.conn(t, s), f.conn(t, s)
 			a.publish(t, slot)
 			b.publish(t, slot)
@@ -156,11 +153,13 @@ func TestTCLedgerMemoryBIOSecondConnection(t *testing.T) {
 	}
 }
 
-// TestTCLedgerMemoryBIOFragMismatch: records that are not the cut the
-// library's record size gives fail closed and are counted: a later record of
-// another length ends the write (its records decided before it stay
-// patched, the rest go out as written: ledger_membio_misfit), and with no
-// first record of the expected length nothing is patched.
+// TestTCLedgerMemoryBIOFragMismatch: records at a counted write's place that
+// are not the cut its record count gives fail closed and are counted
+// (ledger_membio_misfit): a later record of another length ends the write
+// (its records decided before it stay patched, the rest go out as
+// written), and a first record not of the expected length, or another
+// write's record at the place (a count that was not the stream's), leaves
+// the whole write as written.
 func TestTCLedgerMemoryBIOFragMismatch(t *testing.T) {
 	f := newLedgerFixture(t)
 	for i, c := range []struct {
@@ -169,30 +168,80 @@ func TestTCLedgerMemoryBIOFragMismatch(t *testing.T) {
 		frag    uint16
 		refs    [][3]int
 		patched []bool // per record of the write
-		misfit  bool
+		early   bool   // placed at the record before it (another write's)
 	}{
 		{"short second record", []int{4096, 1000, 3000}, 4096, [][3]int{{100, 50, 0}, {7000, 60, 0}},
-			[]bool{true, false, false}, true},
+			[]bool{true, false, false}, false},
 		{"KeyUpdate between", []int{4096, foreignRec(5), 3000}, 4096, [][3]int{{100, 50, 0}, {5000, 60, 0}},
-			[]bool{true, false, false}, true},
+			[]bool{true, false, false}, false},
 		{"record size not the library's", []int{2048, 2048, 2048}, 4096, [][3]int{{100, 50, 0}},
 			[]bool{false, false, false}, false},
-		{"frag unknown, two records", []int{4096, 1000}, 0, [][3]int{{100, 50, 0}},
-			[]bool{false, false}, false},
+		{"another write's record at the place", []int{4096, 1000}, 4096, [][3]int{{100, 50, 0}},
+			[]bool{false, false}, true},
 	} {
 		for _, v := range ledgerVersions {
 			t.Run(fmt.Sprintf("%s/%s", c.name, v.name), func(t *testing.T) {
 				rng := rand.New(rand.NewPCG(383, 33))
 				s := newLedgerStream(t, rng, v.tls12, 9000, []int{200}, c.write, []int{100}, c.refs)
 				cn := f.conn(t, s)
-				cn.publish(t, membioSlot(s, 0x5353_0000_0000+uint64(i*2+ledgerVersionIndex(v.tls12)), 0, false, c.frag))
+				at := s.writeOff
+				if c.early {
+					at = s.recs[0].off
+				}
+				cn.publish(t, membioSlot(s, 0x5353_0000_0000+uint64(i*2+ledgerVersionIndex(v.tls12)), at, c.frag))
 				misfit := ledgerCounter(t, f.objs, "ledger_membio_misfit")
 				cn.sendAll(t, 1000)
-				if got := ledgerCounter(t, f.objs, "ledger_membio_misfit") - misfit; (got == 1) != c.misfit {
-					t.Errorf("ledger_membio_misfit +%d", got)
+				if got := ledgerCounter(t, f.objs, "ledger_membio_misfit") - misfit; got != 1 {
+					t.Errorf("ledger_membio_misfit +%d, want +1", got)
 				}
 				// recs: the prefix record, then the write's list.
 				cn.recordsAs(t, func(i int) bool { return i >= 1 && i <= len(c.patched) && c.patched[i-1] })
+			})
+		}
+	}
+}
+
+// TestTCLedgerMemoryBIOEarlierWrite reproduces the silent corruption of the
+// candidate anchor kloak#383 removed: Bun cuts a body into writes of
+// max_send_fragment bytes and sends them in one tcp_sendmsg, the first
+// without a placeholder. The kprobe published the second write's references
+// at the send's start (its candidate anchor), and tc took the first
+// application_data record of the write's length from there: the first
+// write's, patched at the second's offsets under a valid tag. A memory-BIO
+// slot with no exact place is not followed now (nothing patched,
+// ledger_membio_misfit), and the place the record count gives the second
+// write (after the first's ciphertext) patches the second write only.
+func TestTCLedgerMemoryBIOEarlierWrite(t *testing.T) {
+	f := newLedgerFixture(t)
+	for _, v := range ledgerVersions {
+		for _, exact := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/exact=%v", v.name, exact), func(t *testing.T) {
+				rng := rand.New(rand.NewPCG(383, 34))
+				// One send: the first write's record (no placeholder), then the
+				// second's, both of 16384 bytes.
+				s := newLedgerStream(t, rng, v.tls12, 0x7000_0000, []int{16384}, []int{16384}, []int{60},
+					[][3]int{{100, 50, 0}, {9000, 300, 0}})
+				id := 0x5454_0000_0000 + uint64(ledgerVersionIndex(v.tls12)*2)
+				cn := f.conn(t, s)
+				misfit := ledgerCounter(t, f.objs, "ledger_membio_misfit")
+				if exact {
+					cn.publish(t, membioSlot(s, id+1, s.writeOff, 16384))
+				} else {
+					// As the kprobe published it before: the send's start, the
+					// write's record size, no exact place.
+					cn.publish(t, func(sl *tlsuprobeLedgerSlot) {
+						sl.Flags = ledgerSlotMembio
+						sl.Frag = 16384
+						sl.MembioId = id
+						sl.WriteSeq = s.base
+					})
+				}
+				cn.sendAll(t, 1448)
+				// recs: the first write's record, the second's, the suffix.
+				cn.recordsAs(t, func(i int) bool { return exact && i == 1 })
+				if got := ledgerCounter(t, f.objs, "ledger_membio_misfit") - misfit; got != map[bool]uint64{false: 1, true: 0}[exact] {
+					t.Errorf("ledger_membio_misfit +%d", got)
+				}
 			})
 		}
 	}

@@ -127,13 +127,15 @@ _Static_assert(sizeof(struct ledger_key) == 32, "ledger_key layout");
 #define LEDGER_INBOX_SLOTS 4 // writes published but not yet adopted by tc
 
 // ledger_slot.flags
-#define LEDGER_SLOT_MEMBIO 0x1 // memory-BIO write (Node, Bun): write_seq is only a
-                               // candidate anchor, the records are matched by framing
+#define LEDGER_SLOT_MEMBIO 0x1 // memory-BIO write (Node, Bun)
 #define LEDGER_SLOT_ANCHORED 0x2 // with LEDGER_SLOT_MEMBIO: write_seq is the write's
-                                 // place in the TLS stream (the ClientHello's sequence
-                                 // number plus the bytes the SSL wrote to its BIO
-                                 // before the write), not a candidate: its records
-                                 // are followed from there like a socket write's
+                                 // place in the TLS stream: OpenSSL's, the ClientHello's
+                                 // sequence number plus the bytes the SSL wrote to its
+                                 // BIO before the write; BoringSSL's, its connection's
+                                 // record count (membio_count, ledger.h), with frag set:
+                                 // every record of the write is then exactly of the
+                                 // length the count gave it. The producer publishes
+                                 // no memory-BIO write without it.
 
 // How long a slot (and the references in it) stays valid after the uprobe
 // looked the secrets up: the secret store keeps a generation whole for at
