@@ -57,8 +57,12 @@ ssl_to_wbio=$(jq -r '.kloak_config.SSLToWBIO' "$json")
 bio_to_num=$(jq -r '.kloak_config.BIOToNum' "$json")
 s3_to_client_random=$(jq -r '.kloak_config.S3ToClientRandom' "$json")
 ssl_to_max_send_fragment=$(jq -r '.kloak_config.SSLToMaxSendFragment' "$json")
+s3_to_write_sequence=$(jq -r '.kloak_config.S3ToWriteSequence' "$json")
+s3_to_unreported=$(jq -r '.kloak_config.S3ToUnreportedBytes' "$json")
+s3_to_pending_write=$(jq -r '.kloak_config.S3ToPendingWrite' "$json")
+aead_to_fixed_nonce=$(jq -r '.kloak_config.AEADToFixedNonce' "$json")
 
-for f in ssl_to_s3 s3_to_aead s3_to_version aead_to_aeskey ssl_to_wbio bio_to_num s3_to_client_random ssl_to_max_send_fragment; do
+for f in ssl_to_s3 s3_to_aead s3_to_version aead_to_aeskey ssl_to_wbio bio_to_num s3_to_client_random ssl_to_max_send_fragment s3_to_write_sequence s3_to_unreported s3_to_pending_write aead_to_fixed_nonce; do
   v="${!f}"
   if [ -z "$v" ] || [ "$v" = "null" ]; then
     echo "ERROR: $json missing field $f — re-run discovery" >&2
@@ -66,8 +70,8 @@ for f in ssl_to_s3 s3_to_aead s3_to_version aead_to_aeskey ssl_to_wbio bio_to_nu
   fi
 done
 
-new_row=$(printf '\t"default": {SSLToS3: %s, S3ToAEAD: %s, S3ToVersion: %s, AEADToAESKey: %s, SSLToWBIO: %s, BIOToNum: %s, S3ToClientRandom: %s, SSLToMaxSendFragment: %s}, // verified against %s' \
-  "$ssl_to_s3" "$s3_to_aead" "$s3_to_version" "$aead_to_aeskey" "$ssl_to_wbio" "$bio_to_num" "$s3_to_client_random" "$ssl_to_max_send_fragment" "$NEWEST")
+new_row=$(printf '\t"default": {SSLToS3: %s, S3ToAEAD: %s, S3ToVersion: %s, AEADToAESKey: %s, SSLToWBIO: %s, BIOToNum: %s, S3ToClientRandom: %s, SSLToMaxSendFragment: %s, S3ToWriteSequence: %s, S3ToUnreportedBytes: %s, S3ToPendingWrite: %s, AEADToFixedNonce: %s}, // verified against %s' \
+  "$ssl_to_s3" "$s3_to_aead" "$s3_to_version" "$aead_to_aeskey" "$ssl_to_wbio" "$bio_to_num" "$s3_to_client_random" "$ssl_to_max_send_fragment" "$s3_to_write_sequence" "$s3_to_unreported" "$s3_to_pending_write" "$aead_to_fixed_nonce" "$NEWEST")
 
 # Replace the existing "default" row in-place. Match the row regardless of its
 # trailing comment so re-runs are idempotent.

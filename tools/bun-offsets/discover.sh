@@ -72,6 +72,12 @@ S3_TO_VERSION=208
 AEAD_TO_AES=288
 SSL_TO_WBIO=32
 BIO_TO_NUM=40
+S3_TO_CLIENT_RANDOM=48
+SSL_TO_MAX_SEND_FRAGMENT=16
+S3_TO_WRITE_SEQUENCE=8
+S3_TO_UNREPORTED=144
+S3_TO_PENDING_WRITE=152
+AEAD_TO_FIXED_NONCE=584
 
 if command -v g++ >/dev/null 2>&1 && command -v pahole >/dev/null 2>&1; then
   echo "==> discovering BoringSSL struct offsets from bun-v${BUN_VERSION}'s pinned revision" >&2
@@ -84,6 +90,10 @@ if command -v g++ >/dev/null 2>&1 && command -v pahole >/dev/null 2>&1; then
   BIO_TO_NUM=$(jq '.BIOToNum' <<<"$CFG")
   S3_TO_CLIENT_RANDOM=$(jq '.S3ToClientRandom' <<<"$CFG")
   SSL_TO_MAX_SEND_FRAGMENT=$(jq '.SSLToMaxSendFragment' <<<"$CFG")
+  S3_TO_WRITE_SEQUENCE=$(jq '.S3ToWriteSequence' <<<"$CFG")
+  S3_TO_UNREPORTED=$(jq '.S3ToUnreportedBytes' <<<"$CFG")
+  S3_TO_PENDING_WRITE=$(jq '.S3ToPendingWrite' <<<"$CFG")
+  AEAD_TO_FIXED_NONCE=$(jq '.AEADToFixedNonce' <<<"$CFG")
 else
   echo "WARN: g++ or pahole missing — using the default BoringSSL struct offsets" >&2
 fi
@@ -101,9 +111,13 @@ OUT=$(jq -n \
   --argjson bio_to_num "$BIO_TO_NUM" \
   --argjson s3_to_client_random "$S3_TO_CLIENT_RANDOM" \
   --argjson ssl_to_max_send_fragment "$SSL_TO_MAX_SEND_FRAGMENT" \
+  --argjson s3_to_write_sequence "$S3_TO_WRITE_SEQUENCE" \
+  --argjson s3_to_unreported "$S3_TO_UNREPORTED" \
+  --argjson s3_to_pending_write "$S3_TO_PENDING_WRITE" \
+  --argjson aead_to_fixed_nonce "$AEAD_TO_FIXED_NONCE" \
   '{version:$version, arch:$arch, chain:"bun",
     ssl_write_offset:$ssl_write_offset,
-    boringssl:{SSLToS3:$ssl_to_s3, S3ToAEAD:$s3_to_aead, S3ToVersion:$s3_to_version, AEADToAESKey:$aead_to_aes, SSLToWBIO:$ssl_to_wbio, BIOToNum:$bio_to_num, S3ToClientRandom:$s3_to_client_random, SSLToMaxSendFragment:$ssl_to_max_send_fragment}}')
+    boringssl:{SSLToS3:$ssl_to_s3, S3ToAEAD:$s3_to_aead, S3ToVersion:$s3_to_version, AEADToAESKey:$aead_to_aes, SSLToWBIO:$ssl_to_wbio, BIOToNum:$bio_to_num, S3ToClientRandom:$s3_to_client_random, SSLToMaxSendFragment:$ssl_to_max_send_fragment, S3ToWriteSequence:$s3_to_write_sequence, S3ToUnreportedBytes:$s3_to_unreported, S3ToPendingWrite:$s3_to_pending_write, AEADToFixedNonce:$aead_to_fixed_nonce}}')
 
 mkdir -p "$RESULTS_DIR"
 OUT_FILE="$RESULTS_DIR/bun-${BUN_VERSION}-${ARCH}.json"
