@@ -350,7 +350,7 @@ enum {
   DBG_LEDGER_PUBLISH,        // the kprobe published a write in ledger_inbox
   DBG_LEDGER_NO_COOKIE,      // the socket had no cookie: the write was not published
   DBG_LEDGER_MEMBIO_DUP,     // a memory-BIO write already published on this connection: not again
-  DBG_LEDGER_PUBLISH_FAIL,   // the ledger_inbox update failed
+  DBG_LEDGER_PUBLISH_FAIL,   // a ledger_inbox or ledger_pending update failed
   DBG_XOR_CONT_MATCH,        // a write continued a cut placeholder: referenced
   DBG_XOR_CONT_MISMATCH,     // a write did not continue a cut placeholder (or its entry changed): the rest goes out as it is
   DBG_XOR_CONT_EXPIRED,      // a cut placeholder's continuation came after XOR_CONT_TTL_NS: the rest goes out as it is
