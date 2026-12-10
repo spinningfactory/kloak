@@ -110,7 +110,7 @@ type jwtClient struct {
 	name       string
 	manifest   string // under examples/
 	deployment string
-	env        [][2]string // for the demos retargeted with httpEchoTargetURL
+	env        [][2]string // for the demos retargeted with httpEchoTargetURL, and Bun's
 	// bun retargets demo-bun's fetch() client (deployment-claude.yaml) at
 	// the http echo.
 	bun bool
@@ -163,6 +163,12 @@ var jwtClients = []jwtClient{
 		env: [][2]string{{"BODY_BYTES", "49152"}}, blockedHeader: "X-Secret-Blocked", tokens: 3, bodyBytes: 49152},
 	{name: "bun-memory-bio", manifest: "demo-bun/deployment-claude.yaml", deployment: "demo-bun-claude",
 		bun: true, blockedHeader: "X-Blocked-Key", tokens: 2},
+	// Bun cuts the request into 16 KiB SSL_writes sent several at once: a
+	// 48 KiB body makes sends of several records of one length, of writes
+	// with and without placeholders, each to be placed exactly
+	// (spinningfactory/kloak#383).
+	{name: "bun-memory-bio-post", manifest: "demo-bun/deployment-claude.yaml", deployment: "demo-bun-claude",
+		bun: true, env: [][2]string{{"BODY_BYTES", "49152"}}, blockedHeader: "X-Blocked-Key", tokens: 2, bodyBytes: 49152},
 	{name: "boringssl", manifest: "demo-boringssl/deployment.yaml", deployment: "demo-boringssl", raw: true,
 		tokens: 2},
 	{name: "go-boringcrypto", skip: "Go built with GOEXPERIMENT=boringcrypto is not supported (no GHASH key extraction; " +
@@ -245,8 +251,11 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 	switch {
 	case c.bun:
 		transform = func(m string) string {
-			return strings.Replace(m, `value: "tls-bun-claude.$(POD_NAMESPACE).svc.cluster.local"`,
-				`value: "`+echoFQDN+`"`, 1)
+			target := `value: "` + echoFQDN + `"`
+			for _, e := range c.env {
+				target += "\n            - name: " + e[0] + "\n              value: \"" + e[1] + "\""
+			}
+			return strings.Replace(m, `value: "tls-bun-claude.$(POD_NAMESPACE).svc.cluster.local"`, target, 1)
 		}
 	case !c.raw:
 		transform = httpEchoTargetURL(echoFQDN, c.env...)
