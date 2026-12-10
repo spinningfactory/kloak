@@ -161,11 +161,7 @@ type jwtClient struct {
 	// echo's: 1 MiB), and of 16 KiB before, which a fresh connection's
 	// first request races: a placeholder a frame header cuts goes out as
 	// written, one within a frame is rewritten.
-	framed string
-	// maxLen, with maxLenWhy: the longest token this client's writes are
-	// rewritten whole for (0: any).
-	maxLen    int
-	maxLenWhy string
+	framed    string
 	keepAlive bool
 	// concurrent: the demo sends this many requests at once, each on its
 	// own connection (CONCURRENCY): each write's references must be
@@ -184,23 +180,15 @@ type jwtClient struct {
 // The clients whose writes are rewritten within one TLS record only.
 const oneRecordMemoryBIO = "TODO(kloak#383): a memory-BIO write is rewritten only within one TLS record"
 
-// Go's HTTP/1.1 client writes a header line 4 KiB at a time: a long token
-// is hundreds of TLS writes, queued in the socket faster than they leave.
-const queuedWritesGoHTTP1 = "TODO(kloak#383): a connection's write published while LEDGER_INBOX_SLOTS (4) earlier ones " +
-	"still wait for tc loses its references (ledger_slot_lost): Go's HTTP/1.1 client writes a token past ~64 KiB as more " +
-	"4 KiB writes than a new or busy connection sends at once, and the token goes out part rewritten"
-
 // The HTTP/2 clients, whose header blocks past a frame are cut by frame
 // headers.
 const framedHTTP2 = "TODO(kloak#383): a placeholder cut by an HTTP/2 frame header is not rewritten (frame-aware matching)"
 
 var jwtClients = []jwtClient{
 	{name: "go-http1-fresh", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
-		env: [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}}, blockedHeader: "X-Secret-Blocked",
-		maxLen: 64 << 10, maxLenWhy: queuedWritesGoHTTP1},
+		env: [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}}, blockedHeader: "X-Secret-Blocked"},
 	{name: "go-http1-keepalive", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
-		env: [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}, {"KEEP_ALIVE", "true"}}, blockedHeader: "X-Secret-Blocked", keepAlive: true,
-		maxLen: 64 << 10, maxLenWhy: queuedWritesGoHTTP1},
+		env: [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}, {"KEEP_ALIVE", "true"}}, blockedHeader: "X-Secret-Blocked", keepAlive: true},
 	{name: "go-http2-fresh", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
 		env: [][2]string{{"AUTH_HEADER_ONLY", "true"}}, blockedHeader: "X-Secret-Blocked", framed: framedHTTP2},
 	{name: "go-http2-keepalive", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
@@ -208,7 +196,7 @@ var jwtClients = []jwtClient{
 		framed: framedHTTP2},
 	{name: "go-http1-concurrent", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
 		env:           [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}, {"CONCURRENCY", "8"}},
-		blockedHeader: "X-Secret-Blocked", concurrent: 8, maxLen: 64 << 10, maxLenWhy: queuedWritesGoHTTP1},
+		blockedHeader: "X-Secret-Blocked", concurrent: 8},
 	{name: "python-openssl", manifest: "demo-python/deployment.yaml", deployment: "demo-python",
 		blockedHeader: "X-Secret-Blocked"},
 	{name: "node-memory-bio", manifest: "demo-js/deployment.yaml", deployment: "demo-js",
@@ -260,9 +248,6 @@ func TestEBPFJWTBearer(t *testing.T) {
 				t.Run(c.name, func(t *testing.T) {
 					if c.skip != "" {
 						t.Skip(c.skip)
-					}
-					if c.maxLen > 0 && len(allowed) > c.maxLen {
-						t.Skipf("a %d-byte token, past %d: %s", len(allowed), c.maxLen, c.maxLenWhy)
 					}
 					// One write carries the request's copies of the token.
 					expect := jwtRewritten
