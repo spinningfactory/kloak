@@ -14,7 +14,11 @@
 // into Go's second record on a new connection (dynamic record sizing).
 // AFTER_SPREAD varies the filler after it from request to request over that
 // many bytes, so that the record's end, and its tag, fall at every offset
-// of a segment.
+// of a segment. WRITE_CHUNK=n writes each message in Writes of n bytes, as
+// net/http's HTTP/1.1 client writes a request through its 4 KiB bufio.Writer:
+// a long placeholder then spans many TLS writes, which queue in the socket
+// faster than they leave on a new or slow connection. CONCURRENCY=n sends
+// the requests from n connections at once.
 //
 // The client only ever holds the placeholders (kloak's shadow secrets). It
 // tells the outcome of each request from SHA-256 digests of the real
@@ -48,6 +52,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -105,7 +110,7 @@ func runServer() {
 					}
 					return
 				}
-				if err := writeMessage(c, msg); err != nil {
+				if err := writeMessage(c, msg, 0); err != nil {
 					log.Printf("%s: %v", c.RemoteAddr(), err)
 					return
 				}
@@ -131,12 +136,22 @@ func readMessage(c net.Conn, timeout time.Duration) ([]byte, error) {
 	return msg, nil
 }
 
-func writeMessage(c net.Conn, msg []byte) error {
-	// One Write, so that the TLS library cuts the message into records as
-	// it would an application's request.
-	buf := binary.BigEndian.AppendUint32(nil, uint32(len(msg)))
-	_, err := c.Write(append(buf, msg...))
-	return err
+// writeMessage writes msg with its length: in one Write, so that the TLS
+// library cuts it into records as it would an application's request, or in
+// Writes of chunk bytes.
+func writeMessage(c net.Conn, msg []byte, chunk int) error {
+	buf := append(binary.BigEndian.AppendUint32(nil, uint32(len(msg))), msg...)
+	if chunk <= 0 {
+		chunk = len(buf)
+	}
+	for len(buf) > 0 {
+		n := min(chunk, len(buf))
+		if _, err := c.Write(buf[:n]); err != nil {
+			return err
+		}
+		buf = buf[n:]
+	}
+	return nil
 }
 
 // Result is the client's RESULT line.
@@ -199,6 +214,7 @@ type tlsClient struct {
 	realSum, blockedSum string
 	before, after       int
 	spread              int
+	chunk               int // WRITE_CHUNK: bytes per Write, 0 for one Write
 	cfg                 *tls.Config
 	timeout             time.Duration
 	conn                net.Conn
@@ -236,6 +252,7 @@ func runClient() {
 		before:     envInt("FILLER_BEFORE", 0),
 		after:      envInt("FILLER_AFTER", 0),
 		spread:     envInt("AFTER_SPREAD", 0),
+		chunk:      envInt("WRITE_CHUNK", 0),
 		timeout:    time.Duration(envInt("TIMEOUT_MS", 3000)) * time.Millisecond,
 	}
 	c.cfg = &tls.Config{
@@ -251,7 +268,10 @@ func runClient() {
 
 	// Warm up until one small request is rewritten: kloak attaches to the
 	// process when it starts (or shortly after, without NRI). Not counted.
+	// In one Write: what WRITE_CHUNK tests is not what tells kloak attached.
 	start := time.Now()
+	chunk := c.chunk
+	c.chunk = 0
 	for {
 		if out, _ := c.request(true, 0, 0); out == "correct" {
 			break
@@ -262,25 +282,51 @@ func runClient() {
 		time.Sleep(200 * time.Millisecond)
 	}
 	c.close()
+	c.chunk = chunk
 
 	res := Result{Requests: requests, Counts: map[string]int{}, WarmupMillis: time.Since(start).Milliseconds()}
 	seen := map[string]bool{}
 	durations := make([]time.Duration, 0, requests)
-	for i := 0; i < requests; i++ {
-		after := c.after
-		if c.spread > 0 {
-			after += i * 7919 % c.spread // a stride prime to any MSS
-		}
-		t0 := time.Now()
-		out, err := c.request(fresh, c.before, after)
-		durations = append(durations, time.Since(t0))
-		res.Counts[out]++
-		if err != nil && !seen[err.Error()] && len(res.Errors) < 5 {
-			seen[err.Error()] = true
-			res.Errors = append(res.Errors, err.Error())
-		}
+	// CONCURRENCY clients send the requests at once, each on its own
+	// connections.
+	var (
+		mu   sync.Mutex
+		wg   sync.WaitGroup
+		next int
+	)
+	for w := 0; w < max(1, envInt("CONCURRENCY", 1)); w++ {
+		wc := *c
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer wc.close()
+			for {
+				mu.Lock()
+				i := next
+				next++
+				mu.Unlock()
+				if i >= requests {
+					return
+				}
+				after := wc.after
+				if wc.spread > 0 {
+					after += i * 7919 % wc.spread // a stride prime to any MSS
+				}
+				t0 := time.Now()
+				out, err := wc.request(fresh, wc.before, after)
+				d := time.Since(t0)
+				mu.Lock()
+				durations = append(durations, d)
+				res.Counts[out]++
+				if err != nil && !seen[err.Error()] && len(res.Errors) < 5 {
+					seen[err.Error()] = true
+					res.Errors = append(res.Errors, err.Error())
+				}
+				mu.Unlock()
+			}
+		}()
 	}
-	c.close()
+	wg.Wait()
 	res.Latency = percentiles(durations)
 	b, _ := json.Marshal(res)
 	fmt.Printf("RESULT %s\n", b)
@@ -310,7 +356,7 @@ func (c *tlsClient) request(fresh bool, before, after int) (string, error) {
 	msg = append(append(msg, '\n'), c.blocked...)
 	msg = append(append(msg, '\n'), filler(after)...)
 	_ = c.conn.SetWriteDeadline(time.Now().Add(c.timeout))
-	if err := writeMessage(c.conn, msg); err != nil {
+	if err := writeMessage(c.conn, msg, c.chunk); err != nil {
 		c.close()
 		return classify(err), err
 	}

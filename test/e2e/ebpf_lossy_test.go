@@ -16,6 +16,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
@@ -108,7 +109,7 @@ func TestEBPFLossyNetwork(t *testing.T) {
 	var results []lossyResult
 	for i, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
-			if err := echo.setLoss(shell, sc.loss); err != nil {
+			if err := echo.setNetem(shell, sc.loss, ""); err != nil {
 				t.Fatal(err)
 			}
 			res := runLossyClient(t, shell, node, echo, sc, i, reals)
@@ -125,7 +126,7 @@ func TestEBPFLossyNetwork(t *testing.T) {
 			}
 		})
 	}
-	_ = echo.setLoss(shell, "")
+	_ = echo.setNetem(shell, "", "")
 
 	t.Logf("%-62s %8s %8s %8s %8s %8s %8s", "scenario", "correct", "shadow", "bad MAC", "reset", "timeout", "other")
 	for _, r := range results {
@@ -149,12 +150,15 @@ type lossyScenario struct {
 	name      string
 	secret    string // the allowed secret's name
 	loss      string // netem loss on the server's veth ("5%"), or none
+	delay     string // netem delay on the server's veth ("20ms"); 5ms with loss
 	mtu       int    // the client pod's MTU, with TSO/GSO off; 0: unchanged
 	oneRecord bool   // dynamic record sizing off: each message is one record
 	fresh     bool   // a new connection for each request
 	before    int    // filler bytes before the secret
 	after     int    // filler bytes after the secrets
 	spread    int    // vary after over this many bytes, request to request
+	chunk     int    // the client writes each message in Writes of this many bytes
+	conns     int    // the client sends from this many connections at once
 	requests  int
 	timeout   time.Duration // a request's (0: the client's default, 3 s)
 	noKloak   bool          // the client opts out of kloak: it reads the real secret
@@ -283,6 +287,17 @@ func deployLossyEcho(t *testing.T) (lossyEcho, string) {
 			}},
 		},
 	}
+	// The previous test's echo (TestEBPFLossyNetwork's, before
+	// TestEBPFQueuedWrites') may still be terminating under the same name.
+	for deadline := time.Now().Add(90 * time.Second); ; time.Sleep(time.Second) {
+		_, err := clientset.CoreV1().Pods(testNamespace).Get(context.Background(), name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the previous echo pod is still there: %v", err)
+		}
+	}
 	if _, err := clientset.CoreV1().Pods(testNamespace).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("creating the echo pod: %v", err)
 	}
@@ -314,12 +329,19 @@ func deployLossyEcho(t *testing.T) (lossyEcho, string) {
 	return lossyEcho{fqdn: fmt.Sprintf("%s.%s.svc.cluster.local", name, testNamespace), podIP: p.Status.PodIP}, p.Spec.NodeName
 }
 
-// setLoss puts netem (loss and a 5 ms delay) on the egress of the echo pod's
-// host-side veth, or removes it.
-func (e lossyEcho) setLoss(s nodeShell, loss string) error {
+// setNetem puts netem (loss, and a delay: 5 ms with loss unless given) on
+// the egress of the echo pod's host-side veth, or removes it (neither).
+func (e lossyEcho) setNetem(s nodeShell, loss, delay string) error {
 	qdisc := "tc qdisc del dev \"$veth\" root 2>/dev/null || true"
-	if loss != "" {
-		qdisc = fmt.Sprintf("tc qdisc replace dev \"$veth\" root netem loss %s delay 5ms", loss)
+	if loss != "" || delay != "" {
+		if delay == "" {
+			delay = "5ms"
+		}
+		qdisc = "tc qdisc replace dev \"$veth\" root netem"
+		if loss != "" {
+			qdisc += " loss " + loss
+		}
+		qdisc += " delay " + delay
 	}
 	out, err := s.run(fmt.Sprintf(`
 ns=$(podns %s)
@@ -330,7 +352,7 @@ veth=$(ip -o link show | awk -F': ' -v i="$idx" '$1 == i { sub(/@.*/, "", $2); p
 tc qdisc show dev "$veth"
 `, e.podIP, qdisc))
 	if err != nil {
-		return fmt.Errorf("netem %q on the echo's veth: %v\n%s", loss, err, out)
+		return fmt.Errorf("netem loss %q delay %q on the echo's veth: %v\n%s", loss, delay, err, out)
 	}
 	return nil
 }
@@ -357,6 +379,12 @@ func runLossyClient(t *testing.T, shell nodeShell, node string, echo lossyEcho, 
 	}
 	if sc.oneRecord {
 		envs["DYNAMIC_RECORDS"] = "0"
+	}
+	if sc.chunk > 0 {
+		envs["WRITE_CHUNK"] = strconv.Itoa(sc.chunk)
+	}
+	if sc.conns > 1 {
+		envs["CONCURRENCY"] = strconv.Itoa(sc.conns)
 	}
 	if sc.mtu > 0 {
 		envs["WAIT_MTU"] = strconv.Itoa(sc.mtu)
