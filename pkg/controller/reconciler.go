@@ -488,6 +488,10 @@ type Sandbox struct {
 type Container struct {
 	ID   string
 	Name string
+	// Args and Env are the command and environment the runtime starts the
+	// container with: the command's executable is attached before it runs.
+	Args []string
+	Env  []string
 }
 
 // PrepareContainer attaches the TLS uprobes for a container of a kloak pod
@@ -495,8 +499,9 @@ type Container struct {
 // it: the container's process exists, in the container's cgroup, but has
 // not run the container's command, so the command's first TLS write is
 // rewritten. It tracks the container (for exec events, on which the
-// command's executable is attached: the TLS linked into a Go or Bun binary,
-// say), binds the pod's secrets to it, and attaches the TLS libraries in its
+// executables its processes exec later are attached), binds the pod's
+// secrets to it, and attaches the command's executable (the TLS linked into
+// a Go or Bun binary, say: AttachContainerTLS), the TLS libraries in its
 // filesystem, which its processes go through (the command's, and those it
 // starts), and the pod's tc patch program.
 //
@@ -565,7 +570,7 @@ func (r *Reconciler) PrepareContainer(ctx context.Context, sb *Sandbox, c *Conta
 	done := make(chan error, 1)
 	go func() {
 		pid := pids[0]
-		err := r.UprobeManager.AttachContainerTLS(pid, cgroupID)
+		err := r.UprobeManager.AttachContainerTLS(pid, cgroupID, c.Args, c.Env)
 		if err == nil {
 			r.UprobeManager.RecordCgroupNetns(cgroupID, pid)
 		}

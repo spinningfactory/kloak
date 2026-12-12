@@ -167,7 +167,7 @@ func (p *NRIPlugin) prepareContainer(ctx context.Context, pod *api.PodSandbox, c
 	sb := sandboxFromNRI(pod, p.HostRoot)
 	logging.Tracew(p.Log, "NRI container start", "sandbox", sb.ID, "pod", sb.Namespace+"/"+sb.Name,
 		"kloak", sb.Annotations[AnnotationEnabled], "container", ctr.GetName(), "id", ctr.GetId())
-	p.Preparer.PrepareContainer(ctx, sb, &Container{ID: ctr.GetId(), Name: ctr.GetName()})
+	p.Preparer.PrepareContainer(ctx, sb, &Container{ID: ctr.GetId(), Name: ctr.GetName(), Args: ctr.GetArgs(), Env: ctr.GetEnv()})
 }
 
 func (p *NRIPlugin) forget(pod *api.PodSandbox) {

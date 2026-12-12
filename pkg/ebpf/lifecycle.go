@@ -45,6 +45,38 @@ type sweepResult struct {
 	ledgerRecs  int // decided records of closed sockets, past ledgerRecSweepGrace
 }
 
+// processCurrent is processCurrent, except for the uprobes attached for a
+// container's command before the container started (AttachContainerTLS):
+// those are kept while the process has not exec'd it yet, for
+// pendingExecGrace. Expired entries of pendingExec are dropped here.
+func (m *TLSUprobeManager) processCurrent(p procExe) bool {
+	if processCurrent(p) {
+		m.pendingExec.Delete(p)
+		return true
+	}
+	v, ok := m.pendingExec.Load(p)
+	if !ok {
+		return false
+	}
+	if time.Now().Before(v.(time.Time)) {
+		start, err := procStartTime(p.pid)
+		return err == nil && start == p.start
+	}
+	m.pendingExec.Delete(p)
+	return false
+}
+
+// prunePendingExec drops the expired entries of pendingExec: those whose
+// uprobes the sweep never saw (none was attached for the command).
+func (m *TLSUprobeManager) prunePendingExec(now time.Time) {
+	m.pendingExec.Range(func(k, v any) bool {
+		if now.After(v.(time.Time)) {
+			m.pendingExec.Delete(k)
+		}
+		return true
+	})
+}
+
 // sweep removes what is left of processes and containers that went without
 // kloak being told:
 //
@@ -60,9 +92,10 @@ type sweepResult struct {
 //     interface was recreated is attached again.
 func (m *TLSUprobeManager) sweep() sweepResult {
 	var res sweepResult
-	stale := m.registry.sweepProcesses(processCurrent)
+	stale := m.registry.sweepProcesses(m.processCurrent)
 	res.uprobeLinks = len(stale)
 	m.detachAsync(stale, "uprobes of exited processes")
+	m.prunePendingExec(time.Now())
 
 	n, err := m.gcCgroupMaps()
 	res.mapEntries = n
