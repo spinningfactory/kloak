@@ -45,13 +45,16 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
-const maxMessage = 1 << 20
+// maxMessage bounds a message: a secret of up to 1 MiB (kloak's limit),
+// the blocked one and the fillers.
+const maxMessage = 4 << 20
 
 func main() {
 	if len(os.Args) != 2 {
@@ -142,6 +145,19 @@ type Result struct {
 	Counts       map[string]int `json:"counts"`
 	Errors       []string       `json:"errors,omitempty"` // the first distinct error messages
 	WarmupMillis int64          `json:"warmup_ms"`
+	// Latency is the requests' round trips (the message written, its echo
+	// read), in microseconds: p50, p90, p99, max.
+	Latency map[string]int64 `json:"latency_us,omitempty"`
+}
+
+// percentiles returns the p50, p90, p99 and max of ds, in microseconds.
+func percentiles(ds []time.Duration) map[string]int64 {
+	if len(ds) == 0 {
+		return nil
+	}
+	slices.Sort(ds)
+	at := func(q float64) int64 { return ds[min(len(ds)-1, int(q*float64(len(ds))))].Microseconds() }
+	return map[string]int64{"p50": at(0.50), "p90": at(0.90), "p99": at(0.99), "max": ds[len(ds)-1].Microseconds()}
 }
 
 func env(name, def string) string {
@@ -249,12 +265,15 @@ func runClient() {
 
 	res := Result{Requests: requests, Counts: map[string]int{}, WarmupMillis: time.Since(start).Milliseconds()}
 	seen := map[string]bool{}
+	durations := make([]time.Duration, 0, requests)
 	for i := 0; i < requests; i++ {
 		after := c.after
 		if c.spread > 0 {
 			after += i * 7919 % c.spread // a stride prime to any MSS
 		}
+		t0 := time.Now()
 		out, err := c.request(fresh, c.before, after)
+		durations = append(durations, time.Since(t0))
 		res.Counts[out]++
 		if err != nil && !seen[err.Error()] && len(res.Errors) < 5 {
 			seen[err.Error()] = true
@@ -262,6 +281,7 @@ func runClient() {
 		}
 	}
 	c.close()
+	res.Latency = percentiles(durations)
 	b, _ := json.Marshal(res)
 	fmt.Printf("RESULT %s\n", b)
 }
