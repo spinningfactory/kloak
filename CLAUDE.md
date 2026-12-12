@@ -97,6 +97,8 @@ Only AES-128/256-GCM records (TLS 1.2 and 1.3) are patched. GnuTLS and Go Boring
 
 TLS struct layouts and Bun `SSL_write` offsets change between releases. `tools/{openssl,boringssl,go-tls,bun}-offsets/` discover them and commit results under `results/`. The `*-versions-nightly.yml` workflows diff discovery against the committed results, run e2e against recent versions, and open PRs adding new versions (e.g. `tools/bun-offsets/apply-new-versions.sh` inserts rows into `bunOffsetTable`). When a nightly fails, compare the latest passing and failing versions before assuming the offsets are wrong.
 
+Distros ship upstream's OpenSSL version string with their own patches. `tools/openssl-offsets/distro/` reads the system libssl of common base images (`images.txt`, both arches) from each distro's own debug packages, with gdb (distros ship dwz-compressed DWARF, which pahole can't read), into `results/distro/`. `TestOpenSSLDistroResults` (and the nightly's `distro` job, on a fresh run) checks each build against the offsets kloak looks up for its version. A distro build that differs only in the GCM context's key schedule or AVX-512 HashKey_1 slot gets an `opensslDistroLayouts` entry, merged into its minor's rows: Ubuntu 24.04's 3.0.13 has an AVX-512 GCM backport that moves `PROV_AES_GCM_CTX.ks` to 696, which the GCM gate accepts through `ossl_algctx_to_ks_alt`. A distro build that moves anything else fails the test.
+
 ## Project Layout
 
 - `cmd/kloak/`: CLI entry point and subcommands (`controller.go`, `webhook.go`, `secrets*.go`, `version.go`)

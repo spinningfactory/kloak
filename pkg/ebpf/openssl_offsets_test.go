@@ -296,9 +296,160 @@ func TestLookupOpenSSLOffsets(t *testing.T) {
 			t.Errorf("lookupOpenSSLOffsets(%q) = row %q ok %v, want row %q", tt.version, row, ok, tt.row)
 			continue
 		}
-		if ok && off != opensslOffsetTable[tt.row] {
+		maj, minor, _, _ := parseOpenSSLVersion(tt.row)
+		if ok && off != withDistroLayout(opensslOffsetTable[tt.row], maj, minor) {
 			t.Errorf("lookupOpenSSLOffsets(%q) offsets are not row %s's", tt.version, tt.row)
 		}
+	}
+
+	// Distro layouts are merged into the minor's rows, never into another
+	// minor's, and never replace an upstream value.
+	if o, _, _ := lookupOpenSSLOffsets("3.0.13"); o.AlgctxToKeySched != 704 || o.AlgctxToKeySchedAlt != 696 ||
+		o.AlgctxToVAESHKey1 != 584 {
+		t.Errorf("3.0.13 (Ubuntu 24.04): ks %d alt %d hkey1 %d, want 704, 696, 584",
+			o.AlgctxToKeySched, o.AlgctxToKeySchedAlt, o.AlgctxToVAESHKey1)
+	}
+	if o, _, _ := lookupOpenSSLOffsets("3.5.5"); o.AlgctxToKeySchedAlt != 0 {
+		t.Errorf("3.5.5: AlgctxToKeySchedAlt %d, want 0 (no distro layout of 3.5)", o.AlgctxToKeySchedAlt)
+	}
+	for v, o := range opensslOffsetTable {
+		if o.AlgctxToKeySchedAlt != 0 {
+			t.Errorf("opensslOffsetTable[%q] sets AlgctxToKeySchedAlt: upstream rows hold upstream layouts "+
+				"(distro ones go in opensslDistroLayouts)", v)
+		}
+	}
+}
+
+// opensslDistroResult is a distro build's discovery result
+// (tools/openssl-offsets/distro/query.sh): the kloak_config of
+// opensslReferenceJSON, read from the distro's own debug info.
+type opensslDistroResult struct {
+	opensslReferenceJSON
+	Image    string            `json:"image"`
+	Packages []string          `json:"packages"`
+	BuildIDs map[string]string `json:"build_ids"`
+}
+
+// checkOpenSSLDistroResult fails t unless the offsets kloak looks up for a
+// distro build's version work on that build: every offset the data plane
+// walks or reads is the build's, its key schedule is one the GCM gate accepts,
+// and on a build with the AVX-512 GCM path HashKey_1 is where it reads it.
+func checkOpenSSLDistroResult(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res opensslDistroResult
+	if err := json.Unmarshal(data, &res); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	fields := strings.Fields(res.OpenSSLVersion)
+	if len(fields) < 2 || fields[0] != "OpenSSL" {
+		t.Fatalf("%s: no OpenSSL version (%q)", path, res.OpenSSLVersion)
+	}
+	version := fields[1]
+	off, row, ok := lookupOpenSSLOffsets(version)
+	if !ok {
+		t.Fatalf("%s (%s): OpenSSL %s is not supported: no release of its minor in opensslOffsetTable",
+			filepath.Base(path), res.Image, version)
+	}
+	k := res.KloakConfig
+	if k.SSLToWRL == nil || k.WRLToEncCtx == nil || k.EncCtxToAlgctx == nil || k.AlgctxToH == nil ||
+		k.SSLToVersion == nil || k.SSLToWBIO == nil || k.AlgctxToGCMKey == nil ||
+		k.AlgctxToKeySched == nil || k.AlgctxToVAESHKey1 == nil || k.EncCtxToEncrypt == nil {
+		t.Fatalf("%s: one or more offsets are null — re-run tools/openssl-offsets/distro/discover.sh", path)
+	}
+	for _, f := range []struct {
+		name       string
+		kloak, ref uint32
+	}{
+		{"SSLToWRL", off.SSLToWRL, *k.SSLToWRL},
+		{"WRLToEncCtx", off.WRLToEncCtx, *k.WRLToEncCtx},
+		{"EncCtxToAlgctx", off.EncCtxToAlgctx, *k.EncCtxToAlgctx},
+		{"AlgctxToH", off.AlgctxToH, *k.AlgctxToH},
+		{"SSLToVersion", off.SSLToVersion, *k.SSLToVersion},
+		{"SSLToWBIO", off.SSLToWBIO, *k.SSLToWBIO},
+		{"AlgctxToGCMKey", off.AlgctxToGCMKey, *k.AlgctxToGCMKey},
+		{"EncCtxToEncrypt", off.EncCtxToEncrypt, *k.EncCtxToEncrypt},
+	} {
+		if f.kloak != f.ref {
+			t.Errorf("%s (%s, OpenSSL %s, row %s): %s is %d in the build, kloak uses %d. A distro build "+
+				"that moves a chain offset or H needs rows of its own, keyed by build ID (see opensslDistroLayouts)",
+				filepath.Base(path), res.Image, version, row, f.name, f.ref, f.kloak)
+		}
+	}
+	if ks := *k.AlgctxToKeySched; ks != off.AlgctxToKeySched && ks != off.AlgctxToKeySchedAlt {
+		t.Errorf("%s (%s, OpenSSL %s): the build's key schedule is at %d, the GCM gate accepts %d and %d: "+
+			"add it to opensslDistroLayouts[%q]", filepath.Base(path), res.Image, version, ks,
+			off.AlgctxToKeySched, off.AlgctxToKeySchedAlt, extractMajorMinor(version))
+	}
+	switch res.VAESHKey1Status {
+	case "ok":
+		if *k.AlgctxToVAESHKey1 != off.AlgctxToVAESHKey1 {
+			t.Errorf("%s (%s, OpenSSL %s): the build's AVX-512 HashKey_1 is at %d, kloak reads %d: "+
+				"its rewrites fail on AVX-512 + VAES CPUs", filepath.Base(path), res.Image, version,
+				*k.AlgctxToVAESHKey1, off.AlgctxToVAESHKey1)
+		}
+	case "not_applicable":
+	default:
+		t.Errorf("%s: unexpected vaes_hkey1_status %q", path, res.VAESHKey1Status)
+	}
+}
+
+// TestOpenSSLDistroResults checks the committed distro results
+// (tools/openssl-offsets/results/distro/, from tools/openssl-offsets/distro/)
+// against the offsets kloak looks up for their versions, and that every
+// opensslDistroLayouts entry is one of those builds' layouts.
+func TestOpenSSLDistroResults(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join("..", "..", "tools", "openssl-offsets", "results", "distro", "*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) == 0 {
+		t.Fatal("no distro results in tools/openssl-offsets/results/distro")
+	}
+	usedKS, usedHKey1 := map[string]bool{}, map[string]bool{}
+	for _, p := range paths {
+		t.Run(strings.TrimSuffix(filepath.Base(p), ".json"), func(t *testing.T) {
+			checkOpenSSLDistroResult(t, p)
+			res := readOpenSSLReferenceJSON(t, p)
+			mm := extractMajorMinor(strings.Fields(res.OpenSSLVersion)[1])
+			if d, ok := opensslDistroLayouts[mm]; ok {
+				usedKS[mm] = usedKS[mm] || *res.KloakConfig.AlgctxToKeySched == d.AlgctxToKeySchedAlt
+				usedHKey1[mm] = usedHKey1[mm] || *res.KloakConfig.AlgctxToVAESHKey1 == d.AlgctxToVAESHKey1
+			}
+		})
+	}
+	for mm, d := range opensslDistroLayouts {
+		if d.AlgctxToKeySchedAlt != 0 && !usedKS[mm] {
+			t.Errorf("opensslDistroLayouts[%q].AlgctxToKeySchedAlt %d is no committed distro build's", mm, d.AlgctxToKeySchedAlt)
+		}
+		if d.AlgctxToVAESHKey1 != 0 && !usedHKey1[mm] {
+			t.Errorf("opensslDistroLayouts[%q].AlgctxToVAESHKey1 %d is no committed distro build's", mm, d.AlgctxToVAESHKey1)
+		}
+	}
+}
+
+// TestOpenSSLOffsets_DistroDiscovered checks fresh distro results (the
+// nightly's, in $KLOAK_OPENSSL_DISTRO_DISCOVERED) the same way: a distro
+// update that moves a field fails the night it ships. Skipped without it.
+func TestOpenSSLOffsets_DistroDiscovered(t *testing.T) {
+	dir := os.Getenv("KLOAK_OPENSSL_DISTRO_DISCOVERED")
+	if dir == "" {
+		t.Skip("KLOAK_OPENSSL_DISTRO_DISCOVERED not set (the OpenSSL nightly sets it to its distro results)")
+	}
+	paths, err := filepath.Glob(filepath.Join(dir, "*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) == 0 {
+		t.Fatalf("no distro results in %s", dir)
+	}
+	for _, p := range paths {
+		t.Run(strings.TrimSuffix(filepath.Base(p), ".json"), func(t *testing.T) {
+			checkOpenSSLDistroResult(t, p)
+		})
 	}
 }
 

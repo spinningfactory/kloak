@@ -16,6 +16,13 @@ name: OpenSSL Versions Nightly
 #                  and fail on any difference. Catches struct-layout drift in
 #                  patch releases: 4.1.1 moved SSL_CONNECTION.rlayer by 8 bytes,
 #                  and the 4.1 row then read the read record layer.
+#      distro    — discover the system libssl of common distro base images
+#                  (tools/openssl-offsets/distro/images.txt) from each distro's
+#                  own debug info, both arches, and check every build against
+#                  the offsets kloak looks up for its version. Distros ship
+#                  upstream's version string with their own patches: Ubuntu
+#                  24.04's 3.0.13 moved PROV_AES_GCM_CTX.ks (an AVX-512 GCM
+#                  backport), and every rewrite on it failed the GCM gate.
 #      prerelease-canary — run discovery on the newest pre-release of an
 #                  unreleased minor and fail if its result is unusable, so an
 #                  upstream refactor is handled weeks before watcher's PR.
@@ -207,6 +214,65 @@ jobs:
           ls discovered
           KLOAK_OPENSSL_DISCOVERED="$PWD/discovered" \
             go test -count=1 -run 'TestOpenSSLOffsets_Discovered' -v ./pkg/ebpf/
+
+  # ────────────────────────────────────────────────────────────────────
+  # (1a') Distro builds — the system libssl of each image in
+  # tools/openssl-offsets/distro/images.txt, read from the distro's own
+  # debug-info packages (both arches: the image runs natively and fetches the
+  # other arch's packages), against the offsets kloak looks up for its version
+  # (TestOpenSSLOffsets_DistroDiscovered). A distro update that moves a field
+  # fails here the night it ships. A difference from the committed result
+  # (tools/openssl-offsets/results/distro/) that kloak still handles, such as
+  # a new package revision, is only listed.
+  distro:
+    name: Check distro OpenSSL builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Install clang for eBPF, gdb-multiarch
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libbpf-dev gdb-multiarch binutils jq
+
+      - name: Generate eBPF bindings
+        run: KLOAK_TARGET_ARCH=x86 go generate ./pkg/ebpf/
+
+      - name: Discover the distro builds
+        run: tools/openssl-offsets/distro/discover.sh discovered-distro
+
+      - name: Compare with the offsets kloak uses
+        run: |
+          KLOAK_OPENSSL_DISTRO_DISCOVERED="$PWD/discovered-distro" \
+            go test -count=1 -run 'TestOpenSSLOffsets_DistroDiscovered' -v ./pkg/ebpf/
+
+      - name: List differences from the committed results
+        if: always()
+        run: |
+          for f in discovered-distro/*.json; do
+            c=tools/openssl-offsets/results/distro/$(basename "$f")
+            if [ ! -f "$c" ]; then echo "::notice::$(basename "$f"): no committed result"; continue; fi
+            if ! diff <(jq -S 'del(.build_ids, .packages)' "$c") <(jq -S 'del(.build_ids, .packages)' "$f") >/dev/null; then
+              echo "::warning::$(basename "$f"): layout differs from the committed result"
+              diff <(jq -S 'del(.build_ids, .packages)' "$c") <(jq -S 'del(.build_ids, .packages)' "$f") || true
+            elif ! diff <(jq -S .packages "$c") <(jq -S .packages "$f") >/dev/null; then
+              echo "::notice::$(basename "$f"): new packages $(jq -c .packages "$f"), same layout"
+            fi
+          done
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: openssl-offsets-distro
+          path: discovered-distro/
+          if-no-files-found: ignore
 
   # ────────────────────────────────────────────────────────────────────
   # (1b) Pre-release canary — discovery for the newest pre-release of a minor
