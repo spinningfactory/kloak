@@ -226,6 +226,10 @@ func main() {
 			MinVersion:   tls.VersionTLS12,
 		},
 		ReadHeaderTimeout: 10 * time.Second,
+		// The e2e sends secrets of up to 1 MiB (kloak's limit) as headers,
+		// up to three copies a request: past the default 1 MiB. It also
+		// sets the HTTP/2 SETTINGS_MAX_HEADER_LIST_SIZE the echo advertises.
+		MaxHeaderBytes: 8 << 20,
 	}
 
 	// ListenAndServeTLS with empty cert/key paths uses TLSConfig.Certificates.

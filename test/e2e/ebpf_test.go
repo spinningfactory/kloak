@@ -631,9 +631,12 @@ const defaultE2EMaxSecretLen = 64 << 10
 // e2eSecretLengths are the secret lengths the length cases try: the short
 // ones, the boundary of the data plane's limit before kloak#383, and the sizes where a secret no
 // longer fits one segment (~1.4 KB), Go's first records (~1.2-2.4 KB), one
-// TLS record (16 KiB of plaintext), and up to the default per-secret
-// maximum of kloak#383 (64 KiB).
-var e2eSecretLengths = []int{8, 16, 21, 42, 100, 127, 128, 129, 1024, 4096, 16383, 16384, 16385, 65536}
+// TLS record (16 KiB of plaintext), up to the default per-secret maximum of
+// kloak#383 (64 KiB), and past it up to the hard limit (1 MiB, Kubernetes'
+// limit on a Secret: secrets.MaxLenLimit), which run only with
+// E2E_MAX_SECRET_LEN raised (the nightly 1 MiB job).
+var e2eSecretLengths = []int{8, 16, 21, 42, 100, 127, 128, 129, 1024, 4096, 16383, 16384, 16385, 65536,
+	128 << 10, 256 << 10, 512 << 10, 1 << 20}
 
 // e2eMaxSecretLen returns E2E_MAX_SECRET_LEN, or defaultE2EMaxSecretLen.
 func e2eMaxSecretLen(t *testing.T) int {
@@ -709,6 +712,7 @@ func TestEBPFSecretLengths(t *testing.T) {
 
 			assertShadowSecret(t, "secret-allowed", allowedData)
 			assertShadowSecret(t, "secret-blocked", blockedData)
+			logEventsDuring(t)
 
 			demoManifest := filepath.Join(repoRoot, "examples", "demo-python-raw-tls", "deployment.yaml")
 			if err := applyManifest(t, demoManifest); err != nil {
@@ -733,7 +737,10 @@ func TestEBPFSecretLengths(t *testing.T) {
 			blockedCheck := blocked[:min(len(blocked), 20)]
 
 			// Poll app logs for the allowed secret. Each request logs four
-			// lines; 40 keep the last ten.
+			// lines; 40 keep the last ten. The runtime keeps a line longer
+			// than 16 KiB as 16 KiB entries, which --tail counts: the echo
+			// line (twice the secret) takes some more.
+			tail := strconv.Itoa(40 + 3*(2*n/(16<<10)+1))
 			pollCtx, pollCancel := context.WithTimeout(context.Background(), 90*time.Second)
 			defer pollCancel()
 			var out string
@@ -745,7 +752,7 @@ func TestEBPFSecretLengths(t *testing.T) {
 					t.Fatalf("allowed secret (%d bytes) not rewritten in full: %q... not echoed", n, wantAllowed[:min(len(wantAllowed), 40)])
 				default:
 				}
-				out, _ = kubectl("logs", "-n", testNamespace, "-l", "app=demo-python-raw-tls", "--tail=40")
+				out, _ = kubectl("logs", "-n", testNamespace, "-l", "app=demo-python-raw-tls", "--tail="+tail)
 				if strings.Contains(out, wantAllowed) {
 					break
 				}
