@@ -198,8 +198,7 @@ struct {
 // ledger_decide's walk over the pieces of a write's references that a record
 // holds (ledger_decide_step): the reference and piece next, and what it found.
 struct ledger_decide_cur {
-  struct ledger_rec_layout l; // the record's layout
-  struct ledger_cursor cur;   // the cursor at its header
+  struct ledger_cursor cur;   // the cursor at its header (layout: ledger_pkt.layout)
   __u32 rec_end;              // write offset after its plaintext
   __u32 n_refs;               // the write's references
   __u32 k;                    // reference next
@@ -225,6 +224,7 @@ struct ledger_pkt {
   __u32 me;              // ledger_conn.owner value: CPU + 1
   __u32 rec_new_taint;   // refs the pending record tainted, cleared if it is decided
   struct ledger_rec rec; // the record being decided
+  struct ledger_rec_layout layout; // layout of the record at the cursor (for ledger_decide)
   struct ledger_slot slot; // a slot being adopted
   struct ledger_decide_cur dc; // ledger_decide's walk over the write's pieces
 };
@@ -485,6 +485,21 @@ struct ledger_follow_ctx {
   int result;
 };
 
+// ledger_sock is the segment's socket, as sk_storage needs it.
+static __always_inline struct bpf_sock *ledger_sock(struct __sk_buff *skb) {
+  struct bpf_sock *sk = skb->sk;
+  return sk ? bpf_sk_fullsock(sk) : NULL;
+}
+
+// ledger_get returns the connection's ledger, or NULL when it has none.
+static __always_inline struct ledger_conn *ledger_get(struct __sk_buff *skb,
+                                                      const struct ledger_key *key) {
+  if (ledger_storage_hash)
+    return bpf_map_lookup_elem(&ledger_conns, key);
+  struct bpf_sock *sk = ledger_sock(skb);
+  return sk ? bpf_sk_storage_get(&ledger_sk, sk, NULL, 0) : NULL;
+}
+
 // Steps of ledger_decide's walk: a piece added, or a reference finished, per
 // step; past GHASH_JOB_MAX_SPANS pieces it stops.
 #define LEDGER_DECIDE_STEPS (XOR_MAX_REFS * (GHASH_JOB_MAX_SPANS + 2) + 1)
@@ -513,7 +528,7 @@ static int ledger_decide_step(__u32 i, struct ledger_decide_ctx *c) {
   struct ledger_piece pc;
   if (!next) {
     d->j++;
-    if (!ledger_rec_piece(&d->cur, &d->l, woff, plen, &pc))
+    if (!ledger_rec_piece(&d->cur, &p->layout, woff, plen, &pc))
       return 0;
     d->refs_here |= 1u << k;
     if ((d->refused >> k) & 1) {
@@ -553,15 +568,23 @@ static int ledger_decide_step(__u32 i, struct ledger_decide_ctx *c) {
   return 0;
 }
 
-// ledger_decide works out the record at the cursor (layout l) of the write w:
-// its pieces of w's placeholders. Returns 1 when its GHASH job is filled (the
-// cursor already past it), 0 when there is nothing to decide or it was
-// refused (the cursor past it too), -1 when it must wait (no tail call left
-// for this skb: the cursor stays at its header).
-static __always_inline int ledger_decide(struct ledger_pkt *p,
-                                         struct ledger_conn *lc,
-                                         struct ledger_write *w,
-                                         const struct ledger_rec_layout *l) {
+// ledger_decide works out the record at the cursor (layout in p->layout) of the
+// current write: its pieces of the write's placeholders. Global function (KLOAK_GLOBAL_FN):
+// verified once on its own rather than per incoming branch state of
+// ledger_follow_step. Returns 1 when its GHASH job is filled (the cursor
+// already past it), 0 when there is nothing to decide or it was refused (the
+// cursor past it too), -1 when it must wait (no tail call left for this skb:
+// the cursor stays at its header).
+KLOAK_GLOBAL_FN int ledger_decide(struct __sk_buff *skb) {
+  __u32 z = 0;
+  struct ledger_pkt *p = bpf_map_lookup_elem(&ledger_pkt_scratch, &z);
+  if (!p)
+    return 0;
+  struct ledger_conn *lc = ledger_get(skb, &p->key);
+  if (!lc)
+    return 0;
+  struct ledger_write *w = ledger_cur_write(lc);
+  const struct ledger_rec_layout *l = &p->layout;
   struct ledger_rec *r = &p->rec;
   r->hdr_seq = lc->cur.hdr_seq;
   r->end_off = l->end_off;
@@ -570,7 +593,6 @@ static __always_inline int ledger_decide(struct ledger_pkt *p,
   r->expires_at = w->slot.created_at + LEDGER_REC_TTL_NS;
   __u32 n_refs = w->slot.n_refs;
   __u32 refs_here = 0, first = r->tag_seq;
-  __u32 z = 0;
   struct ghash_job *job = bpf_map_lookup_elem(&ghash_job, &z);
   if (!job)
     return 0;
@@ -580,7 +602,6 @@ static __always_inline int ledger_decide(struct ledger_pkt *p,
   // bpf_loop: the verifier would walk a loop over references and pieces
   // once per path through it.
   struct ledger_decide_cur *d = &p->dc;
-  __builtin_memcpy(&d->l, l, sizeof(d->l));
   d->cur = lc->cur;
   d->rec_end = lc->cur.pt_done + l->pt_len;
   d->n_refs = n_refs;
@@ -716,8 +737,8 @@ static int ledger_follow_step(__u32 i, struct ledger_follow_ctx *c) {
     w->slot.version = nonce ? TLS_VERSION_1_2 : TLS_VERSION_1_3;
     w->slot.nonce_len = (__u8)nonce;
   }
-  struct ledger_rec_layout l;
-  int kind = ledger_parse_rec(lc->acc.b, w->slot.version, w->slot.nonce_len, &l);
+  int kind = ledger_parse_rec(lc->acc.b, w->slot.version, w->slot.nonce_len,
+                              &p->layout);
   if (kind == LEDGER_REC_INVALID) {
     ledger_lose(lc, LDG_LOST_INVALID);
     return 0;
@@ -745,18 +766,20 @@ static int ledger_follow_step(__u32 i, struct ledger_follow_ctx *c) {
   // up to LEDGER_MEMBIO_SCAN.
   if (membio && w->slot.frag) {
     if (kind != LEDGER_REC_APPDATA ||
-        l.pt_len != ledger_membio_rec_len(lc->cur.pt_done, w->slot.write_len,
-                                          w->slot.frag)) {
+        p->layout.pt_len != ledger_membio_rec_len(lc->cur.pt_done,
+                                                  w->slot.write_len,
+                                                  w->slot.frag)) {
       ledger_lose(lc, LDG_MEMBIO_MISFIT);
       return 0;
     }
   } else if ((kind == LEDGER_REC_APPDATA &&
-              !ledger_rec_fits_write(lc->cur.pt_done, w->slot.write_len, l.pt_len,
-                                     ledger_min_fragment)) ||
+              !ledger_rec_fits_write(lc->cur.pt_done, w->slot.write_len,
+                                     p->layout.pt_len, ledger_min_fragment)) ||
              (kind == LEDGER_REC_OTHER && lc->cur.pt_done != 0)) {
     if (membio && kind == LEDGER_REC_APPDATA && lc->cur.pt_done == 0 &&
-        l.pt_len < ledger_min_fragment && ++w->scanned < LEDGER_MEMBIO_SCAN) {
-      lc->cur.hdr_seq += l.end_off;
+        p->layout.pt_len < ledger_min_fragment &&
+        ++w->scanned < LEDGER_MEMBIO_SCAN) {
+      lc->cur.hdr_seq += p->layout.end_off;
       ledger_hdr_acc_reset(&lc->acc);
       return 0;
     }
@@ -777,13 +800,13 @@ static int ledger_follow_step(__u32 i, struct ledger_follow_ctx *c) {
 
   int d = 0;
   if (kind == LEDGER_REC_APPDATA) {
-    d = ledger_decide(p, lc, w, &l);
+    d = ledger_decide(c->skb);
     if (d < 0) {
       p->drop = 1; // the cursor stays at the header: a retransmission resumes
       return 1;
     }
   }
-  ledger_cursor_advance(&lc->cur, &l, kind);
+  ledger_cursor_advance(&lc->cur, &p->layout, kind);
   ledger_hdr_acc_reset(&lc->acc);
   if (ledger_write_done(&lc->cur, w->slot.write_len))
     ledger_pop_write(lc);
@@ -1184,21 +1207,6 @@ static __always_inline void ledger_adopt(struct ledger_pkt *p,
 }
 
 #define LEDGER_CONTINUE 1000
-
-// ledger_sock is the segment's socket, as sk_storage needs it.
-static __always_inline struct bpf_sock *ledger_sock(struct __sk_buff *skb) {
-  struct bpf_sock *sk = skb->sk;
-  return sk ? bpf_sk_fullsock(sk) : NULL;
-}
-
-// ledger_get returns the connection's ledger, or NULL when it has none.
-static __always_inline struct ledger_conn *ledger_get(struct __sk_buff *skb,
-                                                      const struct ledger_key *key) {
-  if (ledger_storage_hash)
-    return bpf_map_lookup_elem(&ledger_conns, key);
-  struct bpf_sock *sk = ledger_sock(skb);
-  return sk ? bpf_sk_storage_get(&ledger_sk, sk, NULL, 0) : NULL;
-}
 
 // ledger_create creates the connection's ledger, zeroed (last_used 0: set up
 // by ledger_begin), or returns NULL.
