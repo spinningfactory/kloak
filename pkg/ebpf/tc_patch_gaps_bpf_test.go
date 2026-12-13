@@ -46,22 +46,6 @@ type gapPhase struct {
 // tlsuprobeSpec is the build's BPF objects, read once.
 var tlsuprobeSpec = sync.OnceValues(loadTlsuprobe)
 
-// specReads reports whether a program of the build reads the map.
-func specReads(m string) bool {
-	spec, err := tlsuprobeSpec()
-	if err != nil {
-		return false
-	}
-	for _, p := range spec.Programs {
-		for _, ins := range p.Instructions {
-			if ins.Reference() == m {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func specHasMap(m string) bool {
 	spec, err := tlsuprobeSpec()
 	return err == nil && spec.Maps[m] != nil
@@ -81,10 +65,6 @@ var (
 		}}
 	phase0Uprobe = gapPhase{"phase 0 (the uprobe refuses placeholders cut at the end of a write)",
 		func() bool { return slices.Contains(debugCounterNames, "xor_placeholder_cut") }}
-	// Phase 1: placeholders verified, whole, against the secret store,
-	// which the data plane then reads (secret-store defines it earlier).
-	phase1 = gapPhase{"phase 1 (placeholders verified against the secret store)",
-		func() bool { return specReads("secret_chunks") }}
 	// Phase 2: the tc ledger, with its per-socket state (ledger_sk,
 	// notes/ledger-design.md).
 	phase2 = gapPhase{"phase 2 (the tc ledger)", func() bool { return specHasMap("ledger_sk") }}

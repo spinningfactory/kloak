@@ -207,7 +207,8 @@ struct ledger_decide_cur {
   __u32 refs_here;            // references with a piece in the record
   __u32 first;                // sequence number of the first byte it changes
   __u32 overflow;             // more pieces than GHASH_JOB_MAX_SPANS
-  __u32 _pad;
+  __u32 refused;              // the write's refused_refs
+  struct xor_ref refs[XOR_MAX_REFS]; // the write's references
 };
 
 struct ledger_pkt {
@@ -490,7 +491,6 @@ struct ledger_follow_ctx {
 
 struct ledger_decide_ctx {
   struct ledger_pkt *p;
-  struct ledger_write *w;
   struct ghash_job *job;
 };
 
@@ -499,14 +499,14 @@ struct ledger_decide_ctx {
 // GHASH job.
 static int ledger_decide_step(__u32 i, struct ledger_decide_ctx *c) {
   struct ledger_pkt *p = c->p;
-  struct ledger_write *w = c->w;
   struct ghash_job *job = c->job;
   struct ledger_decide_cur *d = &p->dc;
   struct ledger_rec *r = &p->rec;
   __u32 k = d->k;
   if (k >= d->n_refs || k >= XOR_MAX_REFS)
     return 1;
-  const struct xor_ref *ref = &w->slot.refs[k & (XOR_MAX_REFS - 1)];
+  barrier_var(k); // keep the mask: older verifiers lose k's bound
+  const struct xor_ref *ref = &d->refs[k & (XOR_MAX_REFS - 1)];
   __u32 woff = 0, doff = 0;
   __u32 plen = xor_ref_piece(ref, d->j, &woff, &doff);
   int next = plen == 0 || woff >= d->rec_end;
@@ -516,16 +516,18 @@ static int ledger_decide_step(__u32 i, struct ledger_decide_ctx *c) {
     if (!ledger_rec_piece(&d->cur, &d->l, woff, plen, &pc))
       return 0;
     d->refs_here |= 1u << k;
-    if ((w->refused_refs >> k) & 1) {
+    if ((d->refused >> k) & 1) {
       ldg_inc(LDG_REFUSED_TAINT);
       next = 1;
     }
   }
   if (next) {
-    d->k = k + 1;
-    if (k + 1 < d->n_refs && k + 1 < XOR_MAX_REFS)
-      d->j = xor_ref_piece_at(&w->slot.refs[(k + 1) & (XOR_MAX_REFS - 1)],
-                              d->cur.pt_done);
+    __u32 nk = k + 1;
+    d->k = nk;
+    if (nk < d->n_refs && nk < XOR_MAX_REFS) {
+      barrier_var(nk);
+      d->j = xor_ref_piece_at(&d->refs[nk & (XOR_MAX_REFS - 1)], d->cur.pt_done);
+    }
     return 0;
   }
   if (r->n_ranges >= XOR_MAX_REFS) {
@@ -583,11 +585,13 @@ static __always_inline int ledger_decide(struct ledger_pkt *p,
   d->rec_end = lc->cur.pt_done + l->pt_len;
   d->n_refs = n_refs;
   d->k = 0;
-  d->j = xor_ref_piece_at(&w->slot.refs[0], lc->cur.pt_done);
+  d->refused = w->refused_refs;
+  __builtin_memcpy(d->refs, w->slot.refs, sizeof(d->refs));
+  d->j = xor_ref_piece_at(&d->refs[0], lc->cur.pt_done);
   d->refs_here = 0;
   d->first = first;
   d->overflow = 0;
-  struct ledger_decide_ctx dctx = {.p = p, .w = w, .job = job};
+  struct ledger_decide_ctx dctx = {.p = p, .job = job};
   bpf_loop(LEDGER_DECIDE_STEPS, ledger_decide_step, &dctx, 0);
   if (d->k < n_refs && !d->overflow)
     d->overflow = 1; // the walk did not finish
