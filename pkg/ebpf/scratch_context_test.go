@@ -75,8 +75,6 @@ func TestPerCPUScratchPerContext(t *testing.T) {
 	// The scratch maps this test is about, so that it cannot pass by
 	// finding no map at all.
 	for m, ctx := range map[string]string{
-		"scratch":              "uprobe",
-		"verify_scratch":       "uprobe",
 		"kprobe_stage":         "kprobe",
 		"ghash_engine_scratch": "tc",
 	} {
@@ -91,6 +89,16 @@ func TestPerCPUScratchPerContext(t *testing.T) {
 		}
 		if ctxs := users[m]; len(ctxs) > 1 {
 			t.Errorf("per-CPU map %s is used from several contexts: %v", m, ctxs)
+		}
+		// A uprobe program runs migrate-disabled but preemptible
+		// (bpf_prog_run_array_uprobe): another task's uprobe can run on
+		// its CPU in the middle of it, in the same context, and overwrite
+		// a per-CPU buffer it is still using (TestUprobeChainPerThread
+		// caught the prescan's read buffer and the verification's state
+		// shared that way). Its buffers are per thread (task storage).
+		// kprobe and tc programs run with preemption disabled.
+		if progs := users[m]["uprobe"]; len(progs) > 0 {
+			t.Errorf("per-CPU map %s is used by uprobe programs %v: use task storage", m, progs)
 		}
 	}
 }
@@ -108,8 +116,10 @@ func TestUprobeChainStatePerThread(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := spec.Maps["uprobe_chain"]; m == nil || m.Type != ebpf.TaskStorage {
-		t.Fatalf("uprobe_chain: %v, want a task storage map", m)
+	for _, name := range []string{"uprobe_chain", "scratch", "verify_scratch"} {
+		if m := spec.Maps[name]; m == nil || m.Type != ebpf.TaskStorage {
+			t.Fatalf("%s: %v, want a task storage map", name, m)
+		}
 	}
 	for _, name := range []string{"bpf_h_extract", "bpf_xor_path"} {
 		prog := spec.Programs[name]
