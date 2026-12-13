@@ -1,0 +1,31 @@
+{
+  "image": "registry.access.redhat.com/ubi10/ubi",
+  "arch": "arm64",
+  "openssl_version": "OpenSSL 3.5.9 29 Sep 2026",
+  "packages": [
+    "openssl-debuginfo-3.5.9-1.el10_3.aarch64.rpm",
+    "openssl-libs-3.5.9-1.el10_3.aarch64.rpm",
+    "openssl-libs-debuginfo-3.5.9-1.el10_3.aarch64.rpm"
+  ],
+  "build_ids": {
+    "libcrypto.so.3": "5008dfd446f99b3fcbc50c69fb35c2c6e1662912",
+    "libssl.so.3": "4d179daf48779503c05cb44aeb431e55b8f95bf3"
+  },
+  "chain": "4-hop",
+  "vaes_hkey1_status": "not_applicable",
+  "sizes": {
+    "PROV_GCM_CTX": 704
+  },
+  "kloak_config": {
+    "SSLToWRL": 3208,
+    "WRLToEncCtx": 4128,
+    "EncCtxToAlgctx": 176,
+    "AlgctxToH": 328,
+    "SSLToVersion": 72,
+    "SSLToWBIO": 88,
+    "AlgctxToGCMKey": 640,
+    "AlgctxToKeySched": 704,
+    "AlgctxToVAESHKey1": 0,
+    "EncCtxToEncrypt": 16
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "image": "ubuntu:22.04",
+  "arch": "arm64",
+  "openssl_version": "OpenSSL 3.0.2 15 Mar 2022",
+  "packages": [
+    "libssl3-dbgsym_3.0.2-0ubuntu1.30_arm64.ddeb",
+    "libssl3_3.0.2-0ubuntu1.31_arm64.deb"
+  ],
+  "build_ids": {
+    "libcrypto.so.3": "a0bcfbb40f1bee8281a555c908520de66eb3b799",
+    "libssl.so.3": "661e0eb56d4ac45dc3e5c193ffdfe0b598cc6be6"
+  },
+  "chain": "3-hop",
+  "vaes_hkey1_status": "not_applicable",
+  "sizes": {
+    "PROV_GCM_CTX": 704
+  },
+  "kloak_config": {
+    "SSLToWRL": 2168,
+    "WRLToEncCtx": 0,
+    "EncCtxToAlgctx": 168,
+    "AlgctxToH": 328,
+    "SSLToVersion": 0,
+    "SSLToWBIO": 24,
+    "AlgctxToGCMKey": 632,
+    "AlgctxToKeySched": 704,
+    "AlgctxToVAESHKey1": 0,
+    "EncCtxToEncrypt": 16
+  }
+}

@@ -2059,6 +2059,7 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 				OsslAlgctxToKS:        offsets.AlgctxToKeySched,
 				OsslAlgctxToVAESHKey1: offsets.AlgctxToVAESHKey1,
 				OsslEncCtxToEncrypt:   offsets.EncCtxToEncrypt,
+				OsslAlgctxToKSAlt:     offsets.AlgctxToKeySchedAlt,
 			}
 			m.pushOffsetVal(val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
@@ -2128,6 +2129,9 @@ type bpfTLSOffsets struct {
 	// OpenSSL: EVP_CIPHER_CTX → encrypt, the direction gate
 	// (ossl_enc_ctx_encrypts; 0 fails closed).
 	OsslEncCtxToEncrypt uint32
+	// OpenSSL: a distro build's PROV_AES_GCM_CTX.ks, the GCM gate's second
+	// offset (0 = none; see TLSOffsets.AlgctxToKeySchedAlt).
+	OsslAlgctxToKSAlt uint32
 }
 
 // opensslNearestRowLogged holds the OpenSSL versions already reported as
