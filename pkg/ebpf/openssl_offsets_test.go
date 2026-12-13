@@ -273,20 +273,40 @@ func TestOpenSSLOffsets_Discovered(t *testing.T) {
 	}
 }
 
+// newestOpenSSLRow is the newest row of maj.minor in opensslOffsetTable.
+func newestOpenSSLRow(t *testing.T, maj, minor int) string {
+	t.Helper()
+	best := -1
+	for v := range opensslOffsetTable {
+		if rmaj, rmin, rpatch, ok := parseOpenSSLVersion(v); ok && rmaj == maj && rmin == minor && rpatch > best {
+			best = rpatch
+		}
+	}
+	if best < 0 {
+		t.Fatalf("no row of OpenSSL %d.%d", maj, minor)
+	}
+	return fmt.Sprintf("%d.%d.%d", maj, minor, best)
+}
+
 // TestLookupOpenSSLOffsets pins the rows releases get: their own, else the
 // nearest release of their minor, preferring the newest one before them.
+// The nightly (openssl-offsets.yml) adds each new release's row, so a
+// release "newer than every row" is a patch that never ships (.99), whose
+// row is the newest of its minor, whatever that is by then.
 func TestLookupOpenSSLOffsets(t *testing.T) {
 	for _, tt := range []struct {
 		version, row string
 	}{
 		{"4.1.1", "4.1.1"},
 		{"4.1.0", "4.1.0"},
-		{"4.1.2", "4.1.1"},     // unknown patch: newest release before it
-		{"4.1.2-dev", "4.1.1"}, // a suffix does not make it 4.1.2's own
-		{"3.0.22", "3.0.16"},   // newer than every row of its minor
-		{"3.0.13", "3.0.16"},   // older than every row (Ubuntu 24.04): the oldest after it
-		{"3.5.5", "3.5.0"},     // statically linked into Node.js
-		{"4.0.4", "4.0.1"},
+		{"4.1.1-dev", "4.1.1"}, // a suffix: its release's row
+		{"3.0.16", "3.0.16"},
+		{"3.0.99", newestOpenSSLRow(t, 3, 0)}, // newer than every row of its minor
+		{"4.0.99", newestOpenSSLRow(t, 4, 0)},
+		{"4.1.99", newestOpenSSLRow(t, 4, 1)},
+		{"3.0.13", "3.0.16"}, // older than every row (Ubuntu 24.04): the oldest after it
+		{"3.5.5", "3.5.0"},   // statically linked into Node.js: the newest row before it
+		{"4.0.1", "4.0.1"},
 		{"3.7.0", ""}, // a minor without rows is unsupported
 		{"1.1.1w", ""},
 		{"4.1", ""}, // not a release
