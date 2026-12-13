@@ -187,6 +187,294 @@ HELPER_INLINE __u64 store_chunk_differs(const __u8 *a, const __u8 *b) {
 }
 
 // ============================================================================
+// HTTP framing inside a placeholder (kloak#383, notes/framing-design.md)
+//
+// HTTP/2 cuts a long header block into HEADERS + CONTINUATION frames and a
+// body into DATA frames, each behind a 9-byte header; HTTP/1.1 chunked
+// coding puts a chunk-size line between chunks. A long placeholder is then
+// not contiguous in the TLS plaintext: its bytes come in pieces with framing
+// (a gap) between them. The prescan verifies the pieces against the shadow
+// and takes a gap only when it parses as the exact framing that can be there
+// (frame_gap_step); the gap's bytes are never patched.
+//
+// The parser takes one byte at a time, so that a gap cut by the end of a
+// write carries on in the connection's next write as this small state, and
+// so that the uprobe runs it from a bpf_loop callback (one verified step
+// rather than a loop the verifier walks byte by byte).
+// ============================================================================
+
+#define FRAME_GAP_MAX 64 // gap bytes at most (control frames and padding included)
+#define FRAME_GAP_MAX_CTRL 3 // HTTP/2 control frames a gap may hold
+
+// The framing a run of pieces is cut by (frame_gap.kind).
+#define FRAME_KIND_NONE 0    // no gap seen yet: any
+#define FRAME_KIND_H2_DATA 1 // HTTP/2 DATA frames (a body)
+#define FRAME_KIND_H2_CONT 2 // HTTP/2 CONTINUATION frames (a header block)
+#define FRAME_KIND_CHUNKED 3 // HTTP/1.1 chunked coding
+
+// frame_gap_step's results.
+#define FRAME_GAP_MORE 0        // the byte was taken: the gap goes on
+#define FRAME_GAP_OK 1          // the byte ended the gap: the next one is a payload's
+#define FRAME_GAP_BAD 2         // not framing that can be there
+#define FRAME_GAP_STREAM 3      // a frame of the run's kind for another HTTP/2 stream
+#define FRAME_GAP_INTERLEAVED 4 // another stream's or kind's frame (HEADERS, RST_STREAM...)
+#define FRAME_GAP_LONG 5        // more than FRAME_GAP_MAX bytes, or FRAME_GAP_MAX_CTRL control frames
+#define FRAME_GAP_END 6         // the last chunk (size 0)
+
+#define FRAME_ST_ZERO 0    // the previous frame's padding: zero bytes
+#define FRAME_ST_START 1   // the gap's first byte decides HTTP/2 or chunked
+#define FRAME_ST_H2_HDR 2  // an HTTP/2 frame header, byte hi
+#define FRAME_ST_H2_SKIP 3 // a control frame's payload
+#define FRAME_ST_H2_PAD 4  // a PADDED DATA frame's pad length
+#define FRAME_ST_C_LF1 5   // chunked: the LF after the previous chunk's CR
+#define FRAME_ST_C_HEX0 6  // the size's first hex digit
+#define FRAME_ST_C_HEX 7   // more hex digits, BWS, ';' or CR
+#define FRAME_ST_C_WS 8    // BWS before ';'
+#define FRAME_ST_C_EXT 9   // a chunk extension, to CR
+#define FRAME_ST_C_LF2 10  // the size line's LF
+
+#define H2_FRAME_DATA 0x0
+#define H2_FRAME_HEADERS 0x1
+#define H2_FRAME_SETTINGS 0x4
+#define H2_FRAME_PING 0x6
+#define H2_FRAME_WINDOW_UPDATE 0x8
+#define H2_FRAME_CONTINUATION 0x9
+#define H2_FLAG_END_STREAM 0x1
+#define H2_FLAG_ACK 0x1
+#define H2_FLAG_END_HEADERS 0x4
+#define H2_FLAG_PADDED 0x8
+
+struct frame_gap {
+  __u32 pos;     // gap bytes taken
+  __u32 val;     // HTTP/2: the frame's length, then its payload's; chunked: the size
+  __u32 skip;    // a control frame's payload bytes left
+  __u32 sid;     // in: the run's HTTP/2 stream (0: none yet); out: the gap's
+  __u32 fsid;    // the stream of the frame header being read
+  __u8 kind;     // in: the run's FRAME_KIND_*; out: the gap's
+  __u8 st;       // FRAME_ST_*
+  __u8 hi;       // byte of the frame header, or hex digits, read
+  __u8 type;     // the frame header's type
+  __u8 flags;    // its flags
+  __u8 ctrl;     // control frames taken
+  __u8 pad;      // out, PADDED: padding bytes after the payload
+  __u8 zeros;    // the previous frame's padding still to take
+  __u8 last;     // out: END_STREAM / END_HEADERS: the value must end in this payload
+  __u8 _gpad[3];
+};
+
+// frame_gap_begin starts a gap of a run of kind `kind` on HTTP/2 stream
+// `sid` (0 and FRAME_KIND_NONE before the run's first gap), behind `zeros`
+// bytes of padding of the frame before it.
+HELPER_INLINE void frame_gap_begin(struct frame_gap *g, __u8 kind, __u32 sid,
+                                   __u8 zeros) {
+  __builtin_memset(g, 0, sizeof(*g));
+  g->kind = kind;
+  g->sid = sid;
+  g->zeros = zeros;
+  g->st = zeros ? FRAME_ST_ZERO : FRAME_ST_START;
+}
+
+HELPER_INLINE int frame_hex(__u8 c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+// frame_h2_header_done checks the HTTP/2 frame header just read (RFC 9113
+// §4.1, §6): a control frame that may sit between two DATA frames (stream 0
+// SETTINGS, PING; WINDOW_UPDATE of any stream) is skipped, a DATA or
+// CONTINUATION frame of the run's kind and stream ends the gap. A header
+// block (CONTINUATION) admits no other frame between its parts (§6.10).
+HELPER_INLINE int frame_h2_header_done(struct frame_gap *g) {
+  __u32 len = g->val;
+  __u8 t = g->type, f = g->flags;
+  if (t == H2_FRAME_DATA || t == H2_FRAME_CONTINUATION) {
+    if (g->fsid == 0)
+      return FRAME_GAP_BAD;
+    if (g->sid && g->fsid != g->sid)
+      return FRAME_GAP_STREAM;
+    g->sid = g->fsid;
+    g->kind = t == H2_FRAME_DATA ? FRAME_KIND_H2_DATA : FRAME_KIND_H2_CONT;
+    g->last = t == H2_FRAME_DATA ? (f & H2_FLAG_END_STREAM) != 0
+                                 : (f & H2_FLAG_END_HEADERS) != 0;
+    if (t == H2_FRAME_DATA && (f & H2_FLAG_PADDED)) {
+      g->st = FRAME_ST_H2_PAD;
+      return FRAME_GAP_MORE;
+    }
+    if (len == 0)
+      return FRAME_GAP_BAD; // no payload: the value cannot go on in it
+    return FRAME_GAP_OK;
+  }
+  if (g->ctrl >= FRAME_GAP_MAX_CTRL)
+    return FRAME_GAP_LONG;
+  g->ctrl++;
+  if (t == H2_FRAME_SETTINGS) {
+    if (g->fsid || len % 6 || ((f & H2_FLAG_ACK) && len))
+      return FRAME_GAP_BAD;
+  } else if (t == H2_FRAME_PING) {
+    if (g->fsid || len != 8)
+      return FRAME_GAP_BAD;
+  } else if (len != 4) { // WINDOW_UPDATE
+    return FRAME_GAP_BAD;
+  }
+  g->skip = len;
+  g->hi = 0;
+  g->val = 0;
+  g->st = len ? FRAME_ST_H2_SKIP : FRAME_ST_H2_HDR;
+  return FRAME_GAP_MORE;
+}
+
+// frame_h2_hdr_byte takes byte g->hi of an HTTP/2 frame header.
+HELPER_INLINE int frame_h2_hdr_byte(struct frame_gap *g, __u8 c) {
+  __u8 i = g->hi++;
+  if (i < 3) {
+    g->val = (g->val << 8) | c;
+  } else if (i == 3) {
+    g->type = c;
+    if (c == H2_FRAME_CONTINUATION) {
+      if (g->kind == FRAME_KIND_H2_DATA || g->ctrl)
+        return FRAME_GAP_BAD;
+    } else if (g->kind == FRAME_KIND_H2_CONT) {
+      return FRAME_GAP_BAD; // nothing else inside a header block
+    } else if (c != H2_FRAME_DATA && c != H2_FRAME_SETTINGS &&
+               c != H2_FRAME_PING && c != H2_FRAME_WINDOW_UPDATE) {
+      return FRAME_GAP_INTERLEAVED;
+    }
+  } else if (i == 4) {
+    __u8 ok = g->type == H2_FRAME_DATA         ? (H2_FLAG_END_STREAM | H2_FLAG_PADDED)
+              : g->type == H2_FRAME_CONTINUATION ? H2_FLAG_END_HEADERS
+              : g->type == H2_FRAME_WINDOW_UPDATE ? 0
+                                                  : H2_FLAG_ACK;
+    if (c & ~ok)
+      return FRAME_GAP_BAD;
+    g->flags = c;
+  } else {
+    if (i == 5 && (c & 0x80))
+      return FRAME_GAP_BAD; // the reserved bit
+    g->fsid = (g->fsid << 8) | c;
+    if (i == 8)
+      return frame_h2_header_done(g);
+  }
+  return FRAME_GAP_MORE;
+}
+
+// frame_gap_step takes the gap's next byte c and returns FRAME_GAP_MORE,
+// FRAME_GAP_OK (c was its last byte: g->val is the payload's length,
+// g->pad its padding, g->kind and g->sid the run's) or a refusal.
+//
+// The gap's first byte tells the framing apart: chunked coding starts with
+// the CR ending the previous chunk, an HTTP/2 frame header with its length's
+// top byte (CR only for a frame of 832 KiB or more: refused as chunked
+// framing that does not parse). Accepted:
+//   HTTP/2: up to FRAME_GAP_MAX_CTRL control frames, then a DATA (flags in
+//     END_STREAM | PADDED) or CONTINUATION (END_HEADERS) frame header with
+//     the R bit 0 and a stream other than 0 (the run's, once it has one),
+//     a payload of at least one byte;
+//   chunked: CRLF, 1 to 8 hex digits, an optional `BWS ; ext` of visible
+//     ASCII, SP and HTAB, CRLF.
+HELPER_INLINE int frame_gap_step(struct frame_gap *g, __u8 c) {
+  if (g->pos >= FRAME_GAP_MAX)
+    return FRAME_GAP_LONG;
+  g->pos++;
+  switch (g->st) {
+  case FRAME_ST_ZERO:
+    if (c)
+      return FRAME_GAP_BAD; // padding octets are zero (RFC 9113 §6.1)
+    if (--g->zeros == 0)
+      g->st = FRAME_ST_START;
+    return FRAME_GAP_MORE;
+  case FRAME_ST_START:
+    if (g->kind == FRAME_KIND_CHUNKED || (g->kind == FRAME_KIND_NONE && c == '\r')) {
+      if (c != '\r')
+        return FRAME_GAP_BAD;
+      g->kind = FRAME_KIND_CHUNKED;
+      g->st = FRAME_ST_C_LF1;
+      return FRAME_GAP_MORE;
+    }
+    g->st = FRAME_ST_H2_HDR;
+    g->hi = 0;
+    g->val = 0;
+    return frame_h2_hdr_byte(g, c); // c is the header's first byte
+  case FRAME_ST_H2_HDR:
+    return frame_h2_hdr_byte(g, c);
+  case FRAME_ST_H2_SKIP:
+    if (--g->skip == 0) {
+      g->st = FRAME_ST_H2_HDR;
+      g->hi = 0;
+      g->val = 0;
+      g->fsid = 0;
+    }
+    return FRAME_GAP_MORE;
+  case FRAME_ST_H2_PAD:
+    if ((__u32)c + 2 > g->val)
+      return FRAME_GAP_BAD; // the padding leaves no payload byte
+    g->pad = c;
+    g->val -= (__u32)c + 1;
+    return FRAME_GAP_OK;
+  case FRAME_ST_C_LF1:
+    if (c != '\n')
+      return FRAME_GAP_BAD;
+    g->st = FRAME_ST_C_HEX0;
+    return FRAME_GAP_MORE;
+  case FRAME_ST_C_HEX0: {
+    int d = frame_hex(c);
+    if (d < 0)
+      return FRAME_GAP_BAD;
+    g->val = d;
+    g->hi = 1;
+    g->st = FRAME_ST_C_HEX;
+    return FRAME_GAP_MORE;
+  }
+  case FRAME_ST_C_HEX: {
+    int d = frame_hex(c);
+    if (d >= 0) {
+      if (g->hi >= 8)
+        return FRAME_GAP_BAD;
+      g->val = (g->val << 4) | (__u32)d;
+      g->hi++;
+      return FRAME_GAP_MORE;
+    }
+    if (c == ' ' || c == '\t') {
+      g->st = FRAME_ST_C_WS;
+      return FRAME_GAP_MORE;
+    }
+    if (c == ';') {
+      g->st = FRAME_ST_C_EXT;
+      return FRAME_GAP_MORE;
+    }
+    if (c == '\r') {
+      g->st = FRAME_ST_C_LF2;
+      return FRAME_GAP_MORE;
+    }
+    return FRAME_GAP_BAD;
+  }
+  case FRAME_ST_C_WS:
+    if (c == ' ' || c == '\t')
+      return FRAME_GAP_MORE;
+    if (c == ';') {
+      g->st = FRAME_ST_C_EXT;
+      return FRAME_GAP_MORE;
+    }
+    return FRAME_GAP_BAD;
+  case FRAME_ST_C_EXT:
+    if (c == '\r') {
+      g->st = FRAME_ST_C_LF2;
+      return FRAME_GAP_MORE;
+    }
+    return (c == '\t' || (c >= 0x20 && c <= 0x7e)) ? FRAME_GAP_MORE : FRAME_GAP_BAD;
+  case FRAME_ST_C_LF2:
+    if (c != '\n')
+      return FRAME_GAP_BAD;
+    return g->val ? FRAME_GAP_OK : FRAME_GAP_END;
+  }
+  return FRAME_GAP_BAD;
+}
+
+// ============================================================================
 // GF(2^128) arithmetic for AES-GCM GHASH tag recomputation.
 // Uses the GHASH convention: MSB-first bit ordering within bytes,
 // irreducible polynomial x^128 + x^7 + x^2 + x + 1 (R = 0xe1000...0).

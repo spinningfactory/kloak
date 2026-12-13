@@ -209,6 +209,23 @@ var debugEvents = []dataplaneEvent{
 	// An OpenSSL GCM context passed the self-pointer gate at a distro
 	// build's key schedule offset (Ubuntu 24.04's 3.0.13): its H is used.
 	{"ossl_gcm_gate_alt", eventInfo},
+	// A placeholder cut by HTTP framing (HTTP/2 frame headers, chunk-size
+	// lines) referenced around it: rewritten.
+	{"xor_framed_h2", eventInfo},
+	{"xor_framed_chunked", eventInfo},
+	// A placeholder cut by bytes that are not the framing that can be there,
+	// by a frame of another stream or kind, by framing longer than a gap may
+	// be, or that goes on past its stream's end; or one needing more
+	// references, pieces per TLS record or walk steps than a write has: it
+	// (its rest, for one begun in an earlier write) goes out as written.
+	{"xor_gap_bad", eventUnrewritten},
+	{"xor_gap_stream", eventUnrewritten},
+	{"xor_gap_interleaved", eventUnrewritten},
+	{"xor_gap_long", eventUnrewritten},
+	{"xor_gap_end", eventUnrewritten},
+	{"xor_gap_refs", eventUnrewritten},
+	{"xor_gap_dense", eventUnrewritten},
+	{"xor_gap_steps", eventUnrewritten},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum
@@ -276,6 +293,9 @@ var ledgerEvents = []dataplaneEvent{
 	// The GHASH stage refused a record whose write's H is zero (the producer
 	// paths refuse one first): its placeholders go out as written.
 	{"ledger_refused_key", eventUnrewritten},
+	// A record with more pieces of its write's references than the GHASH
+	// stage takes: the uprobe keeps writes from that, so never expected.
+	{"ledger_refused_spans", eventUnrewritten},
 }
 
 // dataplaneEvents are the metric's events: debug_counters' then

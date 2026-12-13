@@ -194,7 +194,7 @@ func slotRefs(in *tlsuprobeLedgerInbox, i int) []ref {
 		for j, b := range r.Key.Prefix {
 			k[j] = byte(b)
 		}
-		refs = append(refs, ref{string(k[:]), r.Gen, r.WriteOff, r.DeltaOff, r.Len})
+		refs = append(refs, refOf(string(k[:]), r))
 	}
 	return refs
 }

@@ -525,13 +525,11 @@ func xorPathSetup(t *testing.T, reals ...string) (*tlsuprobeObjects, []secrets.S
 // in one write. Go's HTTP/2 framer cuts a header block larger than a frame
 // (16 KiB) into HEADERS and CONTINUATION frames, which puts a 9-byte frame
 // header between two parts of a header value's HPACK bytes; HTTP/1.1
-// chunked encoding puts a chunk-size line between two parts of a body.
-// kloak does not rewrite such a placeholder (a documented limit: see
-// TODO(kloak#383) at e2eHTTP2SecretLengths), so it must go out as the app
-// wrote it: nothing staged. Today bpf_xor_path confirms only the
-// placeholder's 8-byte key and stages its whole length, with the delta of
-// the bytes it read, framing included: tc would write the real value's
-// bytes over the frame header or chunk line, under a valid tag.
+// chunked encoding puts a chunk-size line between two parts of a body. The
+// uprobe references the placeholder's two pieces around the framing (one
+// strided reference: framing_bpf_test.go has the other cases), never its
+// bytes: tc writing the real value's bytes over a frame header or chunk
+// line would corrupt the stream under a valid tag.
 func TestXorPathPlaceholderAcrossFrames(t *testing.T) {
 	objs, snapshot, addr := xorPathSetup(t, "REAL-ACROSS-FRAMES-SECRET-VALUE")
 	s := snapshot[0]
@@ -556,25 +554,16 @@ func TestXorPathPlaceholderAcrossFrames(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := append(append(append(bytes.Clone(tc.head), tc.value[:cut]...), tc.framing...), tc.value[cut:]...)
 			got := prescanWrite(t, objs, addr, payload)
-			if len(got) == 0 {
-				t.Log("refused: nothing staged, the placeholder goes out as written")
-				return
-			}
 			v, ok := lookupPending(t, objs)
-			if !ok {
-				t.Fatal("no xor_pending entry")
+			if !ok || len(got) != 1 {
+				t.Fatalf("staged %v, want the placeholder", got)
 			}
-			off, n := int(v.Refs[0].WriteOff), int(v.Refs[0].Len)
-			framingAt := len(tc.head) + cut
-			if off != len(tc.head) || off+n <= framingAt {
-				t.Fatalf("staged %d bytes at %d: not the placeholder at %d", n, off, len(tc.head))
+			r := v.Refs[0]
+			if int(r.WriteOff) != len(tc.head) || r.DeltaOff != 0 || int(r.Len) != len(tc.value) ||
+				r.First != cut || int(r.Gap) != len(tc.framing) {
+				t.Fatalf("staged %+v: want %d bytes at %d in pieces of %d and %d, %d framing bytes apart",
+					r, len(tc.value), len(tc.head), cut, len(tc.value)-cut, len(tc.framing))
 			}
-			if phase1.landed() {
-				t.Fatalf("%s is in this build, yet %d bytes are staged at offset %d, over the %d framing bytes at %d",
-					phase1.name, n, off, len(tc.framing), framingAt)
-			}
-			t.Skipf("kloak#383 %s: staged %d bytes at offset %d, over the %d framing bytes at %d",
-				phase1.name, n, off, len(tc.framing), framingAt)
 		})
 	}
 }
