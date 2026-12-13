@@ -1,0 +1,31 @@
+{
+  "image": "alpine:3.21",
+  "arch": "arm64",
+  "openssl_version": "OpenSSL 3.3.7 7 Apr 2026",
+  "packages": [
+    "libcrypto3-3.3.7-r2.apk",
+    "libssl3-3.3.7-r2.apk",
+    "openssl-dbg-3.3.7-r2.apk"
+  ],
+  "build_ids": {
+    "libcrypto.so.3": "96665a3d2bc0ff6c33b3b0855aea7ff72a4fadf3",
+    "libssl.so.3": "d33673f97d5df3ef789ba210cff379270c41db6c"
+  },
+  "chain": "4-hop",
+  "vaes_hkey1_status": "not_applicable",
+  "sizes": {
+    "PROV_GCM_CTX": 704
+  },
+  "kloak_config": {
+    "SSLToWRL": 3056,
+    "WRLToEncCtx": 4128,
+    "EncCtxToAlgctx": 168,
+    "AlgctxToH": 328,
+    "SSLToVersion": 72,
+    "SSLToWBIO": 88,
+    "AlgctxToGCMKey": 640,
+    "AlgctxToKeySched": 704,
+    "AlgctxToVAESHKey1": 0,
+    "EncCtxToEncrypt": 16
+  }
+}

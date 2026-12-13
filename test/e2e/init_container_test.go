@@ -37,7 +37,7 @@ func TestEBPFInitContainerRewrite(t *testing.T) {
 		map[string]string{"getkloak.io/hosts": echoHost})
 	assertShadowSecret(t, secretName, map[string][]byte{"api-key": []byte(secretValue)})
 
-	pod := initContainerClientPod(podName, secretName+"-kloak", echoHost)
+	pod := initContainerClientPod(podName, "curlimages/curl:latest", secretName+"-kloak", echoHost)
 	if _, err := clientset.CoreV1().Pods(testNamespace).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("creating pod %s: %v", podName, err)
 	}
@@ -59,9 +59,9 @@ func TestEBPFInitContainerRewrite(t *testing.T) {
 
 // initContainerClientPod returns a kloak pod whose init container, "send",
 // sends the placeholder mounted from shadowSecret to the echo server at
-// host, as described in TestEBPFInitContainerRewrite. Its app container
-// exits at once.
-func initContainerClientPod(name, shadowSecret, host string) *corev1.Pod {
+// host with the curl of image, as described in TestEBPFInitContainerRewrite.
+// Its app container exits at once.
+func initContainerClientPod(name, image, shadowSecret, host string) *corev1.Pod {
 	script := fmt.Sprintf(`i=0
 while [ $i -lt 60 ]; do
   i=$((i+1))
@@ -85,13 +85,13 @@ exit 1`, host)
 			RestartPolicy: corev1.RestartPolicyNever,
 			InitContainers: []corev1.Container{{
 				Name:         "send",
-				Image:        "curlimages/curl:latest",
+				Image:        image,
 				Command:      []string{"/bin/sh", "-c", script},
 				VolumeMounts: mounts,
 			}},
 			Containers: []corev1.Container{{
 				Name:    "app",
-				Image:   "curlimages/curl:latest",
+				Image:   image,
 				Command: []string{"true"},
 			}},
 			Volumes: []corev1.Volume{{

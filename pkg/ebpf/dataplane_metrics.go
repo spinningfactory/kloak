@@ -206,6 +206,9 @@ var debugEvents = []dataplaneEvent{
 	{"membio_base_nokey", eventInfo},
 	{"membio_base_ks_mismatch", eventInfo},
 	{"membio_base_short", eventInfo},
+	// An OpenSSL GCM context passed the self-pointer gate at a distro
+	// build's key schedule offset (Ubuntu 24.04's 3.0.13): its H is used.
+	{"ossl_gcm_gate_alt", eventInfo},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum

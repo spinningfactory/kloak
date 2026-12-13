@@ -372,6 +372,7 @@ enum {
   DBG_MEMBIO_BASE_NOKEY,     // a TLS 1.3 count's first record cannot be checked (no IV offset, key unreadable): refused
   DBG_MEMBIO_BASE_KS_MISMATCH, // records of a TLS 1.3 count's lengths, none decrypting to its first write: refused
   DBG_MEMBIO_BASE_SHORT,     // a TLS 1.3 count whose first write is too short to check its record: refused
+  DBG_OSSL_GCM_GATE_ALT,     // OpenSSL: algctx passed the gcm.key self-pointer gate at a distro build's ks (ossl_algctx_to_ks_alt)
   DBG_MAX,
 };
 
@@ -1048,6 +1049,13 @@ struct tls_offsets {
   // as a memory-BIO count's first with it (membio_count_base). 0 = unknown:
   // TLS 1.3 memory-BIO writes are not rewritten.
   __u32 bssl_aead_to_fixed_nonce;
+  // OpenSSL: algctx + off → PROV_AES_GCM_CTX.ks in a distro build of the
+  // release whose GCM context differs from upstream's there, a second offset
+  // the self-pointer gate of ossl_read_gcm_h accepts. Ubuntu 24.04's 3.0.13
+  // carries the AVX-512 GCM backport (debian/patches/intel/, LP #2030784),
+  // whose fix drops PROV_GCM_CTX.ks: the key schedule sits at 696, not 704.
+  // Appended last like the fields above; 0 = none.
+  __u32 ossl_algctx_to_ks_alt;
 };
 
 #define TLS_LIB_OPENSSL 0
@@ -1077,7 +1085,10 @@ struct tls_offsets {
 // Gate: every keyed OpenSSL GCM context has gcm.key pointing at its own
 // PROV_AES_GCM_CTX.ks (CRYPTO_gcm128_init / vaes_gcm_setkey). Garbage at the
 // H offset of a non-GCM context (AES-CTR DRBG, ChaCha20, …) or of a context
-// not keyed yet cannot satisfy that self-pointer. Uncalibrated gate offsets
+// not keyed yet cannot satisfy that self-pointer. Distro builds may place ks
+// elsewhere than upstream (ossl_algctx_to_ks_alt, discovered from the
+// distro's own debug info): the gate accepts that offset too, by the same
+// exact equality, so it is as strict for them. Uncalibrated gate offsets
 // fall back to the legacy heuristic (raw H non-zero ⇒ GCM).
 //
 // H source: OpenSSL's generic and AES-NI GCM paths write GCM128_CONTEXT.H at
@@ -1100,8 +1111,11 @@ static __always_inline int ossl_read_gcm_h(__u64 algctx,
     if (bpf_probe_read_user(&h[0], 8, (void *)(algctx + o->ossl_algctx_to_gcm_key)) < 0)
       return OSSL_H_READ_FAIL;
     if (h[0] != algctx + o->ossl_algctx_to_ks) {
-      dbg_inc(DBG_OSSL_GCM_GATE_FAIL);
-      return OSSL_H_NOT_GCM;
+      if (o->ossl_algctx_to_ks_alt == 0 || h[0] != algctx + o->ossl_algctx_to_ks_alt) {
+        dbg_inc(DBG_OSSL_GCM_GATE_FAIL);
+        return OSSL_H_NOT_GCM;
+      }
+      dbg_inc(DBG_OSSL_GCM_GATE_ALT);
     }
   }
 
