@@ -2409,7 +2409,12 @@ static __always_inline int walk_add_piece(struct frame_walk *w, __u32 woff,
                                           __u32 n) {
   __u32 k = w->nref;
   if (k > 0 && k <= XOR_MAX_REFS) {
-    struct xor_ref *r = &w->refs[(k - 1) & (XOR_MAX_REFS - 1)];
+    // The masks reach the verifier only on an index hidden from clang
+    // (barrier_var): clang 21 proves k - 1 <= 3 here, drops the mask and
+    // indexes with an unbounded copy of k.
+    __u64 last = (__u64)k - 1;
+    barrier_var(last);
+    struct xor_ref *r = &w->refs[last & (XOR_MAX_REFS - 1)];
     __u32 end = r->write_off + xor_ref_extent(r);
     __u32 g = woff - end;
     if (woff > end && g <= 0xffff && w->frame_len && n <= w->frame_len) {
@@ -2431,7 +2436,9 @@ static __always_inline int walk_add_piece(struct frame_walk *w, __u32 woff,
   }
   if (k >= XOR_MAX_REFS)
     return 0;
-  struct xor_ref *r = &w->refs[k & (XOR_MAX_REFS - 1)];
+  __u64 next = k;
+  barrier_var(next);
+  struct xor_ref *r = &w->refs[next & (XOR_MAX_REFS - 1)];
   __builtin_memcpy(&r->key, &w->key, sizeof(r->key));
   r->gen = w->gen;
   xor_ref_plain(r, woff, w->doff, n);
