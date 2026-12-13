@@ -975,8 +975,21 @@ func TestTCLedgerRefusals(t *testing.T) {
 			if c.counter != "" {
 				before = ledgerCounter(t, f.objs, c.counter)
 			}
+			held := false
 			for off := 0; off < len(s.stream); off += 1448 {
-				cn.send(t, off, min(1448, len(s.stream)-off))
+				if _, ok := cn.send(t, off, min(1448, len(s.stream)-off)); !ok {
+					held = true
+				}
+			}
+			if held {
+				// A slot tc cannot read (bad checksum) holds the segments
+				// back for LEDGER_MISS_NS: TCP sends them again after it.
+				time.Sleep(15 * time.Millisecond)
+				for off := 0; off < len(s.stream); off += 1448 {
+					if _, ok := cn.send(t, off, min(1448, len(s.stream)-off)); !ok {
+						t.Fatalf("segment at %d still held back past LEDGER_MISS_NS", off)
+					}
+				}
 			}
 			want := s.stream
 			if c.patched {

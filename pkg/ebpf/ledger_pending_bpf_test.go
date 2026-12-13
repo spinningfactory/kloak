@@ -161,9 +161,11 @@ func TestTCLedgerSlotPublishedAfterNow(t *testing.T) {
 }
 
 // TestTCLedgerPendingMissing: a slot the inbox counts but tc cannot find
-// (the sweep deleted it: its connection sent nothing for 20 s) is waited
-// for LEDGER_MISS_NS, then given up (ledger_slot_lost): its write goes out
-// as written, and the writes after it are adopted and patched.
+// (not visible on this CPU yet, or deleted by the sweep: its connection sent
+// nothing for 20 s) is waited for LEDGER_MISS_NS, the segments that may
+// carry it held back (ledger_pending_wait_drop), then given up
+// (ledger_slot_lost): its write goes out as written, and the writes after
+// it are adopted and patched.
 func TestTCLedgerPendingMissing(t *testing.T) {
 	f := newLedgerFixture(t)
 	rng := rand.New(rand.NewPCG(383, 42))
@@ -184,9 +186,22 @@ func TestTCLedgerPendingMissing(t *testing.T) {
 	}
 	want[1] = recs[1].plaintext // goes out as written
 	lost := ledgerCounter(t, f.objs, "ledger_slot_lost")
+	held := ledgerCounter(t, f.objs, "ledger_pending_wait_drop")
 	out := c.send(t, c.segments(recs[0].wire, recs[0].seq)...)
-	out = append(out, c.send(t, c.segments(recs[1].wire, recs[1].seq)...)...)
+	for _, fr := range c.segments(recs[1].wire, recs[1].seq) {
+		ret, err := c.objs.TcEgressPatch.Run(&ciliumebpf.RunOptions{Data: fr, DataOut: make([]byte, len(fr))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ret != tcShot {
+			t.Fatalf("write 2's segment: verdict %d, want it held back while its slot is awaited", int32(ret))
+		}
+	}
+	if d := ledgerCounter(t, f.objs, "ledger_pending_wait_drop") - held; d != 1 {
+		t.Errorf("ledger_pending_wait_drop +%d, want +1", d)
+	}
 	time.Sleep(15 * time.Millisecond) // LEDGER_MISS_NS
+	out = append(out, c.send(t, c.segments(recs[1].wire, recs[1].seq)...)...) // TCP sends it again
 	out = append(out, c.send(t, c.segments(recs[2].wire, recs[2].seq)...)...)
 	if v := c.judge(t, out, recs, want); !v.is(recPatched, recOriginal, recPatched) {
 		t.Fatalf("want write 1 patched, 2 as written, 3 patched: %s", v)

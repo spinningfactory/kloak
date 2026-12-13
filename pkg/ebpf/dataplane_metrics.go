@@ -240,6 +240,9 @@ var ledgerEvents = []dataplaneEvent{
 	// The GHASH stage refused a record whose write's H is zero (the producer
 	// paths refuse one first): its placeholders go out as written.
 	{"ledger_refused_key", eventUnrewritten},
+	// A segment past the writes tc adopted while the next one the inbox
+	// counts cannot be read from the pool yet: held back (LEDGER_MISS_NS).
+	{"ledger_pending_wait_drop", eventDropped},
 }
 
 // dataplaneEvents are the metric's events: debug_counters' then

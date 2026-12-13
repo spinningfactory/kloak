@@ -91,6 +91,7 @@ enum {
   LDG_CHAIN_LOST,      // a stage found the scratch taken over by another chain: dropped
   LDG_STALE_CHAIN,     // a chain older than LEDGER_OWNER_STALE_NS taken over on this CPU
   LDG_REFUSED_KEY,     // record refused by the GHASH stage: the write's H is zero
+  LDG_PENDING_WAIT_DROP, // segment past the adopted writes while the next one is not readable: dropped
   LDG_MAX,
 };
 
@@ -662,6 +663,16 @@ static int ledger_follow_step(__u32 i, struct ledger_follow_ctx *c) {
       }
       if (in)
         ledger_adopt(p, lc);
+      // The inbox counts a write the pool cannot give yet (not visible on
+      // this CPU yet, or torn): the rest of the segment may be its records.
+      // Held back until it is adopted, or given up (LEDGER_MISS_NS).
+      if (in && lc->w_count == 0 && ledger_pending_writes(p, lc) &&
+          (lc->state == LEDGER_NEW ||
+           ledger_seg_vs_hdr(lc->cur.hdr_seq, p->pkt_seq, p->pkt_len) != LEDGER_SEG_BEFORE)) {
+        ldg_inc(LDG_PENDING_WAIT_DROP);
+        p->drop = 1;
+        return 1;
+      }
     }
     if (!ledger_start_write(lc))
       return 1;
