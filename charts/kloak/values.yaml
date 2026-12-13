@@ -102,7 +102,8 @@ controller:
     # and its HTTP/2 form), and a changed secret holds both values for 30 s.
     # The default holds every secret the node can sync (4096 placeholders)
     # of up to 256 bytes, plus some 40 of the default maximum length
-    # (64Ki). A secret that
+    # (64Ki), or two of 1Mi (24Mi lets both change at once): see the
+    # README, Sizing. A secret that
     # does not fit is not rewritten until there is room (its placeholder
     # goes out unchanged), and is logged and counted in the controller's
     # kloak_secret_store_refused_entries metric. The memory is charged to

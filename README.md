@@ -175,7 +175,7 @@ graph TD
 
 Secrets are patched into **AES-128-GCM and AES-256-GCM** records (TLS 1.2 and 1.3). Other ciphers (e.g. ChaCha20-Poly1305) and some libraries (GnuTLS, Go built with `GOEXPERIMENT=boringcrypto`) are not supported yet.
 
-A placeholder of any length is rewritten across TLS records, TCP segments (retransmissions included) and the application's writes (a buffered writer flushing in the middle of it), up to 4 placeholders per write. No real byte ever goes to a connection its secret's policy refuses. Where kloak cannot rewrite a placeholder, it sends it as the application wrote it. The exception is a placeholder spread over several writes or TLS records: if a later part cannot be rewritten (the next write does not continue it in time, or tc refuses a later record), the first part has already gone out rewritten. It then arrives half real, half placeholder, at the connection its policy allows, and is counted (`xor_cont_mismatch`, `xor_cont_expired`, `ledger_refused_*`; see [Metrics](#metrics)).
+A placeholder of any length is rewritten across TLS records, TCP segments (retransmissions included) and the application's writes (a buffered writer flushing in the middle of it), up to 4 placeholders per write. No real byte ever goes to a connection its secret's policy refuses. Where kloak cannot rewrite a placeholder, it sends it as the application wrote it. The exception is a placeholder spread over several writes or TLS records: if a later part cannot be rewritten (the next write does not continue it in time, tc refuses a later record, or more than 4 of the connection's writes wait in its socket for tc at once), the first part has already gone out rewritten. It then arrives half real, half placeholder, at the connection its policy allows, and is counted (`xor_cont_mismatch`, `xor_cont_expired`, `ledger_refused_*`, `ledger_slot_lost`; see [Metrics](#metrics)). The last happens to long header values from Go's HTTP/1.1 client, which writes them 4 KiB at a time, when the socket holds its writes back (TCP's initial window on a new connection, or a busy one): measured past 64 KiB on an in-cluster network, and sooner the longer the round trip (TODO(kloak#383): publish such writes without a fixed limit).
 
 Not rewritten (sent as written):
 
@@ -335,6 +335,42 @@ groups:
 ```
 
 With the Prometheus Operator, a `PodMonitor` selecting the controller pods (`app.kubernetes.io/component: controller`) on the `metrics` port scrapes them.
+
+## Sizing
+
+Two per-node kernel budgets bound how much secret traffic kloak rewrites. Both are charged to the controller pod's memory (`controller.resources.limits.memory`), and changing either loads the node's data plane again at the next controller restart.
+
+**Secret store** (`controller.ebpf.secretStoreBytes`, default 16 MiB, reserved up front). It holds, for every secret a node's pods use, its placeholder and its patch in 256-byte chunks of about 600 bytes of kernel memory each, twice: as the value is written, and in its HPACK-Huffman form (what HTTP/2 clients send). A secret of *L* bytes takes
+
+    chunks = ⌈L / 256⌉ + ⌈H / 256⌉
+
+where *H* is its HPACK-Huffman length: about 0.8 *L* for tokens (base64, hex, JWTs), 0.85 *L* for PEM (each newline takes 30 bits), and never more than 2 ⌈*L* / 256⌉ chunks for text. When a secret changes, its previous value stays for 30 s (data in flight may still need it), so leave room for the secrets that change at the same time:
+
+    secretStoreBytes ≥ 600 B × (Σ chunks of the node's secrets + Σ chunks of those that change at once)
+
+| Secrets on the node | Chunks | Store | All rotating at once | Default (16 MiB, 27,594 chunks) |
+|---|---|---|---|---|
+| 100 × 1 KiB | 800 | 0.5 MiB | 0.9 MiB | fits |
+| 10 × 64 KiB | 4,360 | 2.5 MiB | 5 MiB | fits |
+| 2 × 1 MiB | 14,737 | 8.5 MiB | 17 MiB | fits, but rotating both at once does not: set 24Mi |
+
+A secret that doesn't fit is left out until there is room (its placeholder goes out unchanged), logged, and counted in `kloak_secret_store_refused_entries{reason="full"}`; `kloak_secret_store_used_chunks` against `kloak_secret_store_capacity_chunks` shows how full the store is.
+
+**tc ledger** (`controller.ebpf.ledgerBytes`, default 16 MiB, allocated as used). It holds about 256 bytes for each TLS record that carries part of a placeholder, from the moment it leaves until the peer acknowledges it (one round trip; 25 s at most), so that a retransmission is patched too. A request whose secret is *L* bytes holds ⌈*L* / *R*⌉ records, *R* being the TLS library's record size: 16 KiB for OpenSSL and BoringSSL, and for Go once a connection has sent 128 KiB (smaller records before); 4 KiB for Go's HTTP/1.1 client, which writes its headers 4 KiB at a time. The default (65,536 records) holds, in flight at once, some 65,000 requests with a 1 KiB secret, 4,000 to 16,000 with a 64 KiB one, or 256 to 1,000 with a 1 MiB one. A record that finds the ledger full goes out unpatched, counted in the `ledger_refused_full` event: raise `ledgerBytes` on a node that sends many long secrets at once.
+
+## Performance
+
+What kloak adds to a request carrying a secret, by the secret's length (measured on a 4-vCPU arm64 VM on Apple silicon, Linux 7.2, a Go `crypto/tls` client sending the secret and a 100-byte one for another host in one write over a kept-alive connection to an echo on the same node, clean network; `TestEBPFPerformance` in `test/e2e`, with `E2E_PERF=1`):
+
+| Secret | Round trip p50 (without kloak) | p99 (without) | TLS write uprobe | tcp_sendmsg kprobes | tc | CPU per GB rewritten |
+|---|---|---|---|---|---|---|
+| 1 KiB | 68 µs (24 µs) | 117 µs (116 µs) | 2.6 µs | 3.4 µs | 9.4 µs | 15 s |
+| 16 KiB | 197 µs (76 µs) | 318 µs (591 µs) | 10.6 µs | 4.1 µs | 101 µs | 7.1 s |
+| 64 KiB | 555 µs (175 µs) | 896 µs (3.7 ms) | 31 µs | 6.3 µs | 393 µs | 6.6 s |
+| 256 KiB | 2.1 ms (0.6 ms) | 6.6 ms (8.2 ms) | 112 µs | 13 µs | 1.5 ms | 6.4 s |
+| 1 MiB | 8.6 ms (2.4 ms) | 14.2 ms (8.6 ms) | 0.52 ms | 34 µs | 6.2 ms | 6.5 s |
+
+The program columns are kernel time per request, from the kernel's BPF statistics (`kernel.bpf_stats_enabled`, read with `bpftool prog show`): the uprobe's dispatch program (which runs the placeholder's verification against the secret store, 256 bytes per step, and stages it), both `tcp_sendmsg` kprobes, and the tc program on the pod's veth (which follows the connection's TLS records and, for each record that carries part of a placeholder, patches it and computes its new GCM tag). Past a few KiB, tc costs about 6 µs per KiB of secret, most of it the tag: about 82 µs for a whole 16 KiB record (`BenchmarkTCGhashStage` in `pkg/ebpf`, `BPF_PROG_TEST_RUN`). The uprobe costs about 0.5 µs per KiB of the write. A send without a secret still runs the kprobes (0.1 to 0.7 µs each here). The p99s without kloak are as noisy as the VM; From 16 KiB up, kloak adds roughly its program time to each request (the client and the echo run on the same 4 vCPUs). At 1 KiB it adds more (44 µs, against 15 µs of program time), which these statistics don't break down: they leave out the uprobe's own trap into the kernel and back. Older kernels were not measured (the 6.1 and 6.6 VMs available were emulated, whose timings say nothing).
 
 ## Development
 
