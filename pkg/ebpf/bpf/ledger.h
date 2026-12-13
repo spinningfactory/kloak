@@ -536,27 +536,46 @@ HELPER_INLINE long long membio_count_write(struct membio_count *c, int exists,
   return (long long)c->ct;
 }
 
+// The cursor membio_counted_recs walks a count's writes with: the write it
+// is in and the bytes of it not yet cut into records.
+struct membio_rec_cursor {
+  __u64 w;
+  __u32 rest;
+  __u32 _pad;
+};
+
 // membio_counted_recs fills out[0..n) with the lengths, header included, of
 // the first n records of a count (n <= MEMBIO_BASE_RECS): its writes'
 // records in order, each cut by frag. It returns 0, or -1 when the count no
 // longer holds its writes' lengths (more than MEMBIO_BASE_WRITES) or they
 // carry fewer than n records.
+//
+// cur is the cursor over the writes, kept in memory: in BPF, a map value
+// (the kprobe's membio_walk), whose contents the verifier does not track.
+// Each record reads it back (the memory barrier keeps clang from holding it
+// in registers), so every iteration starts from the same verifier state but
+// the record index: carried in registers, the write index and the bytes
+// left took a different range on each path, no state pruned another, and
+// clang 21's code took the tcp_sendmsg kprobe past 1M instructions.
 HELPER_INLINE int membio_counted_recs(const struct membio_count *c, __u32 n,
-                                      __u32 out[MEMBIO_BASE_RECS]) {
+                                      __u32 out[MEMBIO_BASE_RECS],
+                                      struct membio_rec_cursor *cur) {
   __u32 nw = c->n_lens, frag = c->frag;
   if (n > MEMBIO_BASE_RECS || nw > MEMBIO_BASE_WRITES || frag == 0)
     return -1;
   // One pass over the records, a cursor over the writes: a counted write is
   // never empty, so a write is done after its last record and the next
   // starts at the next record.
-  __u64 w = 0;
-  __u32 rest = nw > 0 ? c->lens[0] : 0;
+  cur->w = 0;
+  cur->rest = nw > 0 ? c->lens[0] : 0;
   for (__u32 k = 0; k < MEMBIO_BASE_RECS; k++) {
     if (k >= n)
       break;
+    asm volatile("" ::: "memory");
+    __u64 w = cur->w;
+    __u32 rest = cur->rest;
     if (rest == 0) {
       w++;
-      barrier_var(w);
       if (w >= nw || w >= MEMBIO_BASE_WRITES)
         return -1;
       rest = c->lens[w];
@@ -565,7 +584,8 @@ HELPER_INLINE int membio_counted_recs(const struct membio_count *c, __u32 n,
     }
     __u32 pt = rest < frag ? rest : frag;
     out[k] = pt + c->overhead;
-    rest -= pt;
+    cur->w = w;
+    cur->rest = rest - pt;
   }
   return 0;
 }

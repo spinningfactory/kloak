@@ -75,7 +75,7 @@ func concat(parts ...[]byte) []byte {
 }
 
 // fakeAEAD lays out, in this process's memory, what the tcp_sendmsg kprobe
-// reads of a BoringSSL write key (membio_keystream): an SSLAEADContext
+// reads of a BoringSSL write key (membio_count_keystream): an SSLAEADContext
 // whose AES-128 round keys sit at aeadToAESKey (AES_KEY.rounds 240 bytes
 // on) and whose fixed nonce, the TLS 1.3 write IV, at aeadToNonce, and the
 // SSL3_STATE.aead_write_ctx pointer to it (ptr). ks(seq) is the keystream
