@@ -32,18 +32,22 @@ function loadSecret(envVar, defaultValue) {
 // TLS record's worth of body.
 const bodyBytes = parseInt(process.env.BODY_BYTES || "0", 10);
 const body = bodyBytes > 0 ? "b".repeat(bodyBytes) : null;
+// BODY_SECRET (test-only): POST the allowed secret as the body instead of
+// in headers, written 16 KiB at a time with no Content-Length (chunked):
+// a long secret is cut by the chunk-size lines.
+const bodySecret = process.env.BODY_SECRET === "true";
 
-function makeRequest(url, headers) {
+function makeRequest(url, headers, secretBody) {
   return new Promise((resolve, reject) => {
     const opts = new URL(url);
-    if (body) {
+    if (body && !secretBody) {
       headers = { ...headers, "Content-Length": String(body.length) };
     }
     const reqOpts = {
       hostname: opts.hostname,
       port: opts.port || 443,
       path: opts.pathname + opts.search,
-      method: body ? "POST" : "GET",
+      method: body || secretBody ? "POST" : "GET",
       headers,
       // Fresh TLS connection per request (no socket pooling). If the uprobe
       // attaches after a reused connection's cipher init, every later request
@@ -64,6 +68,13 @@ function makeRequest(url, headers) {
     req.setTimeout(10000, () => {
       req.destroy(new Error("request timeout"));
     });
+    if (secretBody) {
+      for (let i = 0; i < secretBody.length; i += 16384) {
+        req.write(secretBody.substring(i, i + 16384));
+      }
+      req.end();
+      return;
+    }
     req.end(body || undefined);
   });
 }
@@ -102,9 +113,10 @@ async function main() {
 
     try {
       const headers = {
-        "X-Secret-Allowed": keyAllowed,
+        ...(bodySecret
+          ? {}
+          : { "X-Secret-Allowed": keyAllowed, Authorization: `Bearer ${keyAllowed}` }),
         "X-Secret-Blocked": keyBlocked,
-        Authorization: `Bearer ${keyAllowed}`,
         // Padding headers to match Python requests library size (~280 bytes total).
         "User-Agent": "node-demo/1.0.0",
         "Accept-Encoding": "gzip, deflate",
@@ -112,7 +124,11 @@ async function main() {
         Connection: "close",
       };
 
-      const { status, body } = await makeRequest(targetURL, headers);
+      const { status, body } = await makeRequest(
+        targetURL,
+        headers,
+        bodySecret ? keyAllowed : null
+      );
       console.log(`Status: ${status}`);
       console.log("Response headers echoed back by httpbin:");
       console.log(body.substring(0, 800));
