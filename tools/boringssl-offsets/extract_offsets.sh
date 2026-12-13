@@ -64,8 +64,23 @@ get_offset_multi() {
 SSL_OBJ=$(find "$BUILD_DIR" -name 'ssl_lib.cc.o' -o -name 'ssl_lib.c.o' 2>/dev/null | head -1)
 [ -z "$SSL_OBJ" ] && SSL_OBJ=$(find "$BUILD_DIR" -path '*ssl*' -name '*.o' 2>/dev/null | head -1)
 T13_OBJ=$(find "$BUILD_DIR" -name 'tls13_enc.cc.o' -o -name 'tls_record.cc.o' 2>/dev/null | head -1)
-CRYPTO_OBJ=$(find "$BUILD_DIR" -name 'gcm.c.o' -o -name 'gcm.cc.o' -o -name 'e_aes.c.o' -o -name 'cipher_extra.c.o' 2>/dev/null | head -1)
-[ -z "$CRYPTO_OBJ" ] && CRYPTO_OBJ=$(find "$BUILD_DIR" -path '*crypto*' -name '*.o' 2>/dev/null | head -1)
+# The crypto object must carry aead_aes_gcm_ctx and gcm128_key_st in its
+# DWARF. Not every candidate does (cipher_extra's doesn't), and find's order
+# is the directory's, which varies between builds: taking the first one found
+# left every GCM offset null on some nights. Take the first candidate, in a
+# fixed order, whose DWARF has both.
+CRYPTO_OBJ=""
+for name in e_aes.c.o e_aes.cc.o gcm.c.o gcm.cc.o bcm.c.o bcm.cc.o cipher_extra.c.o cipher_extra.cc.o; do
+    for o in $(find "$BUILD_DIR" -name "$name" 2>/dev/null | sort); do
+        if [ -n "$(get_offset "$o" aead_aes_gcm_ctx key)" ] && \
+           [ -n "$(get_offset_multi "$o" aes gcm128_key_st gcm128_context GCM128_KEY)" ]; then
+            CRYPTO_OBJ="$o"
+            break 2
+        fi
+    done
+done
+[ -z "$CRYPTO_OBJ" ] && CRYPTO_OBJ=$(find "$BUILD_DIR" -name 'gcm.c.o' -o -name 'gcm.cc.o' -o -name 'e_aes.c.o' -o -name 'cipher_extra.c.o' 2>/dev/null | sort | head -1)
+[ -z "$CRYPTO_OBJ" ] && CRYPTO_OBJ=$(find "$BUILD_DIR" -path '*crypto*' -name '*.o' 2>/dev/null | sort | head -1)
 BIO_OBJ=$(find "$BUILD_DIR" -name 'bio.cc.o' -o -name 'bio.c.o' 2>/dev/null | head -1)
 
 echo "=== BoringSSL Offset Discovery ===" >&2

@@ -85,8 +85,11 @@ jobs:
           fi
           # jq -S normalizes key order/whitespace. go_write (crypto/tls
           # Write's machine code) is left out: its bytes move with every
-          # patch release; the stack-check job decodes it instead.
-          if ! diff <(jq -S 'del(.go_write)' "$existing") <(jq -S 'del(.go_write)' "$new"); then
+          # patch release; the stack-check job decodes it instead. So is
+          # go_version: the image builds the minor's latest patch release,
+          # whose number moves with every release while the offsets don't.
+          echo "committed: $(jq -r .go_version "$existing"), discovered: $(jq -r .go_version "$new")"
+          if ! diff <(jq -S 'del(.go_write, .go_version)' "$existing") <(jq -S 'del(.go_write, .go_version)' "$new"); then
             echo "::error::offsets drifted for Go ${{ matrix.go }} ${{ steps.arch.outputs.arch }} — review the artifact"
             exit 1
           fi
