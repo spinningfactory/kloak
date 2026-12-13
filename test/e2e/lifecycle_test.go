@@ -73,8 +73,11 @@ func TestEBPFLinkCountStable(t *testing.T) {
 		// Each exec runs node for 4 s: its exec event attaches its uprobes
 		// meanwhile.
 		peak := baseline
+		// A failure below ends the subtest (t.Fatalf): the exec still
+		// running must not report into it once it has ended (a panic).
+		var wg sync.WaitGroup
+		defer wg.Wait()
 		for i := range 6 {
-			var wg sync.WaitGroup
 			wg.Go(func() {
 				if out, err := kubectl("exec", "-n", testNamespace, podName, "-c", "app", "--",
 					"node", "-e", "setTimeout(() => {}, 4000)"); err != nil {
@@ -120,8 +123,11 @@ func linkCount(t *testing.T, ctrl string) int {
 	t.Helper()
 	// hostPID: the controller is the process whose command line starts with
 	// "/kloak controller".
+	// 2>/dev/null comes before the input redirection: a process that exits
+	// during the scan makes that redirection fail, and the shell reports it
+	// on the stderr in effect when it opens it.
 	script := `for p in /proc/[0-9]*; do
-  case "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" in
+  case "$(tr '\0' ' ' 2>/dev/null < "$p/cmdline")" in
     "/kloak controller"*) ls -l "$p/fd" 2>/dev/null | grep -c 'anon_inode:bpf_link'; exit 0;;
   esac
 done
@@ -130,7 +136,10 @@ echo none`
 	if err != nil {
 		t.Fatalf("counting the controller's links: %v: %s", err, out)
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(out))
+	// The count is the last line: kubectl exec merges the script's stderr
+	// into its output.
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	n, err := strconv.Atoi(strings.TrimSpace(lines[len(lines)-1]))
 	if err != nil {
 		t.Fatalf("counting the controller's links: unexpected output %q", out)
 	}
