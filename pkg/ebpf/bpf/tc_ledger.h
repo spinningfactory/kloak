@@ -51,7 +51,7 @@ enum {
   LDG_ADOPTED,         // a published write adopted
   LDG_SLOT_LOST,       // a published write tc could not read within LEDGER_MISS_NS (swept)
   LDG_SLOT_TORN,       // an inbox or slot checksum did not match (copied while recycled): retried
-  LDG_SLOT_EXPIRED,    // a slot older than LEDGER_SLOT_TTL_NS when adopted
+  LDG_SLOT_EXPIRED,    // a slot older than LEDGER_SLOT_TTL_NS when adopted, a generation no longer current
   LDG_SLOT_BAD,        // a slot without references, or with too many
   LDG_WRITE_RETRY,     // a write anchored before what was already followed: a retry, dropped
   LDG_WRITES_FULL,     // adoption deferred: LEDGER_MAX_WRITES writes being followed
@@ -92,6 +92,7 @@ enum {
   LDG_STALE_CHAIN,     // a chain older than LEDGER_OWNER_STALE_NS taken over on this CPU
   LDG_REFUSED_KEY,     // record refused by the GHASH stage: the write's H is zero
   LDG_PENDING_WAIT_DROP, // segment past the adopted writes while the next one is not readable: dropped
+  LDG_RENEWED,         // a slot or write past LEDGER_SLOT_TTL_NS, its generations current: renewed
   LDG_MAX,
 };
 
@@ -483,6 +484,24 @@ static __always_inline int ledger_pending_writes(const struct ledger_pkt *p,
   return p->inbox.next_seq > lc->adopted_seq + 1;
 }
 
+// ledger_refs_current reports whether every reference of a slot is to its
+// secret's current generation (secret_map). A slot or write past
+// LEDGER_SLOT_TTL_NS whose generations are current is renewed, not expired:
+// the store keeps a generation whole for secretStoreGrace (30 s) after
+// secret_map stops pointing at it, which is after now, so its records can be
+// re-applied until now + LEDGER_REC_TTL_NS. A socket can hold a write back
+// for longer than the TTL (a slow or lossy path, a peer that reads slowly).
+static __always_inline int ledger_refs_current(const struct ledger_slot *sl) {
+  for (__u32 i = 0; i < XOR_MAX_REFS; i++) {
+    if (i >= sl->n_refs)
+      break;
+    struct secret_value *v = bpf_map_lookup_elem(&secret_map, &sl->refs[i].key);
+    if (!v || v->gen != sl->refs[i].gen)
+      return 0;
+  }
+  return 1;
+}
+
 // ledger_adopt moves the writes the kprobe published since the last
 // adoption from ledger_pending into the ledger, in order, as far as
 // LEDGER_MAX_WRITES (ledger-design.md §1.2, consumer protocol); p->inbox
@@ -537,8 +556,12 @@ static __always_inline void ledger_adopt(struct ledger_pkt *p,
     // ledger_age: a slot published after this packet read the time (by
     // another CPU, adopted in the middle of the packet) is not from the past.
     if (ledger_age(p->now, p->slot.created_at) > LEDGER_SLOT_TTL_NS) {
-      ldg_inc(LDG_SLOT_EXPIRED);
-      continue;
+      if (!ledger_refs_current(&p->slot)) {
+        ldg_inc(LDG_SLOT_EXPIRED);
+        continue;
+      }
+      ldg_inc(LDG_RENEWED);
+      p->slot.created_at = p->now;
     }
     if (p->slot.n_refs == 0 || p->slot.n_refs > XOR_MAX_REFS) {
       ldg_inc(LDG_SLOT_BAD);
@@ -684,8 +707,12 @@ static int ledger_follow_step(__u32 i, struct ledger_follow_ctx *c) {
   // A write whose first record has not come within its references' life.
   if (lc->cur.pt_done == 0 && lc->acc.have == 0 &&
       ledger_age(p->now, w->slot.created_at) > LEDGER_SLOT_TTL_NS) {
-    ledger_lose(lc, LDG_WRITE_EXPIRED);
-    return 0;
+    if (!ledger_refs_current(&w->slot)) {
+      ledger_lose(lc, LDG_WRITE_EXPIRED);
+      return 0;
+    }
+    ldg_inc(LDG_RENEWED);
+    w->slot.created_at = p->now;
   }
 
   int where = ledger_seg_vs_hdr(lc->cur.hdr_seq, p->pkt_seq, p->pkt_len);

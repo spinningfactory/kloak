@@ -43,8 +43,8 @@ type sweepResult struct {
 	tcReleased  int // pod netns no container is recorded in any more
 	ledgerConns int // tc ledgers of connections idle past ledgerIdleSweep (tests' ledger_conns)
 	ledgerRecs  int // decided records of closed sockets, past ledgerRecSweepGrace
-	// published writes tc never adopted (a closed socket's, an evicted
-	// inbox's), past ledgerPendingSweepAge
+	// published writes tc will not adopt (a closed socket's, an evicted or
+	// restarted inbox's): ledgerPendingOrphanAge, ledgerPendingMaxAge
 	ledgerPending int
 }
 
@@ -86,7 +86,7 @@ func (m *TLSUprobeManager) sweep() sweepResult {
 		if err != nil {
 			m.log.Warnw("lifecycle sweep: cleaning ledger_recs failed", "error", err)
 		}
-		n, err = sweepLedgerPending(m.objs.LedgerPending, now)
+		n, err = sweepLedgerPending(m.objs.LedgerPending, m.objs.LedgerInbox, now)
 		res.ledgerPending = n
 		if err != nil {
 			m.log.Warnw("lifecycle sweep: cleaning ledger_pending failed", "error", err)

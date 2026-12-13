@@ -160,6 +160,50 @@ func TestTCLedgerSlotPublishedAfterNow(t *testing.T) {
 	}
 }
 
+// TestTCLedgerRenewed: writes a socket held back past LEDGER_SLOT_TTL_NS (a
+// slow or lossy path) are adopted and patched while every generation they
+// reference is still current in secret_map (ledger_renewed), and expire,
+// as written, once it is not (the secret changed: its old generation is
+// only kept for the store's grace period).
+func TestTCLedgerRenewed(t *testing.T) {
+	f := newLedgerFixture(t)
+	rng := rand.New(rand.NewPCG(383, 45))
+	for _, current := range []bool{true, false} {
+		t.Run(fmt.Sprintf("generation current %v", current), func(t *testing.T) {
+			q := newQueuedWrites(t, f, rng, tls.VersionTLS12, 660+len(fmt.Sprint(current)), 3, 512)
+			gen := q.e.gen
+			if !current {
+				gen++ // secret_map points at a newer generation
+			}
+			if err := f.objs.SecretMap.Update(&q.e.key, &secretValue{Len: uint32(len(q.e.delta)), Gen: gen},
+				ciliumebpf.UpdateAny); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = f.objs.SecretMap.Delete(&q.e.key) })
+			for k := range q.slots {
+				q.slots[k].CreatedAt = monotonicNow(t) - uint64(11*time.Second)
+			}
+			names := []string{"ledger_renewed", "ledger_slot_expired"}
+			before := map[string]uint64{}
+			for _, n := range names {
+				before[n] = ledgerCounter(t, f.objs, n)
+			}
+			q.publish(t, 0, 3)
+			out := q.c.send(t, q.frames(0, 3, 2900)...)
+			v := q.c.judge(t, out, q.recs, q.want)
+			renewed := ledgerCounter(t, f.objs, "ledger_renewed") - before["ledger_renewed"]
+			expired := ledgerCounter(t, f.objs, "ledger_slot_expired") - before["ledger_slot_expired"]
+			if current {
+				if !v.patched() || renewed != 3 || expired != 0 {
+					t.Fatalf("%s; renewed +%d, expired +%d: want every write renewed and patched", v, renewed, expired)
+				}
+			} else if !v.is(recOriginal, recOriginal, recOriginal) || renewed != 0 || expired != 3 {
+				t.Fatalf("%s; renewed +%d, expired +%d: want every write expired, as written", v, renewed, expired)
+			}
+		})
+	}
+}
+
 // TestTCLedgerPendingMissing: a slot the inbox counts but tc cannot find
 // (not visible on this CPU yet, or deleted by the sweep: its connection sent
 // nothing for 20 s) is waited for LEDGER_MISS_NS, the segments that may
@@ -200,7 +244,7 @@ func TestTCLedgerPendingMissing(t *testing.T) {
 	if d := ledgerCounter(t, f.objs, "ledger_pending_wait_drop") - held; d != 1 {
 		t.Errorf("ledger_pending_wait_drop +%d, want +1", d)
 	}
-	time.Sleep(15 * time.Millisecond) // LEDGER_MISS_NS
+	time.Sleep(15 * time.Millisecond)                                         // LEDGER_MISS_NS
 	out = append(out, c.send(t, c.segments(recs[1].wire, recs[1].seq)...)...) // TCP sends it again
 	out = append(out, c.send(t, c.segments(recs[2].wire, recs[2].seq)...)...)
 	if v := c.judge(t, out, recs, want); !v.is(recPatched, recOriginal, recPatched) {
@@ -251,18 +295,39 @@ func TestTCLedgerPendingNewEpoch(t *testing.T) {
 	if err := f.objs.LedgerPending.Lookup(&oldKey, &sl); err != nil {
 		t.Fatalf("the old epoch's write: %v", err)
 	}
-	if _, err := sweepLedgerPending(f.objs.LedgerPending, monotonicNow(t)); err != nil {
+	if _, err := sweepLedgerPending(f.objs.LedgerPending, f.objs.LedgerInbox, monotonicNow(t)); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.objs.LedgerPending.Lookup(&oldKey, &sl); err != nil {
 		t.Fatalf("swept before its time: %v", err)
 	}
-	n, err := sweepLedgerPending(f.objs.LedgerPending, sl.CreatedAt+ledgerPendingSweepAge+1)
+	n, err := sweepLedgerPending(f.objs.LedgerPending, f.objs.LedgerInbox, sl.CreatedAt+ledgerPendingOrphanAge+1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := f.objs.LedgerPending.Lookup(&oldKey, &sl); !errors.Is(err, ciliumebpf.ErrKeyNotExist) || n < 1 {
 		t.Fatalf("swept %d, the old epoch's write: %v", n, err)
+	}
+
+	// A write of the inbox's epoch waits as long as its socket holds it
+	// back: past the orphan age it stays, past the cap it goes.
+	live := tlsuprobeLedgerSlot{CreatedAt: monotonicNow(t), Seq: 9}
+	liveKey := tlsuprobeLedgerPendingKey{Conn: key, Epoch: newIn.Epoch, Seq: 9}
+	if err := f.objs.LedgerPending.Update(&liveKey, &live, ciliumebpf.UpdateNoExist); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.objs.LedgerPending.Delete(&liveKey) })
+	if _, err := sweepLedgerPending(f.objs.LedgerPending, f.objs.LedgerInbox, live.CreatedAt+ledgerPendingOrphanAge+1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.objs.LedgerPending.Lookup(&liveKey, &sl); err != nil {
+		t.Fatalf("its connection's write swept: %v", err)
+	}
+	if _, err := sweepLedgerPending(f.objs.LedgerPending, f.objs.LedgerInbox, live.CreatedAt+ledgerPendingMaxAge+1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.objs.LedgerPending.Lookup(&liveKey, &sl); !errors.Is(err, ciliumebpf.ErrKeyNotExist) {
+		t.Fatalf("a write past ledgerPendingMaxAge kept: %v", err)
 	}
 }
 

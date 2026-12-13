@@ -243,6 +243,7 @@ var ledgerEvents = []dataplaneEvent{
 	// A segment past the writes tc adopted while the next one the inbox
 	// counts cannot be read from the pool yet: held back (LEDGER_MISS_NS).
 	{"ledger_pending_wait_drop", eventDropped},
+	{"ledger_renewed", eventInfo},
 }
 
 // dataplaneEvents are the metric's events: debug_counters' then
