@@ -102,7 +102,10 @@ func runServer() {
 		go func() {
 			defer func() { _ = c.Close() }()
 			for {
-				msg, err := readMessage(c, 30*time.Second)
+				// Generous: a request is the client's to time out. A 1 MiB
+				// message over a delayed path takes tens of seconds; this
+				// only reaps connections a client abandoned.
+				msg, err := readMessage(c, 5*time.Minute)
 				if err != nil {
 					// A probe's bare TCP connect, or the client closing.
 					if !errors.Is(err, io.EOF) {

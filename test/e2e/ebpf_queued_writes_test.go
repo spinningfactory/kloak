@@ -60,7 +60,10 @@ func TestEBPFQueuedWrites(t *testing.T) {
 					fresh:    true,
 					conns:    conns,
 					requests: 10 * conns,
-					timeout:  30 * time.Second,
+					// 1 MiB over 80 ms takes ~30 s: each segment tc holds
+					// back (ledger_busy_drop, ledger_hdr_wait_drop) costs
+					// a retransmission timeout.
+					timeout: 2 * time.Minute,
 				})
 			}
 		}
