@@ -56,6 +56,11 @@ const goMorestackBlockMaxInsns = 64
 
 var errNoGoStackCheck = errors.New("no Go stack check")
 
+// errNotGoFunction is goFuncBodyOffset's error for a file that is not a Go
+// executable, or a Go executable without the function: there is nothing of
+// it to attach (a Go program that does not link crypto/tls, say).
+var errNotGoFunction = errors.New("no such Go function")
+
 // goStackCheckEndArm64 decodes the arm64 stack check:
 //
 //	MOVD 16(g), R16                      ldr x16, [x28, #16]
@@ -300,7 +305,7 @@ func goFuncBodyOffset(path, symbol string) (uint64, error) {
 	defer func() { _ = f.Close() }()
 	if f.Section(".go.buildinfo") == nil {
 		// Not a Go executable: no need to read its symbol table.
-		return 0, fmt.Errorf("%s is not a Go executable", path)
+		return 0, fmt.Errorf("%w: %s is not a Go executable", errNotGoFunction, path)
 	}
 	syms, err := f.Symbols()
 	if err != nil {
@@ -314,7 +319,7 @@ func goFuncBodyOffset(path, symbol string) (uint64, error) {
 		}
 	}
 	if sym == nil {
-		return 0, fmt.Errorf("no function %s in %s", symbol, path)
+		return 0, fmt.Errorf("%w: no function %s in %s", errNotGoFunction, symbol, path)
 	}
 	// The segment that maps the function, to turn its address into a file
 	// offset (as cilium/ebpf's link.Executable does).

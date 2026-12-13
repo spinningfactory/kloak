@@ -373,7 +373,8 @@ func TestNRIPlugin(t *testing.T) {
 	// returns, every time it starts.
 	for i := 1; i <= 2; i++ {
 		if err := rt.StartContainer(bg, &adaptation.StartContainerRequest{Pod: sandbox("ready"),
-			Container: &api.Container{Id: "ready-c", PodSandboxId: "ready", Name: "c"}}); err != nil {
+			Container: &api.Container{Id: "ready-c", PodSandboxId: "ready", Name: "c",
+				Args: []string{"/app", "-v"}, Env: []string{"PATH=/bin"}}}); err != nil {
 			t.Fatal(err)
 		}
 		prep.mu.Lock()
@@ -386,7 +387,10 @@ func TestNRIPlugin(t *testing.T) {
 		if n != i {
 			t.Fatalf("StartContainer #%d: %d containers prepared", i, n)
 		}
-		if last.container != (Container{ID: "ready-c", Name: "c"}) || last.sandbox.UID != "uid-ready" ||
+		// The command and environment: the command's executable is attached
+		// before it runs.
+		want := Container{ID: "ready-c", Name: "c", Args: []string{"/app", "-v"}, Env: []string{"PATH=/bin"}}
+		if !reflect.DeepEqual(last.container, want) || last.sandbox.UID != "uid-ready" ||
 			last.sandbox.Annotations[AnnotationEnabled] != "true" || len(last.sandbox.IPs) != 1 {
 			t.Errorf("StartContainer prepared %+v", last)
 		}
