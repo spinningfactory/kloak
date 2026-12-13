@@ -2138,9 +2138,16 @@ static __attribute__((noinline)) void prescan_continue(struct uprobe_chain *ch) 
   }
   __u32 rest = cv.len - cv.next_off;
   __u32 n = rest < total ? rest : total;
-  if (placeholder_verify(ptr, &cv.key, cv.gen, cv.len, cv.pad_bits,
-                         cv.next_off, n) != VERIFY_OK) {
+  int r = placeholder_verify(ptr, &cv.key, cv.gen, cv.len, cv.pad_bits,
+                             cv.next_off, n);
+  if (r != VERIFY_OK) {
+    // Counted by reason too, as the scan does: a mismatch is the app
+    // writing something else, the others are kloak's.
     dbg_inc(DBG_XOR_CONT_MISMATCH);
+    dbg_inc(r == VERIFY_MISMATCH  ? DBG_XOR_VERIFY_MISMATCH :
+            r == VERIFY_NO_CHUNK  ? DBG_XOR_VERIFY_NO_CHUNK :
+            r == VERIFY_READ_FAIL ? DBG_XOR_SHADOW_READ_FAIL :
+                                    DBG_XOR_VERIFY_BUSY);
     return;
   }
 
