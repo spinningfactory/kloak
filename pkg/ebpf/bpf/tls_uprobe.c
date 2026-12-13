@@ -2098,6 +2098,9 @@ static int prescan_step(__u32 step, void *ctx) {
   return 0;
 }
 
+// xor_cont_ttl_ns is XOR_CONT_TTL_NS, set lower by tests (load time).
+volatile const __u64 xor_cont_ttl_ns = XOR_CONT_TTL_NS;
+
 // prescan_continue takes the continuation the connection's previous write
 // left (a placeholder cut at its end, xor_continuation): the write must
 // start with the placeholder's next bytes, still those of the generation in
@@ -2123,7 +2126,7 @@ static __attribute__((noinline)) void prescan_continue(struct uprobe_chain *ch) 
   __u64 ptr = ch->user_data_ptr;
   __u64 started_at = ch->started_at;
 
-  if (tc_entry_expired(started_at, cv.created_at, XOR_CONT_TTL_NS)) {
+  if (tc_entry_expired(started_at, cv.created_at, xor_cont_ttl_ns)) {
     dbg_inc(DBG_XOR_CONT_EXPIRED);
     return;
   }
