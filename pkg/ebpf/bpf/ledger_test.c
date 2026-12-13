@@ -1099,17 +1099,18 @@ static void test_membio_count(void) {
 
 // membio_counted_recs: a count's first records, cut by frag.
 static void test_membio_counted_recs(void) {
+  struct membio_rec_cursor cur;
   struct membio_count c;
   __u32 out[MEMBIO_BASE_RECS];
   assert(membio_count_write(&c, 0, 0, 0, 1, 0, 40000, 16384, 22) == 0);
   assert(membio_count_write(&c, 1, 3, 0, 1, 0, 259, 16384, 22) > 0);
-  assert(membio_counted_recs(&c, 4, out) == 0);
+  assert(membio_counted_recs(&c, 4, out, &cur) == 0);
   assert(out[0] == 16406 && out[1] == 16406 && out[2] == 7232 + 22 && out[3] == 281);
-  assert(membio_counted_recs(&c, 2, out) == 0 && out[1] == 16406);
-  assert(membio_counted_recs(&c, 5, out) == -1);                    // only 4 records
-  assert(membio_counted_recs(&c, MEMBIO_BASE_RECS + 1, out) == -1); // over the bound
+  assert(membio_counted_recs(&c, 2, out, &cur) == 0 && out[1] == 16406);
+  assert(membio_counted_recs(&c, 5, out, &cur) == -1);                    // only 4 records
+  assert(membio_counted_recs(&c, MEMBIO_BASE_RECS + 1, out, &cur) == -1); // over the bound
   c.n_lens = MEMBIO_BASE_WRITES + 1;
-  assert(membio_counted_recs(&c, 1, out) == -1); // the lengths were not all kept
+  assert(membio_counted_recs(&c, 1, out, &cur) == -1); // the lengths were not all kept
 }
 
 // tls13 keystream: a TLS 1.3 record's first block decrypts to its plaintext
