@@ -337,7 +337,7 @@ func runJWTClient(t *testing.T, c jwtClient, echoFQDN, echoPod, allowed, blocked
 		t.Fatalf("deploying %s: %v", c.deployment, err)
 	}
 	t.Cleanup(func() {
-		_, _ = kubectl("delete", "-f", manifest, "-n", testNamespace, "--ignore-not-found", "--wait=true", "--grace-period=1")
+		_, _ = kubectl("delete", "-f", manifest, "-n", testNamespace, "--ignore-not-found", "--wait=true")
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -646,11 +646,9 @@ func TestEBPFSecretLengthsNode(t *testing.T) {
 			// The echo is shared by the subtests: wait for this one's
 			// client pods to exit, so the next one reads only its own
 			// requests (a deleted Deployment's pod keeps sending until it
-			// is killed). node runs as PID 1 and ignores SIGTERM, so
-			// without a short grace period each subtest waits out the
-			// default 30 s.
+			// is killed).
 			t.Cleanup(func() {
-				_, _ = kubectl("delete", "-f", manifest, "-n", testNamespace, "--ignore-not-found", "--wait=true", "--grace-period=1")
+				_, _ = kubectl("delete", "-f", manifest, "-n", testNamespace, "--ignore-not-found", "--wait=true")
 				_, _ = kubectl("wait", "--for=delete", "pod", "-l", "app=demo-js", "-n", testNamespace, "--timeout=90s")
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
