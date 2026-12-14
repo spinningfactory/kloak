@@ -229,14 +229,16 @@ func TestConnMatchOpenSSLThreads(t *testing.T) {
 	if err != nil {
 		t.Skipf("%s: %v", crypto, err)
 	}
-	// Without the GCM gate's offsets: what this test checks is where a
-	// write is published, not its H, and the gate refuses some
-	// distributions' builds of a version the table has (Ubuntu 24.04's
-	// arm64 OpenSSL 3.0.13).
+	// The offsets kloak looks up for the host's libssl, GCM gate included:
+	// on Ubuntu 24.04's OpenSSL 3.0.13 (the CI runners' and kloak-k72's),
+	// that takes the distro's key schedule offset (opensslDistroLayouts),
+	// and on x86 CPUs with AVX-512 + VAES the HashKey_1 recovery.
 	val := bpfTLSOffsets{
 		SSLToWRL: offsets.SSLToWRL, WRLToEncCtx: offsets.WRLToEncCtx, EncCtxToAlgctx: offsets.EncCtxToAlgctx,
 		AlgctxToH: offsets.AlgctxToH, SSLToVersion: offsets.SSLToVersion, SSLToWBIO: offsets.SSLToWBIO,
 		TLSLib: bpfTLSLibOpenSSL, OsslEncCtxToEncrypt: offsets.EncCtxToEncrypt,
+		OsslAlgctxToGCMKey: offsets.AlgctxToGCMKey, OsslAlgctxToKS: offsets.AlgctxToKeySched,
+		OsslAlgctxToKSAlt: offsets.AlgctxToKeySchedAlt, OsslAlgctxToVAESHKey1: offsets.AlgctxToVAESHKey1,
 	}
 	if err := f.objs.TlsOffsetConfig.Put(&tlsuprobeTlsBinaryKey{CgroupId: cgroupID}, &val); err != nil {
 		t.Fatal(err)
@@ -309,7 +311,6 @@ func TestConnMatchOpenSSLThreads(t *testing.T) {
 	}
 
 	before := debugCounter(t, f.objs, "ledger_publish")
-	noEntryBefore := debugCounter(t, f.objs, "kprobe_bridge_no_entry")
 	if _, err := io.WriteString(stdin, "go\n"); err != nil {
 		t.Fatal(err)
 	}
@@ -331,19 +332,6 @@ func TestConnMatchOpenSSLThreads(t *testing.T) {
 	}
 	d := debugCounter(t, f.objs, "ledger_publish") - before
 	if d == 0 {
-		// The host's system libssl (the child's) may be a build kloak
-		// cannot take the GCM H from: Ubuntu 24.04's OpenSSL 3.0.13 on the
-		// CI's x86 runners zeroes the raw H (evp_init_h_zero) and has no
-		// recovery path, so the uprobe stages nothing and every send finds
-		// no entry. That is the distro-build gap (TODO(kloak#383): distro
-		// OpenSSL builds), not this test's subject; the keying is still
-		// covered by TestConnMatchGoThreads. Any other way of publishing
-		// nothing fails below.
-		noEntry := debugCounter(t, f.objs, "kprobe_bridge_no_entry") - noEntryBefore
-		if hZero := debugCounter(t, f.objs, "evp_init_h_zero"); noEntry >= 2*connMatchWrites && hZero > 0 {
-			t.Skipf("the system libssl gives kloak no GCM H (evp_init_h_zero %d, kprobe_bridge_no_entry +%d): "+
-				"no write can be staged, so the per-socket keying cannot be observed here", hZero, noEntry)
-		}
 		for _, e := range debugEvents {
 			if v := debugCounter(t, f.objs, e.name); v != 0 {
 				t.Logf("%s = %d", e.name, v)

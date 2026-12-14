@@ -63,6 +63,12 @@ type TLSOffsets struct {
 	// would corrupt every tag. 16 in 3.x (after cipher and engine), 8 in 4.x
 	// (ENGINE removed). Never 0 for a calibrated row; 0 fails closed.
 	EncCtxToEncrypt uint32
+
+	// AlgctxToKeySchedAlt is a second algctx → PROV_AES_GCM_CTX.ks offset the
+	// GCM self-pointer gate accepts, from a distro build of the release (0 =
+	// none). Not in the upstream rows: lookupOpenSSLOffsets merges it in from
+	// opensslDistroLayouts.
+	AlgctxToKeySchedAlt uint32
 }
 
 // opensslOffsetTable maps OpenSSL versions (major.minor.patch) to their TLS
@@ -101,26 +107,72 @@ var opensslOffsetTable = map[string]TLSOffsets{
 
 	// EncCtxToEncrypt: see TLSOffsets. 4.0 removed EVP_CIPHER_CTX.engine.
 
-	"4.1.1": {SSLToWRL: 3728, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8},
-	"4.1.0": {SSLToWRL: 3720, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8},
-	"4.0.1": {SSLToWRL: 3648, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8},
-	"3.6.3": {SSLToWRL: 3216, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
+	"4.1.1":  {SSLToWRL: 3728, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8},
+	"4.1.0":  {SSLToWRL: 3720, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8},
+	"4.0.4":  {SSLToWRL: 3648, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8},
+	"4.0.1":  {SSLToWRL: 3648, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8},
+	"3.6.5":  {SSLToWRL: 3216, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
+	"3.6.3":  {SSLToWRL: 3216, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
+	"3.5.10": {SSLToWRL: 3208, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
 	// OpenSSL 3.5.x — SSLToWRL grew due to new fields in SSL_CONNECTION.
 	// SSLToVersion=72: ssl_connection_st.version (after 64-byte embedded ssl_st).
 	"3.5.0": {SSLToWRL: 3208, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
 
+	"3.4.8": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
 	// OpenSSL 3.2.x–3.4.x — identical offsets across these versions.
 	// SSLToVersion=72: verified via pahole on aarch64 and x86_64 (openssl-offsets workflow).
 	"3.4.1": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
+	"3.3.7": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
 	"3.3.3": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
+	"3.2.6": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
 	"3.2.4": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
 
+	"3.1.8": {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
 	// OpenSSL 3.0.x–3.1.x — 3-hop chain (no record layer indirection).
 	// SSLToWRL stores enc_write_ctx=2168; WRLToEncCtx=0 signals 3-hop to BPF.
 	// SSLToVersion=0: ssl_st.version is at offset 0 (verified via pahole on Debian bookworm).
 	// SSLToWBIO=24: empirically confirmed on Ubuntu 24.04's libssl3 (3.0.13).
 	"3.1.7":  {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16},
+	"3.0.22": {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 632, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 0, EncCtxToEncrypt: 16},
 	"3.0.16": {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 632, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 0, EncCtxToEncrypt: 16},
+}
+
+// opensslDistroLayout is what distro builds of an OpenSSL minor change in the
+// GCM context, compared with the upstream rows of that minor.
+type opensslDistroLayout struct {
+	// AlgctxToKeySchedAlt: their PROV_AES_GCM_CTX.ks (TLSOffsets.AlgctxToKeySchedAlt).
+	AlgctxToKeySchedAlt uint32
+	// AlgctxToVAESHKey1: their AVX-512 HashKey_1 slot, for a minor whose
+	// upstream releases have no AVX-512 GCM path (their rows say 0).
+	AlgctxToVAESHKey1 uint32
+}
+
+// opensslDistroLayouts maps an OpenSSL minor (major.minor) to what distro
+// builds of it change in the GCM context. Distros ship upstream's version
+// string with their own patches, and a patch can move a field: kloak finds the
+// build by its version like any other and gets its upstream row, with these
+// fields merged in (lookupOpenSSLOffsets).
+//
+// Each entry comes from the distro's own debug info
+// (tools/openssl-offsets/distro/, results under
+// tools/openssl-offsets/results/distro/): TestOpenSSLDistroResults checks
+// every committed distro result against the offsets kloak would use for it,
+// and that every entry here is one of them; the nightly rediscovers the
+// distro images. Only the GCM context's key schedule and HashKey_1 slot can
+// differ this way, because only they are checked at runtime by themselves:
+// the self-pointer gate (gcm.key == algctx + ks, exact) accepts the distro's
+// ks as strictly as upstream's, and HashKey_1 is read only for a context
+// whose raw H is zero, which never happens on a build without the AVX-512
+// path. A distro build that moves a chain offset or H needs rows of its own
+// (keyed by the library's build ID, TODO(kloak#383) when one appears): the
+// test fails on it instead of merging it here.
+var opensslDistroLayouts = map[string]opensslDistroLayout{
+	// Ubuntu 24.04 (noble) 3.0.13-0ubuntu3.x carries Intel's AVX-512 VAES GCM
+	// backport (debian/patches/intel/, LP #2030784), whose fix drops
+	// PROV_GCM_CTX.ks (upstream 143ca66, as in 3.1): ks moves 704 → 696 on
+	// both arches, and on x86-64 CPUs with AVX-512 + VAES the raw H is never
+	// written, HashKey_1 sitting in Htable[15] as in 3.1.
+	"3.0": {AlgctxToKeySchedAlt: 696, AlgctxToVAESHKey1: 584},
 }
 
 // lookupOpenSSLOffsets returns the offsets for an OpenSSL version and the
@@ -135,12 +187,13 @@ var opensslOffsetTable = map[string]TLSOffsets{
 // and kprobe_bridge_h_fail / ossl_direction_gate_fail count it. Refusing
 // every release without a row would instead stop rewriting on every distro
 // build of a supported minor (Ubuntu 24.04 ships 3.0.13) until the table
-// caught up. A minor with no row is unsupported (ok false).
+// caught up. A minor with no row is unsupported (ok false). The minor's
+// opensslDistroLayouts entry, if any, is merged into the row.
 func lookupOpenSSLOffsets(version string) (offsets TLSOffsets, row string, ok bool) {
-	if o, found := opensslOffsetTable[version]; found {
-		return o, version, true
-	}
 	maj, minor, patch, valid := parseOpenSSLVersion(version)
+	if o, found := opensslOffsetTable[version]; found {
+		return withDistroLayout(o, maj, minor), version, true
+	}
 	if !valid {
 		return TLSOffsets{}, "", false
 	}
@@ -165,7 +218,23 @@ func lookupOpenSSLOffsets(version string) (offsets TLSOffsets, row string, ok bo
 		return TLSOffsets{}, "", false
 	}
 	row = fmt.Sprintf("%d.%d.%d", maj, minor, best)
-	return opensslOffsetTable[row], row, true
+	return withDistroLayout(opensslOffsetTable[row], maj, minor), row, true
+}
+
+// withDistroLayout merges the minor's opensslDistroLayouts entry into an
+// upstream row.
+func withDistroLayout(o TLSOffsets, maj, minor int) TLSOffsets {
+	d, ok := opensslDistroLayouts[fmt.Sprintf("%d.%d", maj, minor)]
+	if !ok {
+		return o
+	}
+	if d.AlgctxToKeySchedAlt != o.AlgctxToKeySched {
+		o.AlgctxToKeySchedAlt = d.AlgctxToKeySchedAlt
+	}
+	if o.AlgctxToVAESHKey1 == 0 {
+		o.AlgctxToVAESHKey1 = d.AlgctxToVAESHKey1
+	}
+	return o
 }
 
 // parseOpenSSLVersion splits "X.Y.Z" (a suffix after Z's digits, such as a

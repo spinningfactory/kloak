@@ -169,6 +169,9 @@ var debugEvents = []dataplaneEvent{
 	// net.Conn that is not a *net.TCPConn): its references are staged for
 	// the process's next send on any socket.
 	{"xor_conn_unbound", eventInfo},
+	// An OpenSSL GCM context passed the self-pointer gate at a distro
+	// build's key schedule offset (Ubuntu 24.04's 3.0.13): its H is used.
+	{"ossl_gcm_gate_alt", eventInfo},
 	// The node's pool of published writes was full (--ledger-pending-writes):
 	// the write, and the rest of a placeholder it cut in the connection's
 	// next writes, go out as written.

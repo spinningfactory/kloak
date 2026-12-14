@@ -155,7 +155,10 @@ func main() {
 		// value of secrets of up to 64 KiB in it.
 		fmt.Println(string(body))
 	}
-	for {
+	// Optional: send this many rounds, then exit (a one-shot client: a Job,
+	// an init container). 0, the default, sends forever.
+	rounds, _ := strconv.Atoi(os.Getenv("REQUEST_COUNT"))
+	for round := 1; ; round++ {
 		if concurrency > 1 {
 			var wg sync.WaitGroup
 			for i := 0; i < concurrency; i++ {
@@ -172,6 +175,9 @@ func main() {
 		if keepAlive {
 			send()
 			transport.CloseIdleConnections()
+		}
+		if rounds > 0 && round >= rounds {
+			return
 		}
 
 		fmt.Printf("\nWaiting %v before next request...\n", interval)
