@@ -143,4 +143,12 @@ async function main() {
   }
 }
 
+// node runs as the container's PID 1, and the kernel gives PID 1 no default
+// action for a signal it has no handler for: without these, SIGTERM is
+// ignored and deleting the pod waits out its grace period (30 s by default)
+// until the SIGKILL.
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  process.on(signal, () => process.exit(0));
+}
+
 main();
