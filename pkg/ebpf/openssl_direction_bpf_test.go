@@ -10,7 +10,6 @@ import (
 	"testing"
 	"unsafe"
 
-	ciliumebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"golang.org/x/sys/unix"
 )
