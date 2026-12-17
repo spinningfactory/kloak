@@ -83,11 +83,12 @@ const (
 // The maps teardownGen empties to make what is left of a build inert, and
 // to take the real secrets out of the kernel.
 const (
-	vipConfigMap    = "vip_config"
-	secretMapMap    = "secret_map"
-	secretChunksMap = "secret_chunks"
-	ledgerRecsMap   = "ledger_recs"
-	ledgerChainMap  = "ledger_chain"
+	vipConfigMap     = "vip_config"
+	secretMapMap     = "secret_map"
+	secretChunksMap  = "secret_chunks"
+	ledgerRecsMap    = "ledger_recs"
+	ledgerPendingMap = "ledger_pending"
+	ledgerChainMap   = "ledger_chain"
 )
 
 // buildID returns the identity of the BPF pipeline this binary embeds:

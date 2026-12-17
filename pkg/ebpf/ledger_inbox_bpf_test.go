@@ -15,18 +15,15 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
-	"errors"
 	"hash"
 	"io"
 	"math/big"
 	"net"
-	"reflect"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
-	ciliumebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"golang.org/x/sys/unix"
 
@@ -171,21 +168,15 @@ func (c *inboxConn) write(t *testing.T, payload []byte) (before, after uint64) {
 	return before, after
 }
 
-// inbox returns c's ledger_inbox entry.
-func (f *inboxFixture) inbox(t *testing.T, c *inboxConn) (tlsuprobeLedgerInbox, bool) {
+// inbox returns c's published writes (its ledger_inbox entry and its
+// slots in ledger_pending).
+func (f *inboxFixture) inbox(t *testing.T, c *inboxConn) (pendingView, bool) {
 	t.Helper()
-	var v tlsuprobeLedgerInbox
-	err := f.objs.LedgerInbox.Lookup(&c.key, &v)
-	if errors.Is(err, ciliumebpf.ErrKeyNotExist) {
-		return v, false
-	} else if err != nil {
-		t.Fatal(err)
-	}
-	return v, true
+	return readPending(t, f.objs, c.key)
 }
 
 // slotRefs returns the references of in's slot i.
-func slotRefs(in *tlsuprobeLedgerInbox, i int) []ref {
+func slotRefs(in *pendingView, i int) []ref {
 	s := &in.Slot[i]
 	var refs []ref
 	for i := 0; i < int(s.N_refs) && i < len(s.Refs); i++ {
@@ -279,7 +270,7 @@ func TestKprobePublishesWrites(t *testing.T) {
 		refs    []ref
 		t0, t1  uint64
 	}{{w1, want1, t0, t1}, {w2, want2, t2, t3}} {
-		si := (i + 1) % len(in.Slot)
+		si := i + 1
 		s := in.Slot[si]
 		if s.Seq != uint64(i+1) {
 			t.Fatalf("slot %d: seq %d", i+1, s.Seq)
@@ -297,8 +288,8 @@ func TestKprobePublishesWrites(t *testing.T) {
 		if s.CreatedAt < w.t0 || s.CreatedAt > w.t1 {
 			t.Errorf("write %d: created_at %d outside its Write [%d, %d]", i+1, s.CreatedAt, w.t0, w.t1)
 		}
-		if got := slotCsum(t, &in.Slot[si]); s.Csum != got {
-			t.Errorf("write %d: csum %#x, want %#x", i+1, s.Csum, got)
+		if !in.slotCsumOK(t, c.key, si) {
+			t.Errorf("write %d: csum %#x is not its keyed checksum", i+1, s.Csum)
 		}
 	}
 	// Each write is one record (TLS 1.3: header, plaintext, content type,
@@ -306,10 +297,8 @@ func TestKprobePublishesWrites(t *testing.T) {
 	if got, want := in.Slot[2].WriteSeq-in.Slot[1].WriteSeq, uint32(5+len(w1)+1+16); got != want {
 		t.Errorf("write_seq 2 - write_seq 1 = %d, want write 1's record, %d", got, want)
 	}
-	for _, i := range []int{0, 3} {
-		if !reflect.ValueOf(in.Slot[i]).IsZero() {
-			t.Errorf("slot %d is not empty: %+v", i, in.Slot[i])
-		}
+	if in.Csum != inboxCsum(t, &in.tlsuprobeLedgerInbox) || in.Poison.Gen != 0 {
+		t.Errorf("inbox csum %#x, poison %+v: want its checksum, no poison", in.Csum, in.Poison)
 	}
 }
 

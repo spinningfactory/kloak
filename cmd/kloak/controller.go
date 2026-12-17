@@ -69,6 +69,7 @@ var (
 	nodeLockPath        string
 	secretStoreBytes    string
 	ledgerBytes         string
+	ledgerPendingWrites uint32
 	maxSecretLength     *string
 )
 
@@ -123,6 +124,10 @@ func init() {
 			`A record takes about 256 bytes while in flight: the default holds 65,536, some 1,000 writes of a 1 MiB secret at once. `+
 			`A record that finds it full is not patched (its placeholders go out unchanged). `+
 			`It is allocated as records are patched, and charged to the controller's memory cgroup. A change loads the node's data plane again at the next start, instead of adopting the pinned one.`)
+	controllerCmd.Flags().Uint32Var(&ledgerPendingWrites, "ledger-pending-writes", ebpf.DefaultLedgerPendingWrites,
+		fmt.Sprintf(`How many TLS writes carrying a secret the node keeps for its tc ledger between the moment the application writes them and the moment their first packet leaves, from %d to %d. `, ebpf.MinLedgerPendingWrites, ebpf.MaxLedgerPendingWrites)+
+			`A connection holds as many as its socket holds back: hundreds for a long header written in small writes (Go's HTTP/1.1 client writes 4 KiB at a time) on a new or busy connection. `+
+			fmt.Sprintf(`A write that finds them full is not patched, nor the rest of a placeholder it cut (they go out unchanged). Each takes about %d bytes, reserved at load and charged to the controller's memory cgroup. A change loads the node's data plane again at the next start, instead of adopting the pinned one.`, ebpf.LedgerPendingEntryBytes))
 	maxSecretLength = maxSecretLengthFlag(controllerCmd)
 }
 
@@ -180,9 +185,9 @@ func runController(cmd *cobra.Command, args []string) {
 		_ = setupLog.Sync()
 		os.Exit(1)
 	}
-	ledgerCfg := ebpf.LedgerConfig{Bytes: ledgerB}
+	ledgerCfg := ebpf.LedgerConfig{Bytes: ledgerB, PendingWrites: ledgerPendingWrites}
 	if err := ledgerCfg.Validate(); err != nil {
-		setupLog.Errorw("invalid --ledger-bytes", "error", err)
+		setupLog.Errorw("invalid --ledger-bytes or --ledger-pending-writes", "error", err)
 		_ = setupLog.Sync()
 		os.Exit(1)
 	}

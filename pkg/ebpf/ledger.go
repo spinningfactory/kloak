@@ -24,6 +24,20 @@ const ledgerIdleSweep = 60_000_000_000
 // expiry, so no BPF program can still hold a pointer to it by then.
 const ledgerRecSweepGrace = 10_000_000_000
 
+// ledgerPendingOrphanAge: a ledger_pending slot this old whose connection's
+// inbox is gone, or counts another epoch, is one tc never asks for (its
+// socket closed and the LRU evicted the inbox, or the inbox started over).
+// Younger, it may be a write whose inbox update has not landed yet (the
+// kprobe inserts the slot first).
+const ledgerPendingOrphanAge = 10_000_000_000
+
+// ledgerPendingMaxAge: a slot this old is deleted whatever its inbox says
+// (a socket that closed with writes it never sent, its inbox not evicted
+// yet). A live connection's write waits in the pool as long as its socket
+// holds it back, and tc adopts it then if its secrets' generations are
+// still current (ledger_refs_current): minutes only on a stalled peer.
+const ledgerPendingMaxAge = 300_000_000_000
+
 // sweepLedgerConns deletes the ledger_conns entries idle for longer than
 // ledgerIdleSweep at monotonic time now (bpf_ktime_get_ns's clock), and
 // returns how many it deleted. Each is looked up again right before its
@@ -90,6 +104,54 @@ func sweepLedgerRecs(recs *ebpf.Map, now uint64) (int, error) {
 	var errs []error
 	for i := range stale {
 		if err := recs.Delete(&stale[i]); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			errs = append(errs, err)
+			continue
+		}
+		n++
+	}
+	return n, errors.Join(errs...)
+}
+
+// sweepLedgerPending deletes the ledger_pending slots tc will not adopt (see
+// ledgerPendingOrphanAge, ledgerPendingMaxAge) at monotonic time now, and
+// returns how many it deleted. tc may be copying one as it is deleted: the
+// slot's checksum is keyed by its place in the pool, so a copy of the
+// element reused for another write does not pass for it
+// (bpf/ledger_types.h).
+func sweepLedgerPending(pending, inbox *ebpf.Map, now uint64) (int, error) {
+	if pending == nil || inbox == nil {
+		return 0, nil
+	}
+	var (
+		key   tlsuprobeLedgerPendingKey
+		val   tlsuprobeLedgerSlot
+		in    tlsuprobeLedgerInbox
+		stale []tlsuprobeLedgerPendingKey
+	)
+	it := pending.Iterate()
+	for it.Next(&key, &val) {
+		age := uint64(0)
+		if now > val.CreatedAt {
+			age = now - val.CreatedAt
+		}
+		switch {
+		case age > ledgerPendingMaxAge:
+		case age > ledgerPendingOrphanAge:
+			if err := inbox.Lookup(&key.Conn, &in); err == nil && in.Epoch == key.Epoch {
+				continue // its connection's: tc adopts it when its records leave
+			}
+		default:
+			continue
+		}
+		stale = append(stale, key)
+	}
+	if err := it.Err(); err != nil {
+		return 0, fmt.Errorf("iterating ledger_pending: %w", err)
+	}
+	n := 0
+	var errs []error
+	for i := range stale {
+		if err := pending.Delete(&stale[i]); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			errs = append(errs, err)
 			continue
 		}

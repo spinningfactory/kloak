@@ -63,6 +63,12 @@ func startLoCapture(t *testing.T) *loCapture {
 	if err := unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: proto, Ifindex: lo.Index}); err != nil {
 		t.Fatal(err)
 	}
+	// Room for a burst of a few MiB (lo shows each packet twice), which the
+	// default receive buffer drops: SO_RCVBUFFORCE needs CAP_NET_ADMIN, as
+	// root has.
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 64<<20); err != nil {
+		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 64<<20)
+	}
 	tv := unix.NsecToTimeval(int64(50 * time.Millisecond))
 	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
 		t.Fatal(err)
@@ -223,7 +229,7 @@ func (f *inboxFixture) realStream(payloads ...[]byte) []byte {
 // checkPipeline runs the bytes c sent (captured), from its first published
 // write's first header on, through tc, and checks that they decrypt to want,
 // every record's tag valid. writes is the number of writes c published
-// (at most LEDGER_INBOX_SLOTS: tc adopts them only now).
+// (tc adopts them only now).
 func (f *inboxFixture) checkPipeline(t *testing.T, c *inboxConn, capture *loCapture, writes int, want []byte) {
 	t.Helper()
 	time.Sleep(100 * time.Millisecond) // the last segments reach the capture
@@ -236,9 +242,7 @@ func (f *inboxFixture) checkPipeline(t *testing.T, c *inboxConn, capture *loCapt
 	// BPF_PROG_RUN runs tc on a socket of its own, whose cookie is not the
 	// connection's: the ledger checks no cookie of 0.
 	in.Cookie = 0
-	if err := f.objs.LedgerInbox.Update(&c.key, &in, ciliumebpf.UpdateExist); err != nil {
-		t.Fatal(err)
-	}
+	storeInbox(t, f.objs, c.key, &in.tlsuprobeLedgerInbox)
 
 	sport := uint16(c.LocalAddr().(*net.TCPAddr).Port)
 	base, stream, dport := capture.stream(t, sport)

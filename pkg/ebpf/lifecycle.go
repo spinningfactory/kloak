@@ -43,6 +43,9 @@ type sweepResult struct {
 	tcReleased  int // pod netns no container is recorded in any more
 	ledgerConns int // tc ledgers of connections idle past ledgerIdleSweep (tests' ledger_conns)
 	ledgerRecs  int // decided records of closed sockets, past ledgerRecSweepGrace
+	// published writes tc will not adopt (a closed socket's, an evicted or
+	// restarted inbox's): ledgerPendingOrphanAge, ledgerPendingMaxAge
+	ledgerPending int
 }
 
 // processCurrent is processCurrent, except for the uprobes attached for a
@@ -116,6 +119,11 @@ func (m *TLSUprobeManager) sweep() sweepResult {
 		if err != nil {
 			m.log.Warnw("lifecycle sweep: cleaning ledger_recs failed", "error", err)
 		}
+		n, err = sweepLedgerPending(m.objs.LedgerPending, m.objs.LedgerInbox, now)
+		res.ledgerPending = n
+		if err != nil {
+			m.log.Warnw("lifecycle sweep: cleaning ledger_pending failed", "error", err)
+		}
 	}
 
 	uprobes, links := m.registry.counts()
@@ -126,7 +134,8 @@ func (m *TLSUprobeManager) sweep() sweepResult {
 		"uprobes", uprobes, "uprobeLinks", links, "podNetns", netns,
 		"detachedUprobeLinks", res.uprobeLinks, "removedMapEntries", res.mapEntries,
 		"tcRepaired", res.tcRepaired, "tcReleased", res.tcReleased,
-		"sweptLedgers", res.ledgerConns, "sweptLedgerRecords", res.ledgerRecs)
+		"sweptLedgers", res.ledgerConns, "sweptLedgerRecords", res.ledgerRecs,
+		"sweptLedgerPending", res.ledgerPending)
 	return res
 }
 
