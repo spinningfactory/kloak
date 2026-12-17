@@ -506,6 +506,80 @@ static __always_inline int ledger_refs_current(const struct ledger_slot *sl) {
   return 1;
 }
 
+struct ledger_adopt_ctx {
+  struct ledger_pkt *p;
+  struct ledger_conn *lc;
+};
+
+// ledger_adopt_step adopts the connection's next published write: a
+// bpf_loop callback, so that the verifier checks one write's paths once,
+// and the segment's following goes on from one state, not from each of the
+// unrolled loop's outcomes (clang 21's code for it, unrolled, took tc_ledger
+// past the verifier's 1M instructions on x86). 1: stop.
+static int ledger_adopt_step(__u32 i, struct ledger_adopt_ctx *c) {
+  struct ledger_pkt *p = c->p;
+  struct ledger_conn *lc = c->lc;
+  __u64 s = lc->adopted_seq + 1;
+  if (s >= p->inbox.next_seq)
+    return 1;
+  if (lc->w_count >= LEDGER_MAX_WRITES) {
+    ldg_inc(LDG_WRITES_FULL);
+    return 1;
+  }
+  p->pk.conn = p->key;
+  p->pk.epoch = p->inbox.epoch;
+  p->pk.seq = s;
+  struct ledger_slot *sl = bpf_map_lookup_elem(&ledger_pending, &p->pk);
+  int ok = 0;
+  if (sl) {
+    __builtin_memcpy(&p->slot, sl, sizeof(p->slot));
+    ok = p->slot.seq == s && ledger_pending_csum(&p->slot, &p->pk) == p->slot.csum;
+    if (!ok)
+      ldg_inc(LDG_SLOT_TORN);
+  }
+  if (!ok) {
+    // Counted by the inbox, not readable: not visible on this CPU yet,
+    // torn, or swept. Looked at again on the next segments, and given up
+    // after LEDGER_MISS_NS (its records then go out as written).
+    if (lc->miss_since == 0) {
+      lc->miss_since = p->now;
+      return 1;
+    }
+    if (ledger_age(p->now, lc->miss_since) <= LEDGER_MISS_NS)
+      return 1;
+    ldg_inc(LDG_SLOT_LOST);
+    lc->miss_since = 0;
+    lc->adopted_seq = s;
+    return 0;
+  }
+  // The slot is the ledger's now: out of the node's pool.
+  bpf_map_delete_elem(&ledger_pending, &p->pk);
+  lc->miss_since = 0;
+  lc->adopted_seq = s;
+  // ledger_age: a slot published after this packet read the time (by
+  // another CPU, adopted in the middle of the packet) is not from the past.
+  if (ledger_age(p->now, p->slot.created_at) > LEDGER_SLOT_TTL_NS) {
+    if (!ledger_refs_current(&p->slot)) {
+      ldg_inc(LDG_SLOT_EXPIRED);
+      return 0;
+    }
+    ldg_inc(LDG_RENEWED);
+    p->slot.created_at = p->now;
+  }
+  if (p->slot.n_refs == 0 || p->slot.n_refs > XOR_MAX_REFS) {
+    ldg_inc(LDG_SLOT_BAD);
+    return 0;
+  }
+  struct ledger_write *w =
+      &lc->writes[(lc->w_head + lc->w_count) & (LEDGER_MAX_WRITES - 1)];
+  __builtin_memcpy(&w->slot, &p->slot, sizeof(w->slot));
+  w->refused_refs = 0;
+  w->scanned = 0;
+  lc->w_count++;
+  ldg_inc(LDG_ADOPTED);
+  return 0;
+}
+
 // ledger_adopt moves the writes the kprobe published since the last
 // adoption from ledger_pending into the ledger, in order, as far as
 // LEDGER_MAX_WRITES (ledger-design.md §1.2, consumer protocol); p->inbox
@@ -519,66 +593,10 @@ static __always_inline void ledger_adopt(struct ledger_pkt *p,
     lc->adopted_seq = 0;
     lc->miss_since = 0;
   }
-  for (__u32 k = 0; k < LEDGER_MAX_WRITES; k++) {
-    __u64 s = lc->adopted_seq + 1;
-    if (s >= p->inbox.next_seq)
-      break;
-    if (lc->w_count >= LEDGER_MAX_WRITES) {
-      ldg_inc(LDG_WRITES_FULL);
-      break;
-    }
-    p->pk.conn = p->key;
-    p->pk.epoch = p->inbox.epoch;
-    p->pk.seq = s;
-    struct ledger_slot *sl = bpf_map_lookup_elem(&ledger_pending, &p->pk);
-    int ok = 0;
-    if (sl) {
-      __builtin_memcpy(&p->slot, sl, sizeof(p->slot));
-      ok = p->slot.seq == s && ledger_pending_csum(&p->slot, &p->pk) == p->slot.csum;
-      if (!ok)
-        ldg_inc(LDG_SLOT_TORN);
-    }
-    if (!ok) {
-      // Counted by the inbox, not readable: not visible on this CPU yet,
-      // torn, or swept. Looked at again on the next segments, and given up
-      // after LEDGER_MISS_NS (its records then go out as written).
-      if (lc->miss_since == 0) {
-        lc->miss_since = p->now;
-        break;
-      }
-      if (ledger_age(p->now, lc->miss_since) <= LEDGER_MISS_NS)
-        break;
-      ldg_inc(LDG_SLOT_LOST);
-      lc->miss_since = 0;
-      lc->adopted_seq = s;
-      continue;
-    }
-    // The slot is the ledger's now: out of the node's pool.
-    bpf_map_delete_elem(&ledger_pending, &p->pk);
-    lc->miss_since = 0;
-    lc->adopted_seq = s;
-    // ledger_age: a slot published after this packet read the time (by
-    // another CPU, adopted in the middle of the packet) is not from the past.
-    if (ledger_age(p->now, p->slot.created_at) > LEDGER_SLOT_TTL_NS) {
-      if (!ledger_refs_current(&p->slot)) {
-        ldg_inc(LDG_SLOT_EXPIRED);
-        continue;
-      }
-      ldg_inc(LDG_RENEWED);
-      p->slot.created_at = p->now;
-    }
-    if (p->slot.n_refs == 0 || p->slot.n_refs > XOR_MAX_REFS) {
-      ldg_inc(LDG_SLOT_BAD);
-      continue;
-    }
-    struct ledger_write *w =
-        &lc->writes[(lc->w_head + lc->w_count) & (LEDGER_MAX_WRITES - 1)];
-    __builtin_memcpy(&w->slot, &p->slot, sizeof(w->slot));
-    w->refused_refs = 0;
-    w->scanned = 0;
-    lc->w_count++;
-    ldg_inc(LDG_ADOPTED);
-  }
+  // As many steps as the ledger holds writes: a step that gives a lost
+  // write up adopts nothing, and the next segment goes on.
+  struct ledger_adopt_ctx c = {.p = p, .lc = lc};
+  bpf_loop(LEDGER_MAX_WRITES, ledger_adopt_step, &c, 0);
 }
 
 // ============================================================================
