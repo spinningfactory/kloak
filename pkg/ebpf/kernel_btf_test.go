@@ -84,12 +84,12 @@ func TestLoadWithExplicitBTF(t *testing.T) {
 	if err := loadTlsuprobeObjects(objs, targets.apply(nil)); err != nil {
 		skipUnlessRejected(t, err)
 	}
-	defer objs.Close()
+	t.Cleanup(func() { _ = objs.Close() })
 	dispatch := &dispatchObjects{}
 	if err := loadDispatchObjects(dispatch, targets.apply(nil)); err != nil {
 		skipUnlessRejected(t, err)
 	}
-	defer dispatch.Close()
+	t.Cleanup(func() { _ = dispatch.Close() })
 	if err := fillDispatch(dispatch, objs); err != nil {
 		t.Errorf("the trampolines don't take the entry programs: %v", err)
 	}
