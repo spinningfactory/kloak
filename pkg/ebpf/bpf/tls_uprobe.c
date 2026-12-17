@@ -1871,12 +1871,14 @@ struct {
   __type(value, struct membio_count);
 } membio_counts SEC(".maps");
 
-// A new count is built here (it is too large for the uprobe's stack).
-// The uprobe's own: tc, which can interrupt it, never uses it.
+// A new count is built here (it is too large for the uprobe's stack). Per
+// task, like the uprobe's other scratch (scratch, verify_scratch): a uprobe
+// program can be preempted, and another task's uprobe would then build its
+// count in the same per-CPU buffer.
 struct {
-  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-  __uint(max_entries, 1);
-  __type(key, __u32);
+  __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __type(key, int);
   __type(value, struct membio_count);
 } membio_count_scratch SEC(".maps");
 
@@ -1956,8 +1958,8 @@ static __attribute__((noinline)) void membio_count_entry(struct uprobe_chain *ch
       dbg_inc(DBG_MEMBIO_COUNT_BAD);
   } else {
     // In the scratch, not on the stack: the count keeps its writes' lengths.
-    __u32 zero = 0;
-    struct membio_count *c = bpf_map_lookup_elem(&membio_count_scratch, &zero);
+    struct membio_count *c = bpf_task_storage_get(&membio_count_scratch, bpf_get_current_task_btf(), 0,
+                                                  BPF_LOCAL_STORAGE_GET_F_CREATE);
     if (!c)
       return;
     pos = membio_count_write(c, 0, seq, start, tls13, retry, len, frag, overhead);
