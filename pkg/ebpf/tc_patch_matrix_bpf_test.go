@@ -226,9 +226,8 @@ func newTCPatch(rng *rand.Rand, off, n int) tcPatch {
 // stage publishes, as the tcp_sendmsg kprobe does, a write of writeLen
 // plaintext bytes carrying the patches, each a reference to a store entry
 // of its own (shadow XOR real): anchored at writeSeq, the TCP sequence
-// number of its first record (a socket BIO), or, for a memory-BIO write
-// (Node.js, Bun), at the send's write_seq, before its record, which the
-// ledger matches by its length.
+// number of its first record, a socket BIO's or a memory-BIO write's (Node.js,
+// Bun: the kprobe publishes it at its exact place in the stream).
 func (c *tcConn) stage(t *testing.T, writeSeq uint32, membio bool, writeLen int, patches ...tcPatch) {
 	t.Helper()
 	if len(patches) > ghashJobMaxSpans {
@@ -243,14 +242,14 @@ func (c *tcConn) stage(t *testing.T, writeSeq uint32, membio bool, writeLen int,
 		t.Fatal(err)
 	}
 	sl := tlsuprobeLedgerSlot{Seq: in.NextSeq, CreatedAt: monotonicNow(t), H: c.h,
-		WriteSeq: writeSeq, WriteLen: uint32(writeLen), NonceLen: tlsNonceUnknown, N_refs: uint32(len(patches))}
+		WriteSeq: writeSeq, WriteLen: uint32(writeLen), NonceLen: tlsNonceUnknown, N_refs: uint16(len(patches))}
 	if c.versionKnown {
 		sl.Version, sl.NonceLen = c.vers, uint8(c.explicitNonceLen())
 	}
 	if membio {
 		// The ledger decides a memory-BIO write once, node-wide: each id
 		// is the process's and a write counter's, unique in the test.
-		sl.Flags = ledgerSlotMembio
+		sl.Flags = ledgerSlotMembio | ledgerSlotAnchored // at its place, as the kprobe publishes it
 		sl.MembioId = uint64(c.tgid)<<32 | uint64(tcMembioWrites.Add(1))
 	}
 	for i, x := range patches {
@@ -479,8 +478,8 @@ func (c *tcConn) checkPatched(t *testing.T, name string, rng *rand.Rand, mss, wr
 // maxPatchLen at each GHASH block alignment, TLS 1.2 and 1.3, AES-128 and
 // AES-256, patches ending on the record's last application byte, up to four
 // patches per record, and records up to the 16 KiB maximum cut into
-// segments, with placeholders up to 4000 bytes. Writes are anchored to their
-// TCP sequence number (socket BIO) or matched by their length (memory BIO),
+// segments, with placeholders up to 4000 bytes. Writes are socket-BIO and
+// memory-BIO ones (decided once), anchored to their TCP sequence number,
 // with the TLS version known or told from the record's length. Every record must
 // decrypt, under crypto/cipher's GCM, to the write with the real values in
 // place of the placeholders. BPF_PROG_RUN takes a frame of one page at most,

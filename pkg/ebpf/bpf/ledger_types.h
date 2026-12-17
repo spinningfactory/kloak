@@ -40,6 +40,53 @@ struct xor_ref {
 };
 _Static_assert(sizeof(struct xor_ref) == 24, "xor_ref layout");
 
+// xor_refs_prepend makes one write of two consecutive memory-BIO writes of a
+// connection: the first's references prev[0 .. n_prev), of a write of
+// prev_len bytes, go before the second's refs[0 .. n), which move up by
+// prev_len, all in refs (bpf_xor_path: an application that encrypts several
+// writes before one send, as Bun cuts a request into 16 KiB writes). The
+// second's first reference joins the first's last when it continues the
+// placeholder the first cut at its end (prescan_continue): one placeholder
+// stays one reference however many writes it spans. Returns the references
+// of the joined write, or 0 when they are more than XOR_MAX_REFS (refs is
+// then unchanged).
+HELPER_INLINE __u32 xor_refs_prepend(struct xor_ref *refs, __u32 n,
+                                     const struct xor_ref *prev, __u32 n_prev,
+                                     __u32 prev_len) {
+  if (n > XOR_MAX_REFS || n_prev > XOR_MAX_REFS)
+    return 0;
+  __u32 join = 0;
+  if (n && n_prev) {
+    const struct xor_ref *a = &prev[(n_prev - 1) & (XOR_MAX_REFS - 1)];
+    __u64 ka, kb;
+    __builtin_memcpy(&ka, &a->key, sizeof(ka));
+    __builtin_memcpy(&kb, &refs[0].key, sizeof(kb));
+    if (ka == kb && a->gen == refs[0].gen && refs[0].write_off == 0 &&
+        a->write_off + a->len == prev_len &&
+        refs[0].delta_off == a->delta_off + a->len)
+      join = 1;
+  }
+  __u32 total = n_prev + n - join;
+  if (total > XOR_MAX_REFS)
+    return 0;
+  __u32 joined_len = join ? refs[0].len : 0;
+  // The second write's own references move up, the last first: each one's
+  // place (n_prev + j - join) is at or after its own.
+  for (__u32 i = 0; i < XOR_MAX_REFS; i++) {
+    __u32 j = XOR_MAX_REFS - 1 - i;
+    if (j < join || j >= n)
+      continue;
+    __u32 d = (n_prev + j - join) & (XOR_MAX_REFS - 1);
+    refs[d] = refs[j];
+    refs[d].write_off += prev_len;
+  }
+  for (__u32 i = 0; i < XOR_MAX_REFS && i < n_prev; i++)
+    refs[i] = prev[i];
+  if (join)
+    refs[(n_prev - 1) & (XOR_MAX_REFS - 1)].len += joined_len;
+  return total;
+}
+
 // ============================================================================
 // Pending writes (kprobe -> tc): ledger_inbox
 //
@@ -80,8 +127,15 @@ _Static_assert(sizeof(struct ledger_key) == 32, "ledger_key layout");
 #define LEDGER_INBOX_SLOTS 4 // writes published but not yet adopted by tc
 
 // ledger_slot.flags
-#define LEDGER_SLOT_MEMBIO 0x1 // memory-BIO write (Node, Bun): write_seq is only a
-                               // candidate anchor, the record is matched by framing
+#define LEDGER_SLOT_MEMBIO 0x1 // memory-BIO write (Node, Bun)
+#define LEDGER_SLOT_ANCHORED 0x2 // with LEDGER_SLOT_MEMBIO: write_seq is the write's
+                                 // place in the TLS stream: OpenSSL's, the ClientHello's
+                                 // sequence number plus the bytes the SSL wrote to its
+                                 // BIO before the write; BoringSSL's, its connection's
+                                 // record count (membio_count, ledger.h), with frag set:
+                                 // every record of the write is then exactly of the
+                                 // length the count gave it. The producer publishes
+                                 // no memory-BIO write without it.
 
 // How long a slot (and the references in it) stays valid after the uprobe
 // looked the secrets up: the secret store keeps a generation whole for at
@@ -103,8 +157,12 @@ struct ledger_slot {
   __u16 version;       // TLS_VERSION_1_2 or TLS_VERSION_1_3; 0: unknown (see notes)
   __u8 nonce_len;      // 8 (TLS 1.2), 0 (TLS 1.3), TLS_NONCE_UNKNOWN with version 0
   __u8 flags;          // LEDGER_SLOT_*
-  __u32 n_refs;        // 1 .. XOR_MAX_REFS, in write_off order, not overlapping,
+  __u16 n_refs;        // 1 .. XOR_MAX_REFS, in write_off order, not overlapping,
                        // write_off + len <= write_len
+  __u16 frag;          // memory BIO, not anchored: the library's record size
+                       // (BoringSSL's max_send_fragment): every record of the write
+                       // but its last carries frag bytes. 0: unknown, the write must
+                       // fit one record
   struct xor_ref refs[XOR_MAX_REFS];
   __u64 csum;          // ledger_slot_csum of everything above
 };
@@ -247,12 +305,15 @@ struct ledger_rec {
 };
 _Static_assert(sizeof(struct ledger_rec) == 152, "ledger_rec layout");
 
-#define LEDGER_MEMBIO_SCAN 8 // records looked at from a memory-BIO candidate anchor
+// Records looked at from a memory-BIO candidate anchor for the write's first
+// one, or from an exact anchor for small records the library wrote into its
+// BIO at the write's start (a TLS 1.3 KeyUpdate) before it.
+#define LEDGER_MEMBIO_SCAN 8
 
 struct ledger_write {
   struct ledger_slot slot; // as adopted (checksum verified)
   __u32 refused_refs;      // refs left unpatched: one of their records was refused
-  __u32 scanned;           // memory BIO: records looked at for the write's length
+  __u32 scanned;           // memory BIO: records looked at for the write's first one
 };
 
 struct ledger_conn {
