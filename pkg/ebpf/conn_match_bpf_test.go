@@ -47,14 +47,14 @@ type connWrites struct {
 }
 
 // checkConnPublished checks that every connection of conns published its n
-// writes, and only its own: ledger_inbox's next_seq counts them, and the
-// slots kept (the last LEDGER_INBOX_SLOTS) carry its length and reference.
+// writes, and only its own: ledger_inbox's next_seq counts them, and every
+// slot in ledger_pending carries its length and reference.
 func checkConnPublished(t *testing.T, f *inboxFixture, conns []connWrites, n int) {
 	t.Helper()
 	for i, c := range conns {
-		var in tlsuprobeLedgerInbox
-		if err := f.objs.LedgerInbox.Lookup(&c.key, &in); err != nil {
-			t.Errorf("connection %d: no ledger_inbox entry: %v", i, err)
+		in, ok := readPending(t, f.objs, c.key)
+		if !ok {
+			t.Errorf("connection %d: no ledger_inbox entry", i)
 			continue
 		}
 		if got := int(in.NextSeq) - 1; got != n {
