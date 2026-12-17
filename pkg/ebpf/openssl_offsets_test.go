@@ -93,6 +93,8 @@ type opensslReferenceJSON struct {
 		AlgctxToKeySched  *uint32 `json:"AlgctxToKeySched"`
 		AlgctxToVAESHKey1 *uint32 `json:"AlgctxToVAESHKey1"`
 		EncCtxToEncrypt   *uint32 `json:"EncCtxToEncrypt"`
+		SSLToClientRandom *uint32 `json:"SSLToClientRandom"`
+		BIOToNumWrite     *uint32 `json:"BIOToNumWrite"`
 	} `json:"kloak_config"`
 }
 
@@ -119,7 +121,8 @@ func checkOpenSSLRow(t *testing.T, entry TLSOffsets, ref opensslReferenceJSON, b
 	k := ref.KloakConfig
 	if k.SSLToWRL == nil || k.WRLToEncCtx == nil || k.EncCtxToAlgctx == nil || k.AlgctxToH == nil ||
 		k.SSLToVersion == nil || k.SSLToWBIO == nil || k.AlgctxToGCMKey == nil ||
-		k.AlgctxToKeySched == nil || k.AlgctxToVAESHKey1 == nil || k.EncCtxToEncrypt == nil {
+		k.AlgctxToKeySched == nil || k.AlgctxToVAESHKey1 == nil || k.EncCtxToEncrypt == nil ||
+		k.SSLToClientRandom == nil || k.BIOToNumWrite == nil {
 		t.Fatalf("one or more offsets are null/missing in %s — re-run discovery", base)
 	}
 
@@ -158,6 +161,8 @@ func checkOpenSSLRow(t *testing.T, entry TLSOffsets, ref opensslReferenceJSON, b
 		{"AlgctxToKeySched", entry.AlgctxToKeySched, *k.AlgctxToKeySched},
 		{"AlgctxToVAESHKey1", entry.AlgctxToVAESHKey1, *k.AlgctxToVAESHKey1},
 		{"EncCtxToEncrypt", entry.EncCtxToEncrypt, *k.EncCtxToEncrypt},
+		{"SSLToClientRandom", entry.SSLToClientRandom, *k.SSLToClientRandom},
+		{"BIOToNumWrite", entry.BIOToNumWrite, *k.BIOToNumWrite},
 	} {
 		if f.table != f.ref {
 			t.Errorf("%s mismatch: table=%d discovered=%d", f.name, f.table, f.ref)
@@ -256,14 +261,18 @@ func TestOpenSSLOffsets_Discovered(t *testing.T) {
 		}
 		t.Run(fmt.Sprintf("%s-%s", version, arch), func(t *testing.T) {
 			ref := readOpenSSLReferenceJSON(t, p)
-			entry, row, ok := lookupOpenSSLOffsets(version)
+			_, row, ok := lookupOpenSSLOffsets(version)
 			if !ok {
 				t.Fatalf("OpenSSL %s is not supported: no release of its minor in opensslOffsetTable", version)
 			}
 			if row != version {
 				t.Logf("OpenSSL %s has no row of its own: kloak uses %s's", version, row)
 			}
-			checkOpenSSLRow(t, entry, ref, base, version)
+			// The discovery builds upstream OpenSSL: compare the upstream
+			// row, not lookupOpenSSLOffsets' result, which merges in the
+			// minor's distro layout (opensslDistroLayouts: e.g. Ubuntu's
+			// 3.0.13 adds AlgctxToVAESHKey1 584, which upstream 3.0 lacks).
+			checkOpenSSLRow(t, opensslOffsetTable[row], ref, base, version)
 			if t.Failed() && row != version {
 				t.Errorf("OpenSSL %s's layout differs from the row kloak uses for it (%s): add its "+
 					"results and row (the nightly's watcher opens that PR; by hand: "+

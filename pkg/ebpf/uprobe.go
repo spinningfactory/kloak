@@ -1874,18 +1874,24 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 		// uses the same SSL→s3→aead_write_ctx→AES_KEY walk. Before the uprobe
 		// is attached, as for Go above.
 		val := bpfTLSOffsets{
-			SSLToVersion:     0xFFFFFFFF,
-			SSLToWBIO:        bunOff.BoringSSL.SSLToWBIO,
-			TLSLib:           bpfTLSLibBoringSSL,
-			BsslSSLToS3:      bunOff.BoringSSL.SSLToS3,
-			BsslS3ToAEAD:     bunOff.BoringSSL.S3ToAEAD,
-			BsslAEADToAESKey: bunOff.BoringSSL.AEADToAESKey,
-			BsslS3ToVersion:  bunOff.BoringSSL.S3ToVersion,
-			BioToNum:         bunOff.BoringSSL.BIOToNum,
+			SSLToVersion:             0xFFFFFFFF,
+			SSLToWBIO:                bunOff.BoringSSL.SSLToWBIO,
+			TLSLib:                   bpfTLSLibBoringSSL,
+			BsslSSLToS3:              bunOff.BoringSSL.SSLToS3,
+			BsslS3ToAEAD:             bunOff.BoringSSL.S3ToAEAD,
+			BsslAEADToAESKey:         bunOff.BoringSSL.AEADToAESKey,
+			BsslS3ToVersion:          bunOff.BoringSSL.S3ToVersion,
+			BioToNum:                 bunOff.BoringSSL.BIOToNum,
+			BsslS3ToClientRandom:     bunOff.BoringSSL.S3ToClientRandom,
+			BsslSSLToMaxSendFragment: bunOff.BoringSSL.SSLToMaxSendFragment,
+			BsslS3ToWriteSequence:    bunOff.BoringSSL.S3ToWriteSequence,
+			BsslS3ToUnreported:       bunOff.BoringSSL.S3ToUnreportedBytes,
+			BsslS3ToPendingWrite:     bunOff.BoringSSL.S3ToPendingWrite,
+			BsslAEADToFixedNonce:     bunOff.BoringSSL.AEADToFixedNonce,
 		}
 		bunSpec := m.exeUprobe(p, "", bunOff.SSLWriteOffset, progSSLWrite)
 		bunOffsetsPushed := false
-		bunSpec.attach = pushingFirst(bunSpec.attach, func() { bunOffsetsPushed = m.pushOffsetVal(val, cgroupID, p.exeFile.ino) })
+		bunSpec.attach = pushingFirst(bunSpec.attach, func() { bunOffsetsPushed = m.pushOffsetVal(&val, cgroupID, p.exeFile.ino) })
 		created, err := m.ensureUprobe(bunSpec, cgroupID)
 		if err == nil {
 			if created {
@@ -1894,7 +1900,7 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 					"ssl_write_offset", fmt.Sprintf("0x%x", bunOff.SSLWriteOffset))
 			}
 			if !bunOffsetsPushed {
-				m.pushOffsetVal(val, cgroupID, p.exeFile.ino)
+				m.pushOffsetVal(&val, cgroupID, p.exeFile.ino)
 			}
 			m.log.Debugw("Pushed BoringSSL offsets for Bun process",
 				"pid", pid, "cgroupID", cgroupID, "offsets", fmt.Sprintf("%+v", bunOff.BoringSSL))
@@ -2116,9 +2122,11 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 				OsslAlgctxToKS:        offsets.AlgctxToKeySched,
 				OsslAlgctxToVAESHKey1: offsets.AlgctxToVAESHKey1,
 				OsslEncCtxToEncrypt:   offsets.EncCtxToEncrypt,
+				OsslSSLToClientRandom: offsets.SSLToClientRandom,
+				OsslBIOToNumWrite:     offsets.BIOToNumWrite,
 				OsslAlgctxToKSAlt:     offsets.AlgctxToKeySchedAlt,
 			}
-			m.pushOffsetVal(val, cgroupID, exeInode)
+			m.pushOffsetVal(&val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
 				"lib", libPath, "tls", "openssl", "version", version,
 				"pid", pid, "cgroupID", cgroupID, "exeInode", exeInode,
@@ -2134,16 +2142,22 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 		// BsslS3ToVersion (SSL→s3→version) instead.
 		if key, boff, err := DetectBoringSSL(pid, libPath); err == nil {
 			val := bpfTLSOffsets{
-				SSLToVersion:     0xFFFFFFFF,
-				SSLToWBIO:        boff.SSLToWBIO,
-				TLSLib:           bpfTLSLibBoringSSL,
-				BsslSSLToS3:      boff.SSLToS3,
-				BsslS3ToAEAD:     boff.S3ToAEAD,
-				BsslAEADToAESKey: boff.AEADToAESKey,
-				BsslS3ToVersion:  boff.S3ToVersion,
-				BioToNum:         boff.BIOToNum,
+				SSLToVersion:             0xFFFFFFFF,
+				SSLToWBIO:                boff.SSLToWBIO,
+				TLSLib:                   bpfTLSLibBoringSSL,
+				BsslSSLToS3:              boff.SSLToS3,
+				BsslS3ToAEAD:             boff.S3ToAEAD,
+				BsslAEADToAESKey:         boff.AEADToAESKey,
+				BsslS3ToVersion:          boff.S3ToVersion,
+				BioToNum:                 boff.BIOToNum,
+				BsslS3ToClientRandom:     boff.S3ToClientRandom,
+				BsslSSLToMaxSendFragment: boff.SSLToMaxSendFragment,
+				BsslS3ToWriteSequence:    boff.S3ToWriteSequence,
+				BsslS3ToUnreported:       boff.S3ToUnreportedBytes,
+				BsslS3ToPendingWrite:     boff.S3ToPendingWrite,
+				BsslAEADToFixedNonce:     boff.AEADToFixedNonce,
 			}
-			m.pushOffsetVal(val, cgroupID, exeInode)
+			m.pushOffsetVal(&val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
 				"lib", libPath, "tls", "boringssl", "version", key,
 				"pid", pid, "cgroupID", cgroupID, "exeInode", exeInode,
@@ -2186,6 +2200,20 @@ type bpfTLSOffsets struct {
 	// OpenSSL: EVP_CIPHER_CTX → encrypt, the direction gate
 	// (ossl_enc_ctx_encrypts; 0 fails closed).
 	OsslEncCtxToEncrypt uint32
+	// A memory-BIO write's connection and place in the TLS stream (see
+	// membio_read_conn, membio_count_entry): OpenSSL's s3.client_random and
+	// BIO.num_write; BoringSSL's SSL3_STATE.client_random, SSL.max_send_fragment
+	// and the SSL3_STATE fields its record count is checked against.
+	OsslSSLToClientRandom    uint32
+	OsslBIOToNumWrite        uint32
+	BsslS3ToClientRandom     uint32
+	BsslSSLToMaxSendFragment uint32
+	BsslS3ToWriteSequence    uint32
+	BsslS3ToUnreported       uint32
+	BsslS3ToPendingWrite     uint32
+	// BoringSSL SSLAEADContext.fixed_nonce_ (the TLS 1.3 write IV), which
+	// checks a memory-BIO count's first record (membio_count_base).
+	BsslAEADToFixedNonce uint32
 	// OpenSSL: a distro build's PROV_AES_GCM_CTX.ks, the GCM gate's second
 	// offset (0 = none; see TLSOffsets.AlgctxToKeySchedAlt).
 	OsslAlgctxToKSAlt uint32
@@ -2200,15 +2228,15 @@ var opensslNearestRowLogged sync.Map
 // per-cgroup fallback entry (ExeInode=0) for short-lived processes spawned into
 // the cgroup that fire SSL_write before their inode-specific push runs.
 // It reports whether the binary's entry was written.
-func (m *TLSUprobeManager) pushOffsetVal(val bpfTLSOffsets, cgroupID, exeInode uint64) bool {
+func (m *TLSUprobeManager) pushOffsetVal(val *bpfTLSOffsets, cgroupID, exeInode uint64) bool {
 	key := tlsuprobeTlsBinaryKey{CgroupId: cgroupID, ExeInode: exeInode}
-	if err := m.objs.TlsOffsetConfig.Update(&key, &val, 0); err != nil {
+	if err := m.objs.TlsOffsetConfig.Update(&key, val, 0); err != nil {
 		m.log.Errorw("Failed to push TLS offsets to BPF map",
 			"error", err, "cgroupID", cgroupID, "exeInode", exeInode)
 		return false
 	}
 	fallbackKey := tlsuprobeTlsBinaryKey{CgroupId: cgroupID, ExeInode: 0}
-	_ = m.objs.TlsOffsetConfig.Update(&fallbackKey, &val, 0)
+	_ = m.objs.TlsOffsetConfig.Update(&fallbackKey, val, 0)
 	return true
 }
 

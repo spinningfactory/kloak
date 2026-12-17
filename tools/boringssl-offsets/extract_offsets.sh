@@ -115,6 +115,34 @@ S3_TO_AEAD="${r%%|*}"; S3_STRUCT="${r##*|}"
 r=$(get_offset_multi "$SSL_OBJ" "version" "ssl3_state_st" "bssl::SSL3_STATE" "SSL3_STATE")
 S3_TO_VERSION="${r%%|*}"
 
+# SSL3_STATE -> client_random: the ClientHello random of the connection. The
+# data plane binds a memory-BIO write (Bun, whose BIO holds no socket) to the
+# socket whose first ClientHello carried the same random.
+r=$(get_offset_multi "$SSL_OBJ" "client_random" "ssl3_state_st" "bssl::SSL3_STATE" "SSL3_STATE")
+S3_TO_CLIENT_RANDOM="${r%%|*}"
+
+# SSL* -> max_send_fragment (uint16_t): the plaintext of every record of a
+# write but its last (tls_write_app_data), which the data plane needs to find
+# a memory-BIO write's records on the wire.
+r=$(get_offset_multi "$SSL_OBJ" "max_send_fragment" "ssl_st" "SSLImpl" "bssl::SSL" "SSL")
+SSL_TO_MAX_SEND_FRAGMENT="${r%%|*}"
+
+# SSL3_STATE -> write_sequence (uint64_t): the records sealed in the current
+# write epoch. The data plane counts a memory-BIO connection's records (Bun)
+# and checks the count against it, so a write it missed, a KeyUpdate or early
+# data refuses the connection's writes instead of misplacing them.
+r=$(get_offset_multi "$SSL_OBJ" "write_sequence" "ssl3_state_st" "bssl::SSL3_STATE" "SSL3_STATE")
+S3_TO_WRITE_SEQUENCE="${r%%|*}"
+
+# SSL3_STATE -> unreported_bytes_written (size_t) and pending_write
+# (Span<const uint8_t>: data, then size): a write that returned
+# SSL_ERROR_WANT_WRITE leaves one of them set until its retry completes, which
+# tells the data plane a retried SSL_write from a new one.
+r=$(get_offset_multi "$SSL_OBJ" "unreported_bytes_written" "ssl3_state_st" "bssl::SSL3_STATE" "SSL3_STATE")
+S3_TO_UNREPORTED="${r%%|*}"
+r=$(get_offset_multi "$SSL_OBJ" "pending_write" "ssl3_state_st" "bssl::SSL3_STATE" "SSL3_STATE")
+S3_TO_PENDING_WRITE="${r%%|*}"
+
 # SSLAEADContext -> ctx_ (EVP_AEAD_CTX)
 r=$(get_offset_multi "$SSL_OBJ" "ctx_" "bssl::SSLAEADContext" "SSLAEADContext")
 [ -z "${r%%|*}" ] && r=$(get_offset_multi "$SSL_OBJ" "ctx" "bssl::SSLAEADContext" "SSLAEADContext")
@@ -158,6 +186,15 @@ AEAD_TO_AESKEY=""
 if [ -n "$AEAD_TO_CTX" ] && [ -n "$CTX_TO_STATE" ] && [ -n "$AEAD_GCM_KEY" ] && [ -n "$GCM_AES_OFF" ]; then
     AEAD_TO_AESKEY=$((AEAD_TO_CTX + CTX_TO_STATE + AEAD_GCM_KEY + GCM_AES_OFF))
 fi
+
+# SSLAEADContext -> fixed_nonce_: the AEAD's fixed nonce (TLS 1.3: the
+# 12-byte write IV, XORed with each record's sequence number). The data plane
+# checks the record it takes as a memory-BIO connection's first counted one
+# (Bun) against the keystream of the count's first sequence number, which
+# places the count exactly.
+r=$(get_offset_multi "$SSL_OBJ" "fixed_nonce_" "bssl::SSLAEADContext" "SSLAEADContext")
+[ -z "${r%%|*}" ] && r=$(get_offset_multi "$SSL_OBJ" "fixed_nonce" "bssl::SSLAEADContext" "SSLAEADContext")
+AEAD_TO_FIXED_NONCE="${r%%|*}"
 
 # BIO -> num (socket fd). The same 0.20260803.0+ refactor renamed the real BIO
 # struct to bssl::Bio (opaque `bio_st` shell), and the definition only lands
@@ -208,7 +245,13 @@ cat <<EOF
     "gcm_aes_offset": ${GCM_AES_OFF:-null},
     "aead_to_h": ${AEAD_TO_H:-null},
     "aead_to_aeskey": ${AEAD_TO_AESKEY:-null},
-    "bio_num_offset": ${BIO_NUM:-null}
+    "bio_num_offset": ${BIO_NUM:-null},
+    "s3_to_client_random": ${S3_TO_CLIENT_RANDOM:-null},
+    "ssl_to_max_send_fragment": ${SSL_TO_MAX_SEND_FRAGMENT:-null},
+    "s3_to_write_sequence": ${S3_TO_WRITE_SEQUENCE:-null},
+    "s3_to_unreported_bytes_written": ${S3_TO_UNREPORTED:-null},
+    "s3_to_pending_write": ${S3_TO_PENDING_WRITE:-null},
+    "aead_to_fixed_nonce": ${AEAD_TO_FIXED_NONCE:-null}
   },
   "sizes": {
     "SSL": ${SIZEOF_SSL:-null},
@@ -220,7 +263,13 @@ cat <<EOF
     "S3ToVersion": ${S3_TO_VERSION:-null},
     "AEADToAESKey": ${AEAD_TO_AESKEY:-null},
     "SSLToWBIO": ${SSL_TO_WBIO:-null},
-    "BIOToNum": ${BIO_NUM:-null}
+    "BIOToNum": ${BIO_NUM:-null},
+    "S3ToClientRandom": ${S3_TO_CLIENT_RANDOM:-null},
+    "SSLToMaxSendFragment": ${SSL_TO_MAX_SEND_FRAGMENT:-null},
+    "S3ToWriteSequence": ${S3_TO_WRITE_SEQUENCE:-null},
+    "S3ToUnreportedBytes": ${S3_TO_UNREPORTED:-null},
+    "S3ToPendingWrite": ${S3_TO_PENDING_WRITE:-null},
+    "AEADToFixedNonce": ${AEAD_TO_FIXED_NONCE:-null}
   }
 }
 EOF

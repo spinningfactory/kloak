@@ -169,6 +169,43 @@ var debugEvents = []dataplaneEvent{
 	// net.Conn that is not a *net.TCPConn): its references are staged for
 	// the process's next send on any socket.
 	{"xor_conn_unbound", eventInfo},
+	// Memory-BIO writes (Node, Bun) are bound to the socket of their SSL's
+	// ClientHello random: a send of the process on another socket, or on one
+	// whose ClientHello kloak did not see (opened before it attached), does
+	// not take them.
+	{"membio_other_conn", eventInfo},
+	{"membio_no_hello", eventInfo},
+	// A memory-BIO write whose place in the TLS stream was before its send:
+	// its placeholders go out as written.
+	{"membio_anchor_sent", eventUnrewritten},
+	// A memory-BIO write joined to the previous write of its connection,
+	// which no send had published yet (both go out in one send).
+	{"membio_joined", eventInfo},
+	// A BoringSSL (Bun) memory-BIO write retried after SSL_ERROR_WANT_WRITE:
+	// counted and staged at its first attempt only.
+	{"membio_count_retry", eventInfo},
+	// A memory-BIO connection's record count disagreed with the library's
+	// (a write kloak missed, a KeyUpdate, a new epoch, an evicted count), or
+	// the send that places it is not what the count says: the connection's
+	// writes are refused from then on.
+	{"membio_count_bad", eventInfo},
+	{"membio_base_mismatch", eventInfo},
+	// A memory-BIO write with no exact place in its connection's TLS stream
+	// (no ClientHello random, no count, a count refused): its placeholders
+	// go out as written.
+	{"membio_unplaced", eventUnrewritten},
+	// The send that places a counted connection holds two records that are
+	// its first, or a TLS 1.2 record's explicit nonce is not its sequence
+	// number: the connection's writes are refused (membio_unplaced).
+	{"membio_base_ambiguous", eventInfo},
+	{"membio_nonce_mismatch", eventInfo},
+	// A TLS 1.3 counted connection's first record cannot be checked: no
+	// fixed-nonce offset for the build, the write key unreadable, or a first
+	// write too short to check; or records of the count's lengths of which
+	// none decrypts to its first write: its writes are refused.
+	{"membio_base_nokey", eventInfo},
+	{"membio_base_ks_mismatch", eventInfo},
+	{"membio_base_short", eventInfo},
 	// An OpenSSL GCM context passed the self-pointer gate at a distro
 	// build's key schedule offset (Ubuntu 24.04's 3.0.13): its H is used.
 	{"ossl_gcm_gate_alt", eventInfo},
@@ -210,9 +247,10 @@ var ledgerEvents = []dataplaneEvent{
 	{"ledger_version_unknown", eventUnrewritten},
 	{"ledger_write_expired", eventUnrewritten},
 	{"ledger_lost_misfit", eventUnrewritten},
-	// A memory-BIO write (Node, Bun) whose record tc could not find.
-	{"ledger_membio_no_match", eventUnrewritten},
 	{"ledger_membio_taken", eventInfo},
+	// A memory-BIO write's record at its place was not of the length its
+	// connection's count gives it: the rest goes out as written.
+	{"ledger_membio_misfit", eventUnrewritten},
 	{"ledger_decided", eventInfo},
 	// A record tc refused to patch: a byte it changes had already left, the
 	// GHASH stage refused it, the node's --ledger-bytes or the connection's

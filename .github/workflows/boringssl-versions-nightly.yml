@@ -44,11 +44,16 @@ jobs:
 
       - name: Resolve recent release tags
         id: resolve
+        env:
+          # Unauthenticated, the API allows 60 requests an hour per runner IP,
+          # shared with other jobs: it intermittently answered 403.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # Release tags look like 0.YYYYMMDD.0; sort lexically (== chronological).
-          curl -fsS \
+          curl -fsS --retry 3 --retry-all-errors \
             -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
             "https://api.github.com/repos/google/boringssl/tags?per_page=100" \
             | jq -r '.[].name' \
             | grep -E '^0\.[0-9]{8}\.[0-9]+$' \
@@ -292,11 +297,16 @@ jobs:
 
       - name: Find new release tags
         id: find
+        env:
+          # Unauthenticated, the API allows 60 requests an hour per runner IP,
+          # shared with other jobs: it intermittently answered 403.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # Most-recent upstream tags.
-          curl -fsS \
+          curl -fsS --retry 3 --retry-all-errors \
             -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
             "https://api.github.com/repos/google/boringssl/tags?per_page=100" \
             | jq -r '.[].name' \
             | grep -E '^0\.[0-9]{8}\.[0-9]+$' \
