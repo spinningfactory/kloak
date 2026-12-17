@@ -67,9 +67,13 @@ for v in "${NEW_VERSIONS[@]}"; do
     algctx_to_vaes_hkey1=$(jq -r '.kloak_config.AlgctxToVAESHKey1' "$json")
     # Direction gate (ossl_enc_ctx_encrypts): EVP_CIPHER_CTX.encrypt.
     enc_ctx_to_encrypt=$(jq -r '.kloak_config.EncCtxToEncrypt' "$json")
+    # Memory-BIO binding and anchor: s3.client_random, BIO.num_write.
+    ssl_to_client_random=$(jq -r '.kloak_config.SSLToClientRandom' "$json")
+    bio_to_num_write=$(jq -r '.kloak_config.BIOToNumWrite' "$json")
 
     for field in ssl_to_wrl wrl_to_enc enc_to_algctx algctx_to_h ssl_to_ver ssl_to_wbio \
-                 algctx_to_gcm_key algctx_to_ks algctx_to_vaes_hkey1 enc_ctx_to_encrypt; do
+                 algctx_to_gcm_key algctx_to_ks algctx_to_vaes_hkey1 enc_ctx_to_encrypt \
+                 ssl_to_client_random bio_to_num_write; do
       val="${!field}"
       if [ -z "$val" ] || [ "$val" = "null" ]; then
         echo "ERROR: $json is missing field $field — re-run offset discovery" >&2
@@ -80,9 +84,10 @@ for v in "${NEW_VERSIONS[@]}"; do
       echo "WARNING: $json: AVX-512 GCM layout unrecognized — HashKey_1 recovery disabled for $v until reviewed" >&2
     fi
 
-    entry=$(printf '\t"%s": {SSLToWRL: %s, WRLToEncCtx: %s, EncCtxToAlgctx: %s, AlgctxToH: %s, SSLToVersion: %s, SSLToWBIO: %s, AlgctxToGCMKey: %s, AlgctxToKeySched: %s, AlgctxToVAESHKey1: %s, EncCtxToEncrypt: %s},' \
+    entry=$(printf '\t"%s": {SSLToWRL: %s, WRLToEncCtx: %s, EncCtxToAlgctx: %s, AlgctxToH: %s, SSLToVersion: %s, SSLToWBIO: %s, AlgctxToGCMKey: %s, AlgctxToKeySched: %s, AlgctxToVAESHKey1: %s, EncCtxToEncrypt: %s, SSLToClientRandom: %s, BIOToNumWrite: %s},' \
       "$v" "$ssl_to_wrl" "$wrl_to_enc" "$enc_to_algctx" "$algctx_to_h" "$ssl_to_ver" "$ssl_to_wbio" \
-      "$algctx_to_gcm_key" "$algctx_to_ks" "$algctx_to_vaes_hkey1" "$enc_ctx_to_encrypt")
+      "$algctx_to_gcm_key" "$algctx_to_ks" "$algctx_to_vaes_hkey1" "$enc_ctx_to_encrypt" \
+      "$ssl_to_client_random" "$bio_to_num_write")
 
     # Insert before the first existing row of a lower version, keeping the
     # table in descending version order (a patch release of an older minor

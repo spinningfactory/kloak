@@ -17,12 +17,18 @@ type boringSSLReferenceJSON struct {
 	Version     string `json:"version"`
 	Arch        string `json:"arch"`
 	KloakConfig struct {
-		SSLToS3      *uint32 `json:"SSLToS3"`
-		S3ToAEAD     *uint32 `json:"S3ToAEAD"`
-		S3ToVersion  *uint32 `json:"S3ToVersion"`
-		AEADToAESKey *uint32 `json:"AEADToAESKey"`
-		SSLToWBIO    *uint32 `json:"SSLToWBIO"`
-		BIOToNum     *uint32 `json:"BIOToNum"`
+		SSLToS3              *uint32 `json:"SSLToS3"`
+		S3ToAEAD             *uint32 `json:"S3ToAEAD"`
+		S3ToVersion          *uint32 `json:"S3ToVersion"`
+		AEADToAESKey         *uint32 `json:"AEADToAESKey"`
+		SSLToWBIO            *uint32 `json:"SSLToWBIO"`
+		BIOToNum             *uint32 `json:"BIOToNum"`
+		S3ToClientRandom     *uint32 `json:"S3ToClientRandom"`
+		SSLToMaxSendFragment *uint32 `json:"SSLToMaxSendFragment"`
+		S3ToWriteSequence    *uint32 `json:"S3ToWriteSequence"`
+		S3ToUnreportedBytes  *uint32 `json:"S3ToUnreportedBytes"`
+		S3ToPendingWrite     *uint32 `json:"S3ToPendingWrite"`
+		AEADToFixedNonce     *uint32 `json:"AEADToFixedNonce"`
 	} `json:"kloak_config"`
 }
 
@@ -82,7 +88,10 @@ func TestBoringSSLOffsets_AgainstReferenceJSON(t *testing.T) {
 				t.Fatalf("parse %s: %v", p, err)
 			}
 			if ref.KloakConfig.SSLToS3 == nil || ref.KloakConfig.S3ToAEAD == nil || ref.KloakConfig.S3ToVersion == nil ||
-				ref.KloakConfig.AEADToAESKey == nil || ref.KloakConfig.SSLToWBIO == nil || ref.KloakConfig.BIOToNum == nil {
+				ref.KloakConfig.AEADToAESKey == nil || ref.KloakConfig.SSLToWBIO == nil || ref.KloakConfig.BIOToNum == nil ||
+				ref.KloakConfig.S3ToClientRandom == nil || ref.KloakConfig.SSLToMaxSendFragment == nil ||
+				ref.KloakConfig.S3ToWriteSequence == nil || ref.KloakConfig.S3ToUnreportedBytes == nil || ref.KloakConfig.S3ToPendingWrite == nil ||
+				ref.KloakConfig.AEADToFixedNonce == nil {
 				t.Fatalf("one or more offsets are null/missing in %s — re-run discovery", base)
 			}
 			if def.SSLToS3 != *ref.KloakConfig.SSLToS3 {
@@ -103,6 +112,24 @@ func TestBoringSSLOffsets_AgainstReferenceJSON(t *testing.T) {
 			if def.BIOToNum != *ref.KloakConfig.BIOToNum {
 				t.Errorf("BIOToNum mismatch: table=%d ref=%d", def.BIOToNum, *ref.KloakConfig.BIOToNum)
 			}
+			if def.S3ToClientRandom != *ref.KloakConfig.S3ToClientRandom {
+				t.Errorf("S3ToClientRandom mismatch: table=%d ref=%d", def.S3ToClientRandom, *ref.KloakConfig.S3ToClientRandom)
+			}
+			if def.SSLToMaxSendFragment != *ref.KloakConfig.SSLToMaxSendFragment {
+				t.Errorf("SSLToMaxSendFragment mismatch: table=%d ref=%d", def.SSLToMaxSendFragment, *ref.KloakConfig.SSLToMaxSendFragment)
+			}
+			if def.S3ToWriteSequence != *ref.KloakConfig.S3ToWriteSequence {
+				t.Errorf("S3ToWriteSequence mismatch: table=%d ref=%d", def.S3ToWriteSequence, *ref.KloakConfig.S3ToWriteSequence)
+			}
+			if def.S3ToUnreportedBytes != *ref.KloakConfig.S3ToUnreportedBytes {
+				t.Errorf("S3ToUnreportedBytes mismatch: table=%d ref=%d", def.S3ToUnreportedBytes, *ref.KloakConfig.S3ToUnreportedBytes)
+			}
+			if def.S3ToPendingWrite != *ref.KloakConfig.S3ToPendingWrite {
+				t.Errorf("S3ToPendingWrite mismatch: table=%d ref=%d", def.S3ToPendingWrite, *ref.KloakConfig.S3ToPendingWrite)
+			}
+			if def.AEADToFixedNonce != *ref.KloakConfig.AEADToFixedNonce {
+				t.Errorf("AEADToFixedNonce mismatch: table=%d ref=%d", def.AEADToFixedNonce, *ref.KloakConfig.AEADToFixedNonce)
+			}
 		})
 	}
 }
@@ -114,7 +141,10 @@ func TestBoringSSLOffsetTable_Sane(t *testing.T) {
 	if !ok {
 		t.Fatalf("boringsslOffsetTable missing \"default\" row")
 	}
-	if def.SSLToS3 == 0 || def.S3ToAEAD == 0 || def.S3ToVersion == 0 || def.AEADToAESKey == 0 || def.SSLToWBIO == 0 || def.BIOToNum == 0 {
+	if def.SSLToS3 == 0 || def.S3ToAEAD == 0 || def.S3ToVersion == 0 || def.AEADToAESKey == 0 || def.SSLToWBIO == 0 || def.BIOToNum == 0 ||
+		def.S3ToClientRandom == 0 || def.SSLToMaxSendFragment == 0 ||
+		def.S3ToWriteSequence == 0 || def.S3ToUnreportedBytes == 0 || def.S3ToPendingWrite == 0 ||
+		def.AEADToFixedNonce == 0 {
 		t.Errorf("default row has a zero offset: %+v", def)
 	}
 }
