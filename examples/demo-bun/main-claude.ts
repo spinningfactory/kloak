@@ -25,6 +25,13 @@ process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = "0";
 
 const PORT = 8443;
 
+// BODY_BYTES (test-only): POST a body of that many bytes with each request.
+// Bun's uSockets cuts a write into SSL_writes of 16 KiB (one TLS record each)
+// and sends several at once: a body over 32 KiB makes sends of several
+// same-length records (spinningfactory/kloak#383).
+const bodyBytes = parseInt(process.env["BODY_BYTES"] ?? "0", 10);
+const requestBody = bodyBytes > 0 ? "b".repeat(bodyBytes) : undefined;
+
 function loadSecret(envVar: string, fallback: string): string {
   const path = process.env[envVar];
   if (path) {
@@ -46,7 +53,8 @@ async function callEchoAPI(
   const url = `https://${host}:${PORT}/echo`;
   try {
     const resp = await fetch(url, {
-      method: "GET",
+      method: requestBody ? "POST" : "GET",
+      body: requestBody,
       headers: {
         // Primary secret — mimics Claude Code's API authentication.
         "Authorization": `Bearer ${apiKey}`,

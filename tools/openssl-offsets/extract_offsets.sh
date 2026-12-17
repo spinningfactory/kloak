@@ -77,6 +77,20 @@ ENC_CTX_TO_ALGCTX=$(get_offset "$EVP_OBJ" "evp_cipher_ctx_st" "algctx")
 # context the chain reaches, so a read-side context is never used for writes.
 ENC_CTX_TO_ENCRYPT=$(get_offset "$EVP_OBJ" "evp_cipher_ctx_st" "encrypt")
 
+# SSL_CONNECTION.s3.client_random: the connection's ClientHello random. The
+# data plane binds a memory-BIO write (Node, Python's SSLObject), whose BIO
+# holds no socket, to the socket whose first ClientHello carried that random.
+# s3 is an inline anonymous struct: pahole prints its members at their offsets
+# in SSL_CONNECTION.
+SSL_TO_CLIENT_RANDOM=$(get_offset "$SSL_OBJ" "$SSL_STRUCT" "client_random")
+
+# BIO.num_write: the bytes written to a BIO so far. Read from the SSL's wbio
+# when a write starts, it is the write's first record's offset in the TLS
+# byte stream (its ClientHello at 0), which anchors a memory-BIO write's
+# records on the wire.
+BIO_OBJ=$(find . -name '*bio_lib.o' | head -1)
+BIO_TO_NUM_WRITE=$(get_offset "$BIO_OBJ" "bio_st" "num_write")
+
 # GCM128_CONTEXT.H
 GCM128_H_OFFSET=$(get_offset "$MODES_OBJ" "gcm128_context" "H")
 
@@ -310,7 +324,9 @@ cat <<EOF
     "algctx_to_ks": ${ALGCTX_TO_KS:-null},
     "algctx_to_vaes_hkey1": ${ALGCTX_TO_VAES_HKEY1},
     "ssl_to_version": ${SSL_TO_VERSION:-null},
-    "ssl_to_wbio": ${SSL_TO_WBIO:-null}
+    "ssl_to_wbio": ${SSL_TO_WBIO:-null},
+    "ssl_to_client_random": ${SSL_TO_CLIENT_RANDOM:-null},
+    "bio_to_num_write": ${BIO_TO_NUM_WRITE:-null}
   },
   "sizes": {
     "SSL_CONNECTION": ${SIZEOF_SSL_CONNECTION:-null},
@@ -333,7 +349,9 @@ fi)
     "AlgctxToGCMKey": ${ALGCTX_TO_GCM_KEY:-null},
     "AlgctxToKeySched": ${ALGCTX_TO_KS:-null},
     "AlgctxToVAESHKey1": ${ALGCTX_TO_VAES_HKEY1},
-    "EncCtxToEncrypt": ${ENC_CTX_TO_ENCRYPT:-null}
+    "EncCtxToEncrypt": ${ENC_CTX_TO_ENCRYPT:-null},
+    "SSLToClientRandom": ${SSL_TO_CLIENT_RANDOM:-null},
+    "BIOToNumWrite": ${BIO_TO_NUM_WRITE:-null}
   }
 }
 EOF

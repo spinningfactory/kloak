@@ -29,6 +29,10 @@ type sniStateVal struct {
 	Status uint32
 	Len    uint32
 	SNI    [maxHostLen]byte
+	// The first ClientHello's sequence number and random (hello_seen).
+	HelloSeq     uint32
+	HelloSeen    uint32
+	ClientRandom [32]byte
 }
 
 // TestSNICaptureKernel attaches the SNI capture kprobe and the socket-state
@@ -59,7 +63,8 @@ func TestSNICaptureKernel(t *testing.T) {
 	// Uppercase + trailing dot: stored lowercased, without the dot.
 	conn := dialTLS(t, addr, "API.Example.com.")
 	if !waitSNIState(t, objs, func(v sniStateVal) bool {
-		return v.Status == sniStatusSeen && hostString(v.SNI) == "api.example.com" && v.Len == 15
+		return v.Status == sniStatusSeen && hostString(v.SNI) == "api.example.com" && v.Len == 15 &&
+			v.HelloSeen == 1 && v.ClientRandom != [32]byte{}
 	}) {
 		t.Fatalf("no SEEN api.example.com entry in sni_state: %v", dumpSNIState(t, objs))
 	}
