@@ -30,6 +30,27 @@ func loadTestObjects(t *testing.T) *tlsuprobeObjects {
 	return objs
 }
 
+// loadTestObjectsVars loads the objects with the given load-time variables
+// set (such as xor_cont_ttl_ns, lowered for a test that waits it out).
+func loadTestObjectsVars(t *testing.T, vars map[string]any) *tlsuprobeObjects {
+	t.Helper()
+	spec, err := loadTlsuprobe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, v := range vars {
+		if err := spec.Variables[name].Set(v); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	objs := &tlsuprobeObjects{}
+	if err := spec.LoadAndAssign(objs, nil); err != nil {
+		skipUnlessRejected(t, err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	return objs
+}
+
 // loadTestObjectsLedgerHash loads the objects with the tc ledgers in
 // ledger_conns, a hash map, instead of sk_storage (ledger_storage_hash):
 // for tests that run tc under BPF_PROG_RUN, whose sockets do not outlive a
