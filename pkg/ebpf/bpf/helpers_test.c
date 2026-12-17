@@ -1639,6 +1639,40 @@ static void test_sni_ech_wins(void) {
   assert(parse_sni(ch, len, host, &n) == SNI_STATUS_ECH);
 }
 
+static void test_client_hello_random(void) {
+  static __u8 buf[TLS_SNI_BUF_LEN];
+  __u8 r[TLS_RANDOM_LEN];
+  const unsigned char *chs[] = {ch_go, ch_node, ch_bun, ch_py};
+  const __u32 lens[] = {sizeof(ch_go), sizeof(ch_node), sizeof(ch_bun), sizeof(ch_py)};
+  for (int i = 0; i < 4; i++) {
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, chs[i], lens[i]);
+    memset(r, 0, sizeof(r));
+    assert(tls_client_hello_random(buf, lens[i], r) == 1);
+    assert(memcmp(r, chs[i] + 11, TLS_RANDOM_LEN) == 0);
+    // Cut before the random's last byte: not held.
+    assert(tls_client_hello_random(buf, 42, r) == 0);
+    assert(tls_client_hello_random(buf, 43, r) == 1);
+  }
+  // Not a ClientHello: a ServerHello (handshake type 2), application data.
+  memcpy(buf, ch_go, sizeof(ch_go));
+  buf[5] = 0x02;
+  assert(tls_client_hello_random(buf, sizeof(ch_go), r) == 0);
+  memcpy(buf, ch_go, sizeof(ch_go));
+  buf[0] = 0x17;
+  assert(tls_client_hello_random(buf, sizeof(ch_go), r) == 0);
+  // A record or handshake message too short for the random.
+  memcpy(buf, ch_go, sizeof(ch_go));
+  buf[3] = 0;
+  buf[4] = 37;
+  assert(tls_client_hello_random(buf, sizeof(ch_go), r) == 0);
+  memcpy(buf, ch_go, sizeof(ch_go));
+  buf[6] = 0;
+  buf[7] = 0;
+  buf[8] = 33;
+  assert(tls_client_hello_random(buf, sizeof(ch_go), r) == 0);
+}
+
 static void test_sni_rejects_bad_host_bytes(void) {
   unsigned char exts[256], ch[512];
   char host[MAX_HOST_LEN];
@@ -2378,6 +2412,7 @@ int main(void) {
   RUN_TEST(test_sni_synthetic);
   RUN_TEST(test_sni_ech_wins);
   RUN_TEST(test_sni_rejects_bad_host_bytes);
+  RUN_TEST(test_client_hello_random);
   RUN_TEST(test_sni_too_long);
   RUN_TEST(test_sni_duplicate_server_name);
   RUN_TEST(test_sni_lying_lengths);

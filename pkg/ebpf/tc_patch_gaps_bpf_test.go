@@ -397,9 +397,10 @@ func TestTCPatchGapRetransmit(t *testing.T) {
 // HTTP/2 streams) takes its place:
 //   - socket BIO: the first record leaves with its placeholder, the second
 //     is patched (anchored to its own sequence number);
-//   - memory BIO (Node.js, Bun): the entry is matched by the record's length
-//     alone, so the first record of that length gets the second write's
-//     patches, at the second write's offsets.
+//   - memory BIO (Node.js, Bun): the same, each write at its exact place in
+//     the stream (kloak#383). Before, the entry was matched by the record's
+//     length alone, so the first record of that length got the second
+//     write's patches, at the second write's offsets.
 func TestTCPatchGapSecondWrite(t *testing.T) {
 	for i, vers := range gapVersions {
 		c := gapConn(t, vers, 150+i)
@@ -410,7 +411,7 @@ func TestTCPatchGapSecondWrite(t *testing.T) {
 			today    []recState
 		}{
 			{"socket BIO", true, phaseNow, nil},
-			{"memory BIO", false, phase2, []recState{recWrong, recOriginal}},
+			{"memory BIO", false, phaseNow, nil},
 		} {
 			t.Run(fmt.Sprintf("%s/%s", tls.VersionName(vers), tc.name), func(t *testing.T) {
 				rng := rand.New(rand.NewPCG(6, 1))

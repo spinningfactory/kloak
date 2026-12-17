@@ -44,6 +44,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net/http"
@@ -69,6 +70,9 @@ type jwtLine struct {
 	Proto   string                  `json:"proto"`
 	Headers map[string]headerDigest `json:"headers"`
 	JWT     string                  `json:"jwt"` // "valid", or why not
+	// Body describes the request's body, when it has one (as it arrived:
+	// a write that carries headers and body is rewritten whole).
+	Body *headerDigest `json:"body,omitempty"`
 }
 
 // verifyRS256 checks that token is a JWT (header.claims.signature, base64url
@@ -110,6 +114,10 @@ func jwtCheck(key *rsa.PublicKey, r *http.Request) {
 			sum := sha256.Sum256([]byte(v))
 			line.Headers[name] = headerDigest{Len: len(v), SHA256: hex.EncodeToString(sum[:])}
 		}
+	}
+	if b, err := io.ReadAll(io.LimitReader(r.Body, 1<<20)); err == nil && len(b) > 0 {
+		sum := sha256.Sum256(b)
+		line.Body = &headerDigest{Len: len(b), SHA256: hex.EncodeToString(sum[:])}
 	}
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	switch {

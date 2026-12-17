@@ -9,6 +9,12 @@
     "S3ToVersion": 208,
     "AEADToAESKey": 288,
     "SSLToWBIO": 32,
-    "BIOToNum": 32
+    "BIOToNum": 32,
+    "S3ToClientRandom": 48,
+    "SSLToMaxSendFragment": 16,
+    "S3ToWriteSequence": 8,
+    "S3ToUnreportedBytes": 144,
+    "S3ToPendingWrite": 152,
+    "AEADToFixedNonce": 584
   }
 }
