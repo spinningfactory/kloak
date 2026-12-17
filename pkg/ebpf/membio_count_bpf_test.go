@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
-	"errors"
 	"io"
 	"net"
 	"os"
@@ -422,10 +421,10 @@ func TestMemoryBIOCountedAnchor(t *testing.T) {
 			lk.SrcPort = uint16(local.Port>>8) | uint16(local.Port&0xff)<<8
 			lk.DstPort = uint16(remote.Port>>8) | uint16(remote.Port&0xff)<<8
 			lk.CgroupId = f.cgroupID
-			var in tlsuprobeLedgerInbox
-			lerr := f.objs.LedgerInbox.Lookup(&lk, &in)
-			if lerr != nil && !errors.Is(lerr, ciliumebpf.ErrKeyNotExist) {
-				t.Fatal(lerr)
+			in, published := readPending(t, f.objs, lk)
+			var lerr error
+			if !published {
+				lerr = ciliumebpf.ErrKeyNotExist
 			}
 			if err := f.objs.MembioCounts.Lookup(&ck, &cnt); err != nil {
 				t.Fatal(err)

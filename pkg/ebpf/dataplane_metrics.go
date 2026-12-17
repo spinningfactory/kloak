@@ -209,6 +209,11 @@ var debugEvents = []dataplaneEvent{
 	// An OpenSSL GCM context passed the self-pointer gate at a distro
 	// build's key schedule offset (Ubuntu 24.04's 3.0.13): its H is used.
 	{"ossl_gcm_gate_alt", eventInfo},
+	// The node's pool of published writes was full (--ledger-pending-writes):
+	// the write, and the rest of a placeholder it cut in the connection's
+	// next writes, go out as written.
+	{"ledger_pending_full", eventUnrewritten},
+	{"ledger_pending_cont", eventUnrewritten},
 	// A placeholder cut by HTTP framing (HTTP/2 frame headers, chunk-size
 	// lines) referenced around it: rewritten.
 	{"xor_framed_h2", eventInfo},
@@ -234,8 +239,8 @@ var debugEvents = []dataplaneEvent{
 var ledgerEvents = []dataplaneEvent{
 	{"ledger_enter", eventInfo},
 	{"ledger_adopted", eventInfo},
-	// A published write tc could not adopt: overwritten before tc saw it,
-	// too old, or malformed. It goes out as written.
+	// A published write tc could not adopt: gone from the pool before tc
+	// read it (swept), too old, or malformed. It goes out as written.
 	{"ledger_slot_lost", eventUnrewritten},
 	{"ledger_slot_torn", eventInfo},
 	{"ledger_slot_expired", eventUnrewritten},
@@ -293,6 +298,10 @@ var ledgerEvents = []dataplaneEvent{
 	// The GHASH stage refused a record whose write's H is zero (the producer
 	// paths refuse one first): its placeholders go out as written.
 	{"ledger_refused_key", eventUnrewritten},
+	// A segment past the writes tc adopted while the next one the inbox
+	// counts cannot be read from the pool yet: held back (LEDGER_MISS_NS).
+	{"ledger_pending_wait_drop", eventDropped},
+	{"ledger_renewed", eventInfo},
 	// A record with more pieces of its write's references than the GHASH
 	// stage takes: the uprobe keeps writes from that, so never expected.
 	{"ledger_refused_spans", eventUnrewritten},

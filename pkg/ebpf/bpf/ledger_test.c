@@ -2282,6 +2282,76 @@ static void test_xor_ref_pieces(void) {
   assert(!xor_ref_valid(&r, 0xffffffffu));
 }
 
+// xor_ref_reaches_end: a reference ending at the write's end, or framing
+// (slack) before it, reaches it; one ending earlier, past the write, or not
+// well formed does not.
+static void test_xor_ref_reaches_end(void) {
+  struct xor_ref r = mkref("kl::AAAA", 1, 10, 0, 90);
+  assert(xor_ref_reaches_end(&r, 100, 0));
+  assert(xor_ref_reaches_end(&r, 164, 64) && !xor_ref_reaches_end(&r, 165, 64));
+  assert(!xor_ref_reaches_end(&r, 99, 64)); // past the write
+  // Strided: 20 bytes, then 50-byte pieces behind 9-byte gaps.
+  r.first = 20;
+  r.len = 120;
+  r.period = 50;
+  r.gap = 9;
+  assert(xor_ref_extent(&r) == 138);
+  assert(xor_ref_reaches_end(&r, 148, 0) && !xor_ref_reaches_end(&r, 149, 0));
+  assert(xor_ref_reaches_end(&r, 157, 9));
+  r.period = 0; // not well formed
+  assert(!xor_ref_reaches_end(&r, 148, 64));
+}
+
+// A pool slot's checksum is keyed by its place: the same slot under another
+// connection, epoch or seq (an element recycled for another connection's
+// write and copied whole) does not pass, and the slot checksum is the
+// keyed one's tail (ledger_fnv chains).
+static void test_pending_csum_keyed(void) {
+  struct ledger_slot sl;
+  struct ledger_pending_key k, o;
+  for (int t = 0; t < 2000; t++) {
+    rnd_bytes((__u8 *)&sl, sizeof(sl));
+    rnd_bytes((__u8 *)&k, sizeof(k));
+    __u64 c = ledger_pending_csum(&sl, &k);
+    assert(c == ledger_fnv(ledger_fnv(LEDGER_FNV_OFFSET, &k, 6), &sl, LEDGER_SLOT_WORDS));
+    assert(ledger_slot_csum(&sl) == ledger_fnv(LEDGER_FNV_OFFSET, &sl, LEDGER_SLOT_WORDS));
+    // Any one bit of the key changed: another place.
+    o = k;
+    __u32 bit = rnd32() % (8 * sizeof(o));
+    ((__u8 *)&o)[bit / 8] ^= 1u << (bit % 8);
+    assert(ledger_pending_csum(&sl, &o) != c);
+    // The csum field is not covered.
+    struct ledger_slot m = sl;
+    m.csum ^= 0x5a5a;
+    assert(ledger_pending_csum(&m, &k) == c);
+  }
+}
+
+// An inbox copied while its element was recycled: every cut of two inboxes
+// that is neither of them is refused.
+static void test_inbox_csum_torn(void) {
+  struct ledger_inbox a, b, m;
+  for (int t = 0; t < 200; t++) {
+    rnd_bytes((__u8 *)&a, sizeof(a));
+    rnd_bytes((__u8 *)&b, sizeof(b));
+    if (t % 2)
+      memcpy(&b, &a, sizeof(a)), b.next_seq ^= 1ull << (t % 64);
+    a.csum = ledger_inbox_csum(&a);
+    b.csum = ledger_inbox_csum(&b);
+    assert(a.csum != b.csum);
+    for (__u32 c = 1; c < sizeof(a); c++) {
+      memcpy(&m, &a, c);
+      memcpy((__u8 *)&m + c, (__u8 *)&b + c, sizeof(m) - c);
+      if (memcmp(&m, &a, sizeof(m)) && memcmp(&m, &b, sizeof(m)))
+        assert(ledger_inbox_csum(&m) != m.csum);
+      memcpy(&m, &b, c);
+      memcpy((__u8 *)&m + c, (__u8 *)&a + c, sizeof(m) - c);
+      if (memcmp(&m, &a, sizeof(m)) && memcmp(&m, &b, sizeof(m)))
+        assert(ledger_inbox_csum(&m) != m.csum);
+    }
+  }
+}
+
 int main(void) {
   printf("ledger_test:\n");
   RUN_TEST(test_seq_before);
@@ -2318,6 +2388,9 @@ int main(void) {
   RUN_TEST(test_model_full_records_64k);
   RUN_TEST(test_model_lost_track);
   RUN_TEST(test_slot_csum_torn);
+  RUN_TEST(test_xor_ref_reaches_end);
+  RUN_TEST(test_pending_csum_keyed);
+  RUN_TEST(test_inbox_csum_torn);
   printf("%d/%d tests passed\n", tests_passed, tests_run);
   return tests_passed == tests_run ? 0 : 1;
 }

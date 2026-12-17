@@ -926,9 +926,13 @@ HELPER_INLINE int tls_appdata_reclen_match(__u32 rec_len, __u32 pt_len,
 //     sends the record after the SSL_write, typically within 10 ms).
 //   XOR_CONT_TTL_NS: the continuation of a placeholder cut at the end of a
 //     write (xor_continuation): the app writes the rest next, as a buffered
-//     writer flushes (Go's bufio, 4 KiB at a time), not seconds later.
+//     writer flushes (Go's bufio, 4 KiB at a time), but that write can
+//     block on a full socket for seconds (a slow or lossy path, a peer that
+//     reads slowly). Not part of the secret store's grace budget: the
+//     continuation re-checks that its generation is current, and verifies
+//     every byte against the shadow. Load-time xor_cont_ttl_ns (tests).
 #define XOR_PENDING_TTL_NS 2000000000ULL
-#define XOR_CONT_TTL_NS 2000000000ULL
+#define XOR_CONT_TTL_NS 30000000000ULL
 
 // tc_entry_expired reports whether an entry created at created_at
 // (bpf_ktime_get_ns) is older than ttl at now.

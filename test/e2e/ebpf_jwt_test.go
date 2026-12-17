@@ -156,11 +156,7 @@ type jwtClient struct {
 	// in a header, which must arrive whole: past a chunk or frame, the
 	// placeholder is cut by chunk-size lines or frame headers.
 	bodySecret bool
-	// maxLen, with maxLenWhy: the longest token this client's writes are
-	// rewritten whole for (0: any).
-	maxLen    int
-	maxLenWhy string
-	keepAlive bool
+	keepAlive  bool
 	// concurrent: the demo sends this many requests at once, each on its
 	// own connection (CONCURRENCY): each write's references must be
 	// published on its own connection (kloak#383). Done after 3 rounds'
@@ -178,36 +174,18 @@ type jwtClient struct {
 	skip      string
 }
 
-// Go's HTTP/1.1 client writes a header line 4 KiB at a time: a long token
-// is hundreds of TLS writes, queued in the socket faster than they leave.
-const queuedWritesGoHTTP1 = "TODO(kloak#383): a connection's write published while LEDGER_INBOX_SLOTS (4) earlier ones " +
-	"still wait for tc loses its references (ledger_slot_lost): Go's HTTP/1.1 client writes a token past ~64 KiB as more " +
-	"4 KiB writes than a new or busy connection sends at once, and the token goes out part rewritten"
-
-// queuedWritesFramed: the same limit, met by clients whose framing cuts a
-// long token into many writes: Go's HTTP/2 client writes each 16 KiB
-// HEADERS / CONTINUATION or DATA frame on its own, Python requests each
-// chunk's size line, data and CRLF.
-const queuedWritesFramed = "TODO(kloak#383): a connection's write published while LEDGER_INBOX_SLOTS (4) earlier ones " +
-	"still wait for tc loses its references (ledger_slot_lost): this client writes a token past ~64 KiB as more " +
-	"frame or chunk writes than a new or busy connection sends at once, and the token goes out part rewritten"
-
 var jwtClients = []jwtClient{
 	{name: "go-http1-fresh", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
-		env: [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}}, blockedHeader: "X-Secret-Blocked",
-		maxLen: 64 << 10, maxLenWhy: queuedWritesGoHTTP1},
+		env: [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}}, blockedHeader: "X-Secret-Blocked"},
 	{name: "go-http1-keepalive", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
-		env: [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}, {"KEEP_ALIVE", "true"}}, blockedHeader: "X-Secret-Blocked", keepAlive: true,
-		maxLen: 64 << 10, maxLenWhy: queuedWritesGoHTTP1},
+		env: [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}, {"KEEP_ALIVE", "true"}}, blockedHeader: "X-Secret-Blocked", keepAlive: true},
 	{name: "go-http2-fresh", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
-		env: [][2]string{{"AUTH_HEADER_ONLY", "true"}}, blockedHeader: "X-Secret-Blocked",
-		maxLen: 64 << 10, maxLenWhy: queuedWritesFramed},
+		env: [][2]string{{"AUTH_HEADER_ONLY", "true"}}, blockedHeader: "X-Secret-Blocked"},
 	{name: "go-http2-keepalive", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
-		env: [][2]string{{"AUTH_HEADER_ONLY", "true"}, {"KEEP_ALIVE", "true"}}, blockedHeader: "X-Secret-Blocked", keepAlive: true,
-		maxLen: 64 << 10, maxLenWhy: queuedWritesFramed},
+		env: [][2]string{{"AUTH_HEADER_ONLY", "true"}, {"KEEP_ALIVE", "true"}}, blockedHeader: "X-Secret-Blocked", keepAlive: true},
 	{name: "go-http1-concurrent", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
 		env:           [][2]string{{"HTTP_VERSION", "1.1"}, {"AUTH_HEADER_ONLY", "true"}, {"CONCURRENCY", "8"}},
-		blockedHeader: "X-Secret-Blocked", concurrent: 8, maxLen: 64 << 10, maxLenWhy: queuedWritesGoHTTP1},
+		blockedHeader: "X-Secret-Blocked", concurrent: 8},
 	{name: "python-openssl", manifest: "demo-python/deployment.yaml", deployment: "demo-python",
 		blockedHeader: "X-Secret-Blocked"},
 	{name: "node-memory-bio", manifest: "demo-js/deployment.yaml", deployment: "demo-js",
@@ -239,10 +217,10 @@ var jwtClients = []jwtClient{
 // http echo verifies each token's signature with the test's public key and
 // logs its length and SHA-256 (VERIFY_JWT_KEY): the real token arrived whole
 // and byte-exact, whatever number of TLS records its write took. A copy
-// restricted to another host must arrive as its shadow, and so must a token
-// cut by an HTTP/2 frame header (framed), counted by the data plane as
-// unrewritten. Gated like the length cases
-// (E2E_MAX_SECRET_LEN): past 64 KiB only in the nightly 1 MiB job.
+// restricted to another host must arrive as its shadow. A token past one
+// HTTP/2 frame is cut by CONTINUATION frame headers, and is rewritten around
+// them. Gated like the length cases (E2E_MAX_SECRET_LEN): past 64 KiB only in
+// the nightly 1 MiB job.
 func TestEBPFJWTBearer(t *testing.T) {
 	skipLongerThanSupported(t, e2eJWTSizes[0])
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -270,9 +248,6 @@ func TestEBPFJWTBearer(t *testing.T) {
 					if c.skip != "" {
 						t.Skip(c.skip)
 					}
-					if c.maxLen > 0 && len(allowed) > c.maxLen {
-						t.Skipf("a %d-byte token, past %d: %s", len(allowed), c.maxLen, c.maxLenWhy)
-					}
 					// Whatever number of TLS records its write takes, and
 					// over HTTP/2 whatever number of frames its header block.
 					runJWTClient(t, c, echoFQDN, echoPod, allowed, blocked, jwtRewritten, &key.PublicKey)
@@ -293,16 +268,13 @@ var e2eJWTBodySizes = []int{64<<10 - 16, 1<<20 - 16}
 // line, data and CRLF its own write).
 var jwtBodyClients = []jwtClient{
 	{name: "go-http1-chunked", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
-		env: [][2]string{{"HTTP_VERSION", "1.1"}, {"BODY_SECRET", "true"}}, blockedHeader: "X-Secret-Blocked", bodySecret: true,
-		maxLen: 64 << 10, maxLenWhy: queuedWritesGoHTTP1},
+		env: [][2]string{{"HTTP_VERSION", "1.1"}, {"BODY_SECRET", "true"}}, blockedHeader: "X-Secret-Blocked", bodySecret: true},
 	{name: "go-http2-data", manifest: "demo-go/deployment.yaml", deployment: "demo-go",
-		env: [][2]string{{"BODY_SECRET", "true"}}, blockedHeader: "X-Secret-Blocked", bodySecret: true,
-		maxLen: 64 << 10, maxLenWhy: queuedWritesFramed},
+		env: [][2]string{{"BODY_SECRET", "true"}}, blockedHeader: "X-Secret-Blocked", bodySecret: true},
 	{name: "node-chunked", manifest: "demo-js/deployment.yaml", deployment: "demo-js",
 		env: [][2]string{{"BODY_SECRET", "true"}}, blockedHeader: "X-Secret-Blocked", bodySecret: true},
 	{name: "python-chunked", manifest: "demo-python/deployment.yaml", deployment: "demo-python",
-		env: [][2]string{{"BODY_SECRET", "true"}}, blockedHeader: "X-Secret-Blocked", bodySecret: true,
-		maxLen: 64 << 10, maxLenWhy: queuedWritesFramed},
+		env: [][2]string{{"BODY_SECRET", "true"}}, blockedHeader: "X-Secret-Blocked", bodySecret: true},
 }
 
 // TestEBPFJWTBody sends a JWT as a streamed request body (spinningfactory/
@@ -331,9 +303,6 @@ func TestEBPFJWTBody(t *testing.T) {
 			skipLongerThanSupported(t, len(allowed))
 			for _, c := range jwtBodyClients {
 				t.Run(c.name, func(t *testing.T) {
-					if c.maxLen > 0 && len(allowed) > c.maxLen {
-						t.Skipf("a %d-byte token, past %d: %s", len(allowed), c.maxLen, c.maxLenWhy)
-					}
 					runJWTClient(t, c, echoFQDN, echoPod, allowed, blocked, jwtRewritten, &key.PublicKey)
 				})
 			}

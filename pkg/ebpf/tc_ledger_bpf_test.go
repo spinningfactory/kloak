@@ -331,25 +331,6 @@ func (f *ledgerFixture) key(sport, dport uint16) tlsuprobeLedgerKey {
 	return tlsuprobeLedgerKey{DstIp: f.dst.As16(), SrcPort: netPort(sport), DstPort: netPort(dport), CgroupId: f.cgroupID}
 }
 
-// slotCsum is ledger_slot_csum: FNV-1a over the slot's 8-byte words but its
-// last (csum).
-func slotCsum(t *testing.T, sl *tlsuprobeLedgerSlot) uint64 {
-	t.Helper()
-	var buf bytes.Buffer
-	if err := binary.Write(&buf, binary.NativeEndian, sl); err != nil {
-		t.Fatal(err)
-	}
-	b := buf.Bytes()
-	if len(b) != 208 {
-		t.Fatalf("ledger_slot is %d bytes, want 208", len(b))
-	}
-	h := uint64(0xcbf29ce484222325)
-	for i := 0; i+8 < len(b); i += 8 {
-		h = (h ^ binary.NativeEndian.Uint64(b[i:])) * 0x100000001b3
-	}
-	return h
-}
-
 // conn is one connection of the fixture (its own source port), carrying s.
 type conn struct {
 	f            *ledgerFixture
@@ -389,23 +370,16 @@ func (c *conn) close() {
 			_ = c.f.objs.LedgerRecs.Delete(&tlsuprobeLedgerRecKey{Id: lc.Id, Ord: ord})
 		}
 	}
-	_ = c.f.objs.LedgerInbox.Delete(&c.key)
+	deletePending(c.f.objs, c.key)
 	_ = c.f.objs.LedgerConns.Delete(&c.key)
 }
 
-// publish is the tcp_sendmsg kprobe's part: the write's slot in the inbox.
+// publish is the tcp_sendmsg kprobe's part: the write's slot in the pool,
+// counted by the inbox.
 func (c *conn) publish(t *testing.T, mutate func(*tlsuprobeLedgerSlot)) {
 	t.Helper()
 	s := c.s
-	var in tlsuprobeLedgerInbox
-	err := c.f.objs.LedgerInbox.Lookup(&c.key, &in)
-	if errors.Is(err, ciliumebpf.ErrKeyNotExist) {
-		in = tlsuprobeLedgerInbox{Epoch: 0x383, NextSeq: 1, Cookie: c.inboxCookie} // 0: not checked (test runs get new sockets)
-	} else if err != nil {
-		t.Fatal(err)
-	}
-	seq := in.NextSeq
-	sl := tlsuprobeLedgerSlot{Seq: seq, CreatedAt: monotonicNow(t), H: s.h,
+	sl := tlsuprobeLedgerSlot{CreatedAt: monotonicNow(t), H: s.h,
 		WriteSeq: s.base + uint32(s.writeOff), WriteLen: uint32(s.writeLen),
 		Version: s.version(), NonceLen: uint8(s.nonceLen()), N_refs: uint16(len(s.refs))}
 	for i, rf := range s.refs {
@@ -418,12 +392,7 @@ func (c *conn) publish(t *testing.T, mutate func(*tlsuprobeLedgerSlot)) {
 	if mutate != nil {
 		mutate(&sl)
 	}
-	sl.Csum = slotCsum(t, &sl)
-	in.Slot[seq%4] = sl
-	in.NextSeq = seq + 1
-	if err := c.f.objs.LedgerInbox.Update(&c.key, &in, ciliumebpf.UpdateAny); err != nil {
-		t.Fatal(err)
-	}
+	publishPending(t, c.f.objs, c.key, c.inboxCookie, sl)
 }
 
 // send runs stream bytes [off, off + n) through tc_egress_patch. A segment
@@ -1024,12 +993,11 @@ func TestTCLedgerRefusals(t *testing.T) {
 			if c.name == "bad checksum" {
 				// Corrupt after the checksum: publish computes it last.
 				cn.publish(t, nil)
-				var in tlsuprobeLedgerInbox
-				if err := f.objs.LedgerInbox.Lookup(&cn.key, &in); err != nil {
-					t.Fatal(err)
-				}
-				in.Slot[1].WriteLen ^= 1 << 20
-				if err := f.objs.LedgerInbox.Update(&cn.key, &in, ciliumebpf.UpdateAny); err != nil {
+				in, _ := readPending(t, f.objs, cn.key)
+				pk := tlsuprobeLedgerPendingKey{Conn: cn.key, Epoch: in.Epoch, Seq: 1}
+				sl := in.Slot[1]
+				sl.WriteLen ^= 1 << 20
+				if err := f.objs.LedgerPending.Update(&pk, &sl, ciliumebpf.UpdateExist); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -1039,8 +1007,21 @@ func TestTCLedgerRefusals(t *testing.T) {
 			if c.counter != "" {
 				before = ledgerCounter(t, f.objs, c.counter)
 			}
+			held := false
 			for off := 0; off < len(s.stream); off += 1448 {
-				cn.send(t, off, min(1448, len(s.stream)-off))
+				if _, ok := cn.send(t, off, min(1448, len(s.stream)-off)); !ok {
+					held = true
+				}
+			}
+			if held {
+				// A slot tc cannot read (bad checksum) holds the segments
+				// back for LEDGER_MISS_NS: TCP sends them again after it.
+				time.Sleep(15 * time.Millisecond)
+				for off := 0; off < len(s.stream); off += 1448 {
+					if _, ok := cn.send(t, off, min(1448, len(s.stream)-off)); !ok {
+						t.Fatalf("segment at %d still held back past LEDGER_MISS_NS", off)
+					}
+				}
 			}
 			want := s.stream
 			if c.patched {
