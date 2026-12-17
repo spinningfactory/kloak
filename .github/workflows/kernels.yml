@@ -172,11 +172,36 @@ jobs:
           vimto -kernel "$KERNEL_IMAGE" -- go test -count=1 -v -timeout 20m \
             -run 'TestLoadObjects$|TestVerifierBudget' ./pkg/ebpf/ | tee test-debug.log
 
+      - name: Load the release image's build (clang 19)
+        # The runner's clang (21 on x86, 18 on arm64) isn't the one that
+        # builds the release and e2e images: the Dockerfile's builder stage
+        # (golang:1.27, Debian) has clang 19 and libbpf 1.5, and a program
+        # can verify with one compiler and not another (kloak#413). Build
+        # the objects in that image, normal and debug, and load them.
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          image=$(sed -n 's/^FROM --platform=[^ ]* \(golang:[^ ]*\) AS builder$/\1/p' Dockerfile)
+          test -n "$image"
+          gen() {
+            docker run --rm -v "$PWD:/src" -w /src -e KLOAK_TARGET_ARCH -e BPF_DEBUG="$1" \
+              -e GOFLAGS=-buildvcs=false "$image" bash -c '
+                apt-get update -qq && apt-get install -y -qq --no-install-recommends clang llvm libbpf-dev >/dev/null
+                clang --version | head -1
+                go generate ./pkg/ebpf/'
+            sudo chown -R "$(id -u):$(id -g)" pkg/ebpf
+          }
+          for debug in 0 1; do
+            gen "$debug"
+            vimto -kernel "$KERNEL_IMAGE" -- go test -count=1 -v -timeout 20m \
+              -run 'TestLoadObjects$|TestVerifierBudget' ./pkg/ebpf/ | tee "test-clang19-debug$debug.log"
+          done
+
       - name: Collect the logs for the report
         if: ${{ !cancelled() }}
         run: |
           mkdir report
-          cp test.log test-debug.log report/ 2>/dev/null || true
+          cp test.log test-debug.log test-clang19-*.log report/ 2>/dev/null || true
           jq -n --arg version '${{ matrix.kernel.version }}' --arg channel '${{ matrix.kernel.channel }}' \
             --arg arch '${{ matrix.arch }}' --arg status '${{ job.status }}' \
             '{$version, $channel, $arch, $status}' > report/meta.json

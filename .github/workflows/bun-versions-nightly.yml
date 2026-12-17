@@ -56,10 +56,15 @@ jobs:
 
       - name: Resolve recent stable Bun versions
         id: resolve
+        env:
+          # Unauthenticated, the API allows 60 requests an hour per runner IP,
+          # shared with other jobs: it intermittently answered 403.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          curl -fsS \
+          curl -fsS --retry 3 --retry-all-errors \
             -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
             "https://api.github.com/repos/oven-sh/bun/releases?per_page=50" \
             | jq -r '.[] | select(.prerelease==false and .draft==false) | .tag_name' \
             | grep '^bun-v[0-9]' \
@@ -292,10 +297,15 @@ jobs:
 
       - name: Find new Bun versions
         id: find
+        env:
+          # Unauthenticated, the API allows 60 requests an hour per runner IP,
+          # shared with other jobs: it intermittently answered 403.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          curl -fsS \
+          curl -fsS --retry 3 --retry-all-errors \
             -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
             "https://api.github.com/repos/oven-sh/bun/releases?per_page=50" \
             | jq -r '.[] | select(.prerelease==false and .draft==false) | .tag_name' \
             | grep '^bun-v[0-9]' \

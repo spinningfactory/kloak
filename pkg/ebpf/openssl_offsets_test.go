@@ -261,14 +261,18 @@ func TestOpenSSLOffsets_Discovered(t *testing.T) {
 		}
 		t.Run(fmt.Sprintf("%s-%s", version, arch), func(t *testing.T) {
 			ref := readOpenSSLReferenceJSON(t, p)
-			entry, row, ok := lookupOpenSSLOffsets(version)
+			_, row, ok := lookupOpenSSLOffsets(version)
 			if !ok {
 				t.Fatalf("OpenSSL %s is not supported: no release of its minor in opensslOffsetTable", version)
 			}
 			if row != version {
 				t.Logf("OpenSSL %s has no row of its own: kloak uses %s's", version, row)
 			}
-			checkOpenSSLRow(t, entry, ref, base, version)
+			// The discovery builds upstream OpenSSL: compare the upstream
+			// row, not lookupOpenSSLOffsets' result, which merges in the
+			// minor's distro layout (opensslDistroLayouts: e.g. Ubuntu's
+			// 3.0.13 adds AlgctxToVAESHKey1 584, which upstream 3.0 lacks).
+			checkOpenSSLRow(t, opensslOffsetTable[row], ref, base, version)
 			if t.Failed() && row != version {
 				t.Errorf("OpenSSL %s's layout differs from the row kloak uses for it (%s): add its "+
 					"results and row (the nightly's watcher opens that PR; by hand: "+

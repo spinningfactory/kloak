@@ -253,8 +253,23 @@ func TestUprobeChainPerThread(t *testing.T) {
 			if ok {
 				good[i]++
 			} else {
-				if bad[i] == 0 {
-					t.Logf("writer %d's entry: refs %d, plaintext %d, first ref %+v", i, v.RefCount, v.PlaintextLen, v.Refs[0])
+				if bad[i] < 3 {
+					t.Logf("writer %d's entry: refs %d, plaintext %d (writer %d's write is %d bytes)", i, v.RefCount, v.PlaintextLen, i, len(w.payload))
+					for j := uint32(0); j < v.RefCount && int(j) < len(v.Refs); j++ {
+						r := v.Refs[j]
+						var k [8]byte
+						for n, c := range r.Key.Prefix {
+							k[n] = byte(c)
+						}
+						got := refOf(string(k[:]), r)
+						whose := "neither writer's"
+						for n := range wantRefs {
+							if got == wantRefs[n] {
+								whose = fmt.Sprintf("writer %d's", n)
+							}
+						}
+						t.Logf("  ref %d: %+v (%s)", j, got, whose)
+					}
 				}
 				bad[i]++
 			}
