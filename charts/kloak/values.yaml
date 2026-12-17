@@ -121,6 +121,17 @@ controller:
     # Changing it loads the node's data plane again when the controller
     # restarts, instead of adopting the one it left (see persist).
     ledgerBytes: 16Mi
+    # TLS writes carrying a secret the node keeps for its tc ledger between
+    # the moment the application writes them and the moment their first
+    # packet leaves (1024 to 1048576). A connection holds as many as its
+    # socket holds back: hundreds for a long header written in small writes
+    # (Go's HTTP/1.1 client writes 4 KiB at a time) on a new or busy
+    # connection. A write that finds them full is not patched, nor the rest
+    # of a placeholder it cut (they go out unchanged, counted in the
+    # ledger_pending_full event). About 256 bytes each, reserved up front and
+    # charged to the controller: 4 MiB at the default. Changing it loads the
+    # node's data plane again when the controller restarts.
+    ledgerPendingWrites: 16384
   # Prometheus metrics on each controller pod, at /metrics on the "metrics"
   # port: the node's data-plane events (kloak_dataplane_events_total, with
   # the classes to alert on) and its secret store (README: Metrics). 0

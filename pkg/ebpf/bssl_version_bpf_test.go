@@ -5,7 +5,6 @@ package ebpf
 import (
 	"crypto/aes"
 	"encoding/binary"
-	"errors"
 	"io"
 	"net"
 	"os"
@@ -13,7 +12,6 @@ import (
 	"testing"
 	"unsafe"
 
-	ciliumebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"golang.org/x/sys/unix"
 )
@@ -254,11 +252,9 @@ func TestKprobePublishesBoringSSLVersion(t *testing.T) {
 					debugCounter(t, f.objs, "kprobe_send_too_small")-before["kprobe_send_too_small"])
 			}
 
-			var in tlsuprobeLedgerInbox
-			if err := f.objs.LedgerInbox.Lookup(&lk, &in); errors.Is(err, ciliumebpf.ErrKeyNotExist) {
+			in, ok := readPending(t, f.objs, lk)
+			if !ok {
 				t.Fatal("no ledger_inbox entry")
-			} else if err != nil {
-				t.Fatal(err)
 			}
 			if in.Cookie != cookie || in.NextSeq != 2 {
 				t.Errorf("entry: cookie %d next_seq %d, want %d, 2", in.Cookie, in.NextSeq, cookie)
@@ -276,8 +272,8 @@ func TestKprobePublishesBoringSSLVersion(t *testing.T) {
 			if s.WriteLen != uint32(len(payload)) {
 				t.Errorf("write_len %d, want %d", s.WriteLen, len(payload))
 			}
-			if got := slotCsum(t, &in.Slot[1]); s.Csum != got {
-				t.Errorf("csum %#x, want %#x", s.Csum, got)
+			if !in.slotCsumOK(t, lk, 1) {
+				t.Errorf("csum %#x is not its keyed checksum", s.Csum)
 			}
 		})
 	}

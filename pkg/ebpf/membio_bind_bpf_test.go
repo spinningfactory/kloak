@@ -266,10 +266,10 @@ func TestMemoryBIOBinding(t *testing.T) {
 			}
 		}
 	}
-	var in tlsuprobeLedgerInbox
-	if err := f.objs.LedgerInbox.Lookup(&keys[0], &in); err != nil {
+	in, ok := readPending(t, f.objs, keys[0])
+	if !ok {
 		dump()
-		t.Fatalf("connection A: no ledger_inbox entry: %v", err)
+		t.Fatal("connection A: no ledger_inbox entry")
 	}
 	if got := int(in.NextSeq) - 1; got != rounds {
 		dump()
@@ -285,7 +285,7 @@ func TestMemoryBIOBinding(t *testing.T) {
 			helloSeqs = append(helloSeqs, sv.HelloSeq)
 		}
 	}
-	first := in.Slot[1%len(in.Slot)]
+	first := in.Slot[1]
 	found := false
 	for _, h := range helloSeqs {
 		if first.WriteSeq == h+offs[0] {
@@ -298,11 +298,11 @@ func TestMemoryBIOBinding(t *testing.T) {
 	}
 	for r := 0; r < rounds; r++ {
 		s := uint64(r + 1)
-		sl := &in.Slot[s%uint64(len(in.Slot))]
+		sl := &in.Slot[s]
 		if sl.Seq != s {
 			t.Fatalf("slot of publish %d holds %d", s, sl.Seq)
 		}
-		refs := slotRefs(&in, int(s%uint64(len(in.Slot))))
+		refs := slotRefs(&in, int(s))
 		if sl.Flags != ledgerSlotMembio|ledgerSlotAnchored || int(sl.WriteLen) != len(pa) ||
 			len(refs) != 1 || refs[0] != want {
 			t.Errorf("publish %d: flags %#x, %d bytes, refs %v; want anchored, %d bytes, %v",
@@ -312,7 +312,7 @@ func TestMemoryBIOBinding(t *testing.T) {
 			t.Errorf("publish %d anchored %d bytes after the first, want %d", s, got, want)
 		}
 	}
-	if err := f.objs.LedgerInbox.Lookup(&keys[1], &in); err == nil {
+	if err := f.objs.LedgerInbox.Lookup(&keys[1], &in.tlsuprobeLedgerInbox); err == nil {
 		t.Errorf("connection B published %d writes, want none", in.NextSeq-1)
 	} else if !errors.Is(err, ciliumebpf.ErrKeyNotExist) {
 		t.Fatal(err)
