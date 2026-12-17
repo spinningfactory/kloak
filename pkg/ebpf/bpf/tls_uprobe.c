@@ -3306,8 +3306,10 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
       // Full (-E2BIG: the node's --ledger-pending-writes), or the seq taken
       // (-EEXIST: two writers on one connection at once, which a TLS
       // library does not do). Not published; a placeholder the write cuts
-      // is not published past it either.
-      dbg_inc(err == -E2BIG ? DBG_LEDGER_PENDING_FULL : DBG_LEDGER_PUBLISH_FAIL);
+      // is not published past it either. The errno is compared as 32 bits:
+      // before Linux 6.4 a map's update op returns int, and a 64-bit JIT
+      // calls it directly, so R0 holds -E2BIG zero-extended (0xfffffff9).
+      dbg_inc((int)err == -E2BIG ? DBG_LEDGER_PENDING_FULL : DBG_LEDGER_PUBLISH_FAIL);
       ledger_poison_set(in, st);
       st->ref_count = 0;
     } else {
