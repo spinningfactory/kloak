@@ -18,7 +18,9 @@
     "algctx_to_ks": 704,
     "algctx_to_vaes_hkey1": 0,
     "ssl_to_version": 0,
-    "ssl_to_wbio": 24
+    "ssl_to_wbio": 24,
+    "ssl_to_client_random": 352,
+    "bio_to_num_write": 104
   },
   "sizes": {
     "SSL_CONNECTION": null,
@@ -36,6 +38,8 @@
     "AlgctxToGCMKey": 632,
     "AlgctxToKeySched": 704,
     "AlgctxToVAESHKey1": 0,
-    "EncCtxToEncrypt": 16
+    "EncCtxToEncrypt": 16,
+    "SSLToClientRandom": 352,
+    "BIOToNumWrite": 104
   }
 }

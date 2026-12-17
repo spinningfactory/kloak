@@ -378,7 +378,7 @@ func (c *conn) publish(t *testing.T, mutate func(*tlsuprobeLedgerSlot)) {
 	seq := in.NextSeq
 	sl := tlsuprobeLedgerSlot{Seq: seq, CreatedAt: monotonicNow(t), H: s.h,
 		WriteSeq: s.base + uint32(s.writeOff), WriteLen: uint32(s.writeLen),
-		Version: s.version(), NonceLen: uint8(s.nonceLen()), N_refs: uint32(len(s.refs))}
+		Version: s.version(), NonceLen: uint8(s.nonceLen()), N_refs: uint16(len(s.refs))}
 	for i, rf := range s.refs {
 		sl.Refs[i] = tlsuprobeXorRef{Key: rf.e.key, Gen: rf.e.gen, WriteOff: uint32(rf.off),
 			DeltaOff: uint32(rf.deltaOff), Len: uint32(rf.n)}
@@ -1022,37 +1022,6 @@ func TestTCLedgerRefusals(t *testing.T) {
 				t.Errorf("%s not counted", c.counter)
 			}
 		})
-	}
-}
-
-// TestTCLedgerMemoryBIO: a memory-BIO write is the first record of its exact
-// length after its candidate anchor, decided on one connection only: another
-// connection of the process carrying a record of the same length is left
-// alone.
-func TestTCLedgerMemoryBIO(t *testing.T) {
-	f := newLedgerFixture(t)
-	rng := rand.New(rand.NewPCG(383, 9))
-	// The candidate anchor is the prefix's first header: the write's record
-	// is the third of the segment.
-	s := newLedgerStream(t, rng, false, 13000, []int{50, 700}, []int{900}, []int{30}, [][3]int{{100, 40, 0}})
-	membio := func(sl *tlsuprobeLedgerSlot) {
-		sl.Flags = ledgerSlotMembio
-		sl.MembioId = 0x4242_0000_0001
-		sl.WriteSeq = s.base // the tcp_sendmsg's write_seq: before the write's record
-	}
-	a := f.conn(t, s)
-	a.publish(t, membio)
-	a.cuts(t, 1200)
-	b := f.conn(t, s) // another connection of the process, same record lengths
-	b.publish(t, membio)
-	for off := 0; off < len(s.stream); off += 1448 {
-		b.send(t, off, min(1448, len(s.stream)-off))
-	}
-	if !bytes.Equal(b.rx, s.stream) {
-		t.Error("the memory-BIO write was patched on a second connection")
-	}
-	if ledgerCounter(t, f.objs, "ledger_membio_taken") == 0 {
-		t.Error("ledger_membio_taken not counted")
 	}
 }
 

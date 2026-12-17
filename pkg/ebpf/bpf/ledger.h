@@ -395,6 +395,329 @@ HELPER_INLINE int ledger_rec_fits_write(__u32 pt_done, __u32 write_len,
   return pt_len == rest || (pt_len < rest && pt_len >= min_fragment);
 }
 
+// A memory-BIO connection's record count (BoringSSL: Bun). Its writes are
+// encrypted into a BIO the event loop shares between its connections, so
+// nothing counts one connection's bytes; kloak counts them: every SSL_write's
+// records, from the count's first write, cut by the library's rule (records
+// of frag bytes, the last the rest). A write's place in the TLS stream is
+// then the TCP sequence number of the count's first record (base, set by the
+// tcp_sendmsg kprobe: membio_count_base) plus the ciphertext of the records
+// counted before it: exact, so tc never takes another write's record of the
+// same length for it.
+//
+// The count is checked against the library's own: BoringSSL's
+// write_sequence, the records it sealed in the epoch. A write the uprobe
+// missed, a record no write accounts for (a KeyUpdate, post-handshake
+// messages), a new epoch or a count evicted from its map make them
+// disagree, and the connection's writes are refused from then on
+// (MEMBIO_CNT_BAD) rather than placed by a count that is wrong.
+//
+// A count may start at any write (seq0: write_sequence there): kloak attached
+// after the connection's first writes, or after a KeyUpdate. Its first record
+// is found on the wire by what it is, not by what comes before it: in TLS
+// 1.2 by its explicit nonce (BoringSSL's is the sequence number), in TLS 1.3
+// by decrypting its first block (membio_ks_match: the record's nonce is the
+// write IV XORed with seq0, and its plaintext starts with the first counted
+// write's opening bytes, kept in head).
+#define MEMBIO_CNT_BAD 0x1   // the count is not the library's: writes refused
+#define MEMBIO_CNT_BASE 0x2  // base_seq holds the first counted record's place
+#define MEMBIO_CNT_TLS12 0x8 // TLS 1.2: records carry their sequence number (explicit nonce)
+
+// The writes (and their records) a count's base can be found from: the
+// lengths of the writes counted before the base is set are kept, and a send
+// that sets it is read up to this many records.
+#define MEMBIO_BASE_WRITES 16
+#define MEMBIO_BASE_RECS 16
+// The sends with the count's first record sealed but none of its records in
+// them a count waits through for its base; then it is refused.
+#define MEMBIO_BASE_WAITS 8
+
+struct membio_count {
+  __u64 ct;        // ciphertext bytes of the committed records
+  __u64 recs;      // committed records (write_sequence - seq0)
+  __u64 seq0;      // write_sequence at the count's first write: its first record's
+  __u64 seq_addr;  // user address of the SSL's write_sequence (the kprobe reads
+                   // the records sealed so far there)
+  __u64 aead_addr; // user address of the SSL's aead_write_ctx pointer (the
+                   // kprobe reads the write key and IV through it)
+  __u32 open_len;  // plaintext bytes of the last write, not committed yet: its
+                   // records are known sealed at the next write (0: none)
+  __u32 base_seq;  // MEMBIO_CNT_BASE: TCP sequence number of the first counted record
+  __u16 frag;      // the library's record size the count was made with
+  __u8 overhead;   // bytes of a record besides its plaintext (header, nonce, tag)
+  __u8 flags;      // MEMBIO_CNT_*
+  __u8 n_lens;     // writes in lens (MEMBIO_BASE_WRITES + 1: more, the base cannot be set)
+  __u8 waits;      // sends the base waited through (MEMBIO_BASE_WAITS)
+  __u16 aead_to_aeskey; // SSLAEADContext → AES_KEY.rd_key (0: unknown)
+  __u16 aead_to_nonce;  // SSLAEADContext → fixed_nonce_ (0: unknown: TLS 1.3 refused)
+  __u8 _pad[2];
+  __u8 head[16];   // the first counted write's opening bytes (min(16, its length))
+  __u32 lens[MEMBIO_BASE_WRITES]; // until the base is set: the counted writes' lengths
+};
+
+// membio_recs_of returns the records a write of len bytes is cut into.
+HELPER_INLINE __u64 membio_recs_of(__u32 len, __u32 frag) {
+  return frag ? (len + (__u64)frag - 1) / frag : 0;
+}
+
+// membio_ct_of returns the ciphertext bytes of a write of len bytes: its
+// plaintext plus overhead per record.
+HELPER_INLINE __u64 membio_ct_of(__u32 len, __u32 frag, __u32 overhead) {
+  return len + membio_recs_of(len, frag) * overhead;
+}
+
+// membio_count_write accounts, at its entry, for an SSL_write of len bytes on
+// a connection whose count is c (exists 0: none yet, c is set up), the
+// library's write_sequence being seq (start: its value at the epoch's first
+// application-data record, 0 in TLS 1.3, 1 in TLS 1.2 after the Finished)
+// and retry set when the library still holds a write it could not finish
+// (SSL_ERROR_WANT_WRITE): this call is that write's retry. It returns the
+// write's place, the ciphertext bytes of the count's records before it, or
+// -1 when the write must not be staged: a retry (its first attempt was), a
+// count that is not the library's, or a write before the epoch's start. The
+// previous write is committed here, by the records the library sealed
+// since: exactly as many as its length gives, or the count is not the
+// library's (the write failed, or a record no write accounts for came
+// first).
+HELPER_INLINE long long membio_count_write(struct membio_count *c, int exists,
+                                           __u64 seq, __u64 start, int tls13,
+                                           int retry, __u32 len, __u16 frag,
+                                           __u8 overhead) {
+  if (!exists) {
+    __builtin_memset(c, 0, sizeof(*c));
+    c->frag = frag;
+    c->overhead = overhead;
+    c->seq0 = seq;
+    if (!tls13)
+      c->flags = MEMBIO_CNT_TLS12;
+    if (retry || seq < start || frag == 0 || len == 0) {
+      c->flags |= MEMBIO_CNT_BAD;
+      return -1;
+    }
+    c->open_len = len;
+    c->lens[0] = len;
+    c->n_lens = 1;
+    return 0;
+  }
+  if (c->flags & MEMBIO_CNT_BAD)
+    return -1;
+  if (frag != c->frag || overhead != c->overhead || len == 0) {
+    // A record size changed mid-connection (SSL_set_max_send_fragment).
+    c->flags |= MEMBIO_CNT_BAD;
+    return -1;
+  }
+  if (retry) {
+    // The write the library still holds, retried: counted when it began.
+    if (len != c->open_len)
+      c->flags |= MEMBIO_CNT_BAD;
+    return -1;
+  }
+  if (seq < c->seq0 + c->recs) {
+    c->flags |= MEMBIO_CNT_BAD;
+    return -1;
+  }
+  __u64 sealed = seq - c->seq0 - c->recs;
+  if (sealed != membio_recs_of(c->open_len, c->frag)) {
+    c->flags |= MEMBIO_CNT_BAD;
+    return -1;
+  }
+  c->ct += membio_ct_of(c->open_len, c->frag, c->overhead);
+  c->recs += sealed;
+  c->open_len = len;
+  if (!(c->flags & MEMBIO_CNT_BASE)) {
+    __u8 n = c->n_lens;
+    if (n < MEMBIO_BASE_WRITES) {
+      c->lens[n] = len;
+      c->n_lens = n + 1;
+    } else {
+      c->n_lens = MEMBIO_BASE_WRITES + 1;
+    }
+  }
+  return (long long)c->ct;
+}
+
+// The cursor membio_counted_recs walks a count's writes with: the write it
+// is in and the bytes of it not yet cut into records.
+struct membio_rec_cursor {
+  __u64 w;
+  __u32 rest;
+  __u32 _pad;
+};
+
+// membio_counted_recs fills out[0..n) with the lengths, header included, of
+// the first n records of a count (n <= MEMBIO_BASE_RECS): its writes'
+// records in order, each cut by frag. It returns 0, or -1 when the count no
+// longer holds its writes' lengths (more than MEMBIO_BASE_WRITES) or they
+// carry fewer than n records.
+//
+// cur is the cursor over the writes, kept in memory: in BPF, a map value
+// (the kprobe's membio_walk), whose contents the verifier does not track.
+// Each record reads it back (the memory barrier keeps clang from holding it
+// in registers), so every iteration starts from the same verifier state but
+// the record index: carried in registers, the write index and the bytes
+// left took a different range on each path, no state pruned another, and
+// clang 21's code took the tcp_sendmsg kprobe past 1M instructions.
+HELPER_INLINE int membio_counted_recs(const struct membio_count *c, __u32 n,
+                                      __u32 out[MEMBIO_BASE_RECS],
+                                      struct membio_rec_cursor *cur) {
+  __u32 nw = c->n_lens, frag = c->frag;
+  if (n > MEMBIO_BASE_RECS || nw > MEMBIO_BASE_WRITES || frag == 0)
+    return -1;
+  // One pass over the records, a cursor over the writes: a counted write is
+  // never empty, so a write is done after its last record and the next
+  // starts at the next record.
+  cur->w = 0;
+  cur->rest = nw > 0 ? c->lens[0] : 0;
+  for (__u32 k = 0; k < MEMBIO_BASE_RECS; k++) {
+    if (k >= n)
+      break;
+    asm volatile("" ::: "memory");
+    __u64 w = cur->w;
+    __u32 rest = cur->rest;
+    if (rest == 0) {
+      w++;
+      if (w >= nw || w >= MEMBIO_BASE_WRITES)
+        return -1;
+      rest = c->lens[w];
+      if (rest == 0)
+        return -1;
+    }
+    __u32 pt = rest < frag ? rest : frag;
+    out[k] = pt + c->overhead;
+    cur->w = w;
+    cur->rest = rest - pt;
+  }
+  return 0;
+}
+
+// The records of a send, as membio_count_base reads them: each one's length
+// (header included), content type, offset in the send, and the first 16
+// bytes after its header (TLS 1.2: the explicit nonce, then ciphertext; TLS
+// 1.3: the first ciphertext block).
+struct membio_send_recs {
+  __u32 len[MEMBIO_BASE_RECS];
+  __u32 off[MEMBIO_BASE_RECS];
+  __u8 type[MEMBIO_BASE_RECS];
+  __u8 body[MEMBIO_BASE_RECS][16];
+  __u32 n; // records in the send
+};
+
+// membio_tls12_nonce returns a TLS 1.2 record's explicit nonce (big-endian,
+// the first 8 bytes after its header).
+HELPER_INLINE __u64 membio_tls12_nonce(const __u8 body[16]) {
+  __u64 v = 0;
+  for (int i = 0; i < 8; i++)
+    v = (v << 8) | body[i];
+  return v;
+}
+
+// membio_base_fits reports whether a send whose records are sr can end right
+// after the count's m-th record (1 <= m <= sr->n; cl: the count's record
+// lengths): its last m records are application data of the count's first m
+// records' lengths, and in TLS 1.2 carry their sequence numbers (seq0,
+// seq0 + 1, ...) as explicit nonces. In TLS 1.3 nothing on the wire carries
+// the sequence: a layout that fits is then checked by decrypting the record
+// it takes as the count's first (membio_ks_match).
+HELPER_INLINE int membio_base_fits(const struct membio_send_recs *sr,
+                                   const __u32 cl[MEMBIO_BASE_RECS], __u32 m,
+                                   int tls13, __u64 seq0) {
+  __u32 n = sr->n;
+  if (n > MEMBIO_BASE_RECS || m > n || m == 0)
+    return 0;
+  __u32 lead = n - m;
+  // Indexes are 64-bit and hidden from clang (barrier_var) so the bound
+  // checks reach the verifier on the register used (see ledger_len_m1).
+  for (__u32 i = 0; i < MEMBIO_BASE_RECS; i++) {
+    if (i >= m)
+      break;
+    __u64 j = (__u64)lead + i;
+    barrier_var(j);
+    if (j >= MEMBIO_BASE_RECS)
+      return 0;
+    if (sr->type[j] != 23 || sr->len[j] != cl[i])
+      return 0;
+    if (!tls13 && membio_tls12_nonce(sr->body[j]) != seq0 + i)
+      return 0;
+  }
+  return 1;
+}
+
+// What membio_layout_check makes of one layout of a send.
+#define MEMBIO_LAYOUT_NONE 0  // the records do not have the count's lengths (TLS 1.2: nonces)
+#define MEMBIO_LAYOUT_OK 1    // the count's: the send ends after its m-th record
+#define MEMBIO_LAYOUT_OTHER 2 // the lengths fit, but the record is not the count's first
+#define MEMBIO_LAYOUT_SHORT 3 // the lengths fit; the count's first write is too short to check
+
+// membio_layout_check checks the layout of a send whose records are sr that
+// ends after the count's m-th record: membio_base_fits, then in TLS 1.3
+// whether the record it takes as the count's first decrypts, under ks (the
+// keystream block of the count's first sequence number), to the count's
+// first write's opening bytes head (that record carrying rec_pt plaintext
+// bytes): membio_ks_match.
+HELPER_INLINE int membio_layout_check(const struct membio_send_recs *sr,
+                                      const __u32 cl[MEMBIO_BASE_RECS], __u32 m,
+                                      int tls13, __u64 seq0, const __u8 ks[16],
+                                      const __u8 head[16], __u32 rec_pt) {
+  if (!membio_base_fits(sr, cl, m, tls13, seq0))
+    return MEMBIO_LAYOUT_NONE;
+  if (!tls13)
+    return MEMBIO_LAYOUT_OK;
+  __u64 lead = (__u64)sr->n - m;
+  barrier_var(lead);
+  if (lead >= MEMBIO_BASE_RECS)
+    return MEMBIO_LAYOUT_NONE;
+  int r = membio_ks_match(ks, sr->body[lead], head, rec_pt);
+  if (r < 0)
+    return MEMBIO_LAYOUT_SHORT;
+  return r ? MEMBIO_LAYOUT_OK : MEMBIO_LAYOUT_OTHER;
+}
+
+// membio_base_layouts returns the largest m membio_base_fits is tried with:
+// the send's records, or the count's sealed ones if fewer.
+HELPER_INLINE __u32 membio_base_layouts(const struct membio_send_recs *sr, __u32 sealed) {
+  __u32 lim = sealed < sr->n ? sealed : sr->n;
+  return lim > MEMBIO_BASE_RECS ? MEMBIO_BASE_RECS : lim;
+}
+
+// What a send makes of a count's base (membio_base_decide).
+#define MEMBIO_BASE_WAIT -1      // no record of the count in the send: wait
+#define MEMBIO_BASE_AMBIGUOUS -2 // two layouts are the count's: refused
+#define MEMBIO_BASE_MISMATCH -3  // layouts fit the lengths, none is the count's: refused
+#define MEMBIO_BASE_SHORT -4     // TLS 1.3: the first write is too short to check: refused
+
+// membio_base_decide turns the layouts tried on a send (m = 1 ..
+// membio_base_layouts) into the count's base: fits layouts fit the lengths
+// (and TLS 1.2 nonces), of which ok were confirmed the count's (TLS 1.3:
+// decrypted, short of them too short to check; TLS 1.2: ok == fits), the
+// last confirmed being pick. It returns pick (>= 1: the send ends after the
+// count's pick-th record) or a MEMBIO_BASE_* code. A layout that fits the
+// lengths but decrypts to something else is another record of the same
+// length (the count's first is later, or the count is not the library's):
+// refused rather than waited on, so a guess never places a write.
+HELPER_INLINE int membio_base_decide(int fits, int ok, int shorts, int pick) {
+  if (ok > 1)
+    return MEMBIO_BASE_AMBIGUOUS;
+  if (ok == 1)
+    return pick;
+  if (shorts > 0)
+    return MEMBIO_BASE_SHORT;
+  return fits > 0 ? MEMBIO_BASE_MISMATCH : MEMBIO_BASE_WAIT;
+}
+
+// ledger_membio_rec_len returns the plaintext length of the next record of a
+// memory-BIO write of write_len bytes whose earlier records carried pt_done
+// (< write_len) of them, as the library cuts it: records of frag bytes, the
+// last one the rest (OpenSSL with one pipeline: split_send_fragment;
+// BoringSSL: max_send_fragment). frag 0 (not known): the whole write, one
+// record. Its write is found by this length on the wire, so it is exact.
+HELPER_INLINE __u32 ledger_membio_rec_len(__u32 pt_done, __u32 write_len,
+                                          __u32 frag) {
+  __u32 rest = write_len - pt_done;
+  if (frag == 0 || rest <= frag)
+    return rest;
+  return frag;
+}
+
 // ledger_rec_ends_after reports whether a record [hdr_seq, hdr_seq + end_off)
 // ends after seq: ledger_recs' windows are searched with it (records in
 // ordinal order are in sequence order, so their ends are too).

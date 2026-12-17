@@ -27,14 +27,23 @@ function loadSecret(envVar, defaultValue) {
   return defaultValue;
 }
 
+// BODY_BYTES (test-only): POST a body of that many bytes with each request,
+// so the request's write holds the headers' placeholders and more than one
+// TLS record's worth of body.
+const bodyBytes = parseInt(process.env.BODY_BYTES || "0", 10);
+const body = bodyBytes > 0 ? "b".repeat(bodyBytes) : null;
+
 function makeRequest(url, headers) {
   return new Promise((resolve, reject) => {
     const opts = new URL(url);
+    if (body) {
+      headers = { ...headers, "Content-Length": String(body.length) };
+    }
     const reqOpts = {
       hostname: opts.hostname,
       port: opts.port || 443,
       path: opts.pathname + opts.search,
-      method: "GET",
+      method: body ? "POST" : "GET",
       headers,
       // Fresh TLS connection per request (no socket pooling). If the uprobe
       // attaches after a reused connection's cipher init, every later request
@@ -55,7 +64,7 @@ function makeRequest(url, headers) {
     req.setTimeout(10000, () => {
       req.destroy(new Error("request timeout"));
     });
-    req.end();
+    req.end(body || undefined);
   });
 }
 
@@ -116,6 +125,14 @@ async function main() {
     );
     await new Promise((r) => setTimeout(r, interval));
   }
+}
+
+// node runs as the container's PID 1, and the kernel gives PID 1 no default
+// action for a signal it has no handler for: without these, SIGTERM is
+// ignored and deleting the pod waits out its grace period (30 s by default)
+// until the SIGKILL.
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  process.on(signal, () => process.exit(0));
 }
 
 main();

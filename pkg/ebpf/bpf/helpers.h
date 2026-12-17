@@ -706,6 +706,31 @@ HELPER_INLINE int sni_host_char_ok(__u8 c) {
          c == '.' || c == '_';
 }
 
+#define TLS_RANDOM_LEN 32
+#define TLS_CH_RANDOM_OFF 11 // record header (5), handshake header (4), client_version (2)
+
+// tls_client_hello_random copies the random of the ClientHello at buf[0..len)
+// (a TLS_SNI_BUF_LEN copy of a send's first bytes) to out and returns 1, or
+// returns 0 when buf does not start with a handshake record carrying a
+// ClientHello whose random it holds. The random identifies the connection to
+// the TLS library: its SSL object keeps it (s3.client_random), which binds a
+// memory-BIO write to the socket its ClientHello left on.
+HELPER_INLINE int tls_client_hello_random(const __u8 *buf, __u32 len,
+                                          __u8 out[TLS_RANDOM_LEN]) {
+  if (len < TLS_CH_RANDOM_OFF + TLS_RANDOM_LEN)
+    return 0;
+  if (buf[0] != TLS_CT_HANDSHAKE || buf[1] != 0x03 ||
+      buf[5] != TLS_HS_CLIENT_HELLO)
+    return 0;
+  // The record and the handshake message must both hold the random.
+  if (5 + sni_rd16(buf, 3) < TLS_CH_RANDOM_OFF + TLS_RANDOM_LEN ||
+      9 + (((__u32)buf[6] << 16) | sni_rd16(buf, 7)) < TLS_CH_RANDOM_OFF + TLS_RANDOM_LEN)
+    return 0;
+  for (__u32 i = 0; i < TLS_RANDOM_LEN; i++)
+    out[i] = buf[TLS_CH_RANDOM_OFF + i];
+  return 1;
+}
+
 // tls_parse_sni parses the TLS record at buf[0..len) as a ClientHello and, on
 // SNI_STATUS_SEEN, writes the lowercased host_name without a trailing dot to
 // host_out (MAX_HOST_LEN bytes, zeroed by the caller) and its length to
@@ -1412,10 +1437,9 @@ HELPER_INLINE void aes_block_encrypt(const __u8 *rk, __u32 nr, __u8 state[16]) {
   for (int i = 0; i < 16; i++) state[i] ^= k[i];
 }
 
-// aes_recover_h recomputes the GHASH subkey H = AES_encrypt(0) from a persisted
-// AES round-key schedule, writing 16 bytes to h_out. Returns 1 on success, 0 if
+// aes_encrypt_rounds encrypts the 16-byte block IN PLACE under a persisted
+// AES round-key schedule whose AES_KEY.rounds is `rounds`. Returns 1, or 0 if
 // `rounds` is not a TLS AES round count (a guard against a bogus offset read).
-// h_out doubles as the in-place AES state, so no scratch block is needed.
 //
 // Both key sizes share a single inlined aes_block_encrypt: inlining it once per
 // key size doubled the AES code in bssl_recover_h (~480 eBPF instructions and
@@ -1424,8 +1448,7 @@ HELPER_INLINE void aes_block_encrypt(const __u8 *rk, __u32 nr, __u8 state[16]) {
 //
 // x86 AES-NI stores AES_KEY.rounds as nr-1 (9 for AES-128, 13 for AES-256),
 // so both the canonical and AES-NI values are accepted for each key size.
-HELPER_INLINE int aes_recover_h(const __u8 *rd_key, __u32 rounds, __u8 h_out[16]) {
-  for (int i = 0; i < 16; i++) h_out[i] = 0; // plaintext block = 0
+HELPER_INLINE int aes_encrypt_rounds(const __u8 *rd_key, __u32 rounds, __u8 block[16]) {
   __u32 nr;
   if (rounds == 10 || rounds == 9)        // 9 = x86 AES-NI stores nr-1 for AES-128
     nr = 10;
@@ -1438,7 +1461,60 @@ HELPER_INLINE int aes_recover_h(const __u8 *rd_key, __u32 rounds, __u8 h_out[16]
   // per constant key size.
   asm volatile("" : "+r"(nr));
 #endif
-  aes_block_encrypt(rd_key, nr, h_out);
+  aes_block_encrypt(rd_key, nr, block);
+  return 1;
+}
+
+// aes_recover_h recomputes the GHASH subkey H = AES_encrypt(0) from a persisted
+// AES round-key schedule, writing 16 bytes to h_out. Returns 1 on success, 0 if
+// `rounds` is not a TLS AES round count. h_out doubles as the in-place AES
+// state, so no scratch block is needed.
+HELPER_INLINE int aes_recover_h(const __u8 *rd_key, __u32 rounds, __u8 h_out[16]) {
+  for (int i = 0; i < 16; i++) h_out[i] = 0; // plaintext block = 0
+  return aes_encrypt_rounds(rd_key, rounds, h_out);
+}
+
+// tls13_gcm_ctr_block writes the AES-GCM counter block of a TLS 1.3 record's
+// first 16 plaintext bytes: the record's nonce (the 12-byte write IV XORed
+// with its sequence number, left-padded: RFC 8446 5.3) and the block counter
+// 2 (1 is J0, which masks the tag). AES_K of it XORed with the record's first
+// ciphertext block is the record's first plaintext block.
+HELPER_INLINE void tls13_gcm_ctr_block(const __u8 iv[12], __u64 seq, __u8 out[16]) {
+  for (int i = 0; i < 12; i++)
+    out[i] = iv[i];
+  for (int j = 0; j < 8; j++)
+    out[4 + j] ^= (__u8)(seq >> (56 - 8 * j));
+  out[12] = 0;
+  out[13] = 0;
+  out[14] = 0;
+  out[15] = 2;
+}
+
+// The opening bytes a TLS 1.3 record's first block must decrypt to for the
+// record to be taken as a write's first (membio_ks_match): fewer than this
+// many known bytes is too weak a check (a false match is 2^-8 per byte).
+#define MEMBIO_KS_MIN_BYTES 8
+
+// membio_ks_match reports whether the first ciphertext block ct of a TLS 1.3
+// record, under the keystream block ks (AES_K of tls13_gcm_ctr_block),
+// decrypts to the opening of a write whose first record carries rec_pt
+// plaintext bytes, the first of them head (min(16, rec_pt) bytes): those
+// bytes, then, if the record's plaintext ends within the block, its inner
+// content type (application_data, 23). 1: it does; 0: it does not; -1: the
+// write is too short for the check to mean anything (fewer than
+// MEMBIO_KS_MIN_BYTES known bytes). A false match is 2^-64 at 8 bytes.
+HELPER_INLINE int membio_ks_match(const __u8 ks[16], const __u8 ct[16],
+                                  const __u8 head[16], __u32 rec_pt) {
+  __u32 n = rec_pt < 16 ? rec_pt + 1 : 16;
+  if (n < MEMBIO_KS_MIN_BYTES)
+    return -1;
+  for (__u32 i = 0; i < 16; i++) {
+    if (i >= n)
+      break;
+    __u8 p = i < rec_pt ? head[i] : 23;
+    if ((__u8)(ct[i] ^ ks[i]) != p)
+      return 0;
+  }
   return 1;
 }
 
