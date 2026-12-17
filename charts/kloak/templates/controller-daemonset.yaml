@@ -90,6 +90,7 @@ spec:
             - --node-lock=/run/kloak/lock
             - --secret-store-bytes={{ include "kloak.bytes" (.Values.controller.ebpf.secretStoreBytes | default "16Mi") }}
             - --ledger-bytes={{ include "kloak.bytes" (.Values.controller.ebpf.ledgerBytes | default "16Mi") }}
+            - --ledger-pending-writes={{ .Values.controller.ebpf.ledgerPendingWrites | default 16384 | int }}
             - --max-secret-length={{ include "kloak.bytes" (.Values.secrets.maxLength | default "64Ki") }}
             - --metrics-bind-address={{ if .Values.controller.metrics.port }}:{{ .Values.controller.metrics.port }}{{ else }}0{{ end }}
           env:
