@@ -1032,6 +1032,21 @@ struct {
   __type(value, struct xor_cont_val);
 } xor_continuation SEC(".maps");
 
+// KLOAK_GLOBAL_FN marks a global BPF function: the verifier checks it once,
+// on its own, with only its arguments' types (scalars here, which every
+// kernel kloak supports takes; pointer arguments are not), and a
+// call to it costs the caller one instruction whatever the function's
+// paths. A static subprogram is instead verified again at each call, for
+// each state reaching the call, and its every exit state goes on through
+// the caller. The memory-BIO count's steps loop over a send's records and
+// a count's writes and try every layout in a bpf_loop callback (which newer
+// kernels verify as a loop): as static subprograms, clang 21's code for
+// them took the tcp_sendmsg kprobe past the verifier's 1M instructions.
+// The framing walk's commit (walk_commit), reached from every step of
+// the prescan's walk, took the TLS-write uprobes past it on Linux 7.0.
+// Each looks up the scratch it works on itself.
+#define KLOAK_GLOBAL_FN __attribute__((noinline))
+
 // uprobe_chain_get returns this thread's chain state; with
 // BPF_LOCAL_STORAGE_GET_F_CREATE (the entry uprobes), a zeroed one if it has
 // none yet. NULL when it can't be allocated, or when another program on
@@ -2453,12 +2468,17 @@ static __always_inline int walk_add_piece(struct frame_walk *w, __u32 woff,
 // GHASH_JOB_MAX_SPANS pieces at most, which tc must never have to refuse (it
 // would leave the rest of the placeholder real and its start not): the
 // write's references must fit that in any record (xor_ref_window_pieces).
-static __always_inline void walk_commit(struct uprobe_chain *ch, int cut) {
+// A global function (KLOAK_GLOBAL_FN): verified once, not again for each
+// state of the walk that reaches one of its calls.
+KLOAK_GLOBAL_FN int walk_commit(int cut) {
+  struct uprobe_chain *ch = uprobe_chain_get(0);
+  if (!ch)
+    return 0;
   struct frame_walk *w = &ch->walk;
   __u32 have = ch->xor_match_count, nref = w->nref;
   if (have + nref > XOR_MAX_MATCHES) {
     walk_refuse(ch, DBG_XOR_GAP_REFS);
-    return;
+    return 0;
   }
   __u32 cost = 0;
   for (__u32 i = 0; i < XOR_MAX_MATCHES; i++)
@@ -2469,7 +2489,7 @@ static __always_inline void walk_commit(struct uprobe_chain *ch, int cut) {
       cost += xor_ref_window_pieces(&w->refs[i], TLS_MAX_PLAINTEXT);
   if (cost > GHASH_JOB_MAX_SPANS) {
     walk_refuse(ch, DBG_XOR_GAP_DENSE);
-    return;
+    return 0;
   }
   for (__u32 i = 0; i < XOR_MAX_REFS; i++)
     if (i < nref)
@@ -2483,7 +2503,7 @@ static __always_inline void walk_commit(struct uprobe_chain *ch, int cut) {
     dbg_inc(w->run_kind == FRAME_KIND_CHUNKED ? DBG_XOR_FRAMED_CHUNKED
                                               : DBG_XOR_FRAMED_H2);
   if (!cut)
-    return;
+    return 0;
 
   // The next write must continue it: its next bytes, or the gap it is in.
   // Its bytes here are never patched past the write's plaintext: that would
@@ -2514,6 +2534,7 @@ static __always_inline void walk_commit(struct uprobe_chain *ch, int cut) {
   bpf_map_update_elem(&xor_continuation, &ck, &cv, BPF_ANY);
   if (!w->cont)
     dbg_inc(DBG_XOR_PLACEHOLDER_CUT);
+  return 0;
 }
 
 // gap_byte_step: bpf_loop callback feeding the walk's gap bytes (walk.buf)
@@ -2596,7 +2617,7 @@ static __always_inline void walk_piece(struct uprobe_chain *ch,
   __u32 known = w->piece_left;
   if (doff >= w->len || off >= total) {
     w->in_gap = 0;
-    walk_commit(ch, doff < w->len);
+    walk_commit(doff < w->len);
     return;
   }
   // n = min(rest, write left, payload left); known 0 is no limit.
@@ -2656,7 +2677,7 @@ static __always_inline void walk_piece(struct uprobe_chain *ch,
   w->piece_left = known ? known - n : 0;
   if (w->doff >= w->len || w->off >= total) {
     w->in_gap = 0;
-    walk_commit(ch, w->doff < w->len);
+    walk_commit(w->doff < w->len);
     return;
   }
   // The frame or chunk ended inside the placeholder: the next gap is here.
@@ -2744,7 +2765,7 @@ static __always_inline void walk_cand(struct uprobe_chain *ch,
   if (open) { // the write ends in the gap: the next one goes on with it
     w->off = total;
     w->in_gap = 1;
-    walk_commit(ch, 1);
+    walk_commit(1);
     return;
   }
   w->trial = 1;
@@ -2768,7 +2789,7 @@ static __always_inline void walk_gap(struct uprobe_chain *ch,
   if (r == FRAME_GAP_MORE && off + got == total) {
     w->off = total; // the write ends in the gap
     w->in_gap = 1;
-    walk_commit(ch, 1);
+    walk_commit(1);
     return;
   }
   walk_refuse(ch, walk_gap_dbg(r == FRAME_GAP_MORE ? FRAME_GAP_LONG : r));
@@ -4138,19 +4159,6 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
   dbg_inc(DBG_LEDGER_PUBLISH);
 }
 
-// -----------------------------------------------------------------------------
-// KLOAK_GLOBAL_FN marks a global BPF function: the verifier checks it once,
-// on its own, with only its arguments' types (scalars here, which every
-// kernel kloak supports takes; pointer arguments are not), and a
-// call to it costs the caller one instruction whatever the function's
-// paths. A static subprogram is instead verified again at each call, for
-// each state reaching the call, and its every exit state goes on through
-// the caller. The memory-BIO count's steps loop over a send's records and
-// a count's writes and try every layout in a bpf_loop callback (which newer
-// kernels verify as a loop): as static subprograms, clang 21's code for
-// them took the tcp_sendmsg kprobe past the verifier's 1M instructions.
-// Each looks up the per-CPU scratch it works on itself.
-#define KLOAK_GLOBAL_FN __attribute__((noinline))
 
 // The tcp_sendmsg kprobe's own scratch for a send's records, a count's record
 // lengths and what its first record is checked with (membio_count_base): tc,
