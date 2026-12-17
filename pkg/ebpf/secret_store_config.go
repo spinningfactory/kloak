@@ -49,7 +49,9 @@ const (
 //   - the tc ledger: a published slot lives LEDGER_SLOT_TTL_NS, and a
 //     decided record re-applies its references' deltas to retransmissions
 //     until the lookup time (ledger_slot.created_at) plus LEDGER_REC_TTL_NS
-//     (25 s), in bpf/ledger_types.h.
+//     (25 s), in bpf/ledger_types.h. A slot or write past its TTL is renewed
+//     only after tc finds every generation it references current in
+//     secret_map (ledger_refs_current): that check is its new lookup time.
 //
 // TestSecretStoreGraceCoversReaders reads those constants from the headers
 // and checks this one against them: raising a reader's TTL means raising

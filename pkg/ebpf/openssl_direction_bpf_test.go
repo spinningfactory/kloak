@@ -4,14 +4,12 @@ package ebpf
 
 import (
 	"encoding/binary"
-	"errors"
 	"net"
 	"os"
 	"syscall"
 	"testing"
 	"unsafe"
 
-	ciliumebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"golang.org/x/sys/unix"
 )
@@ -115,9 +113,9 @@ func newOSSLKprobeFixture(t *testing.T) *osslKprobeFixture {
 // write pushes off as this process's OpenSSL offsets, stages a write for fake
 // as the SSL_write uprobe would (kprobe walk strategy: no H of its own), sends
 // its TLS 1.3 record, and returns the counters' deltas and the ledger_inbox
-// entry, if the kprobe published one.
+// entry with its ledger_pending slots, if the kprobe published one.
 func (k *osslKprobeFixture) write(t *testing.T, fake *osslFake, off TLSOffsets, names ...string) (
-	delta func(string) uint64, in tlsuprobeLedgerInbox, published bool, cookie uint64) {
+	delta func(string) uint64, in pendingView, published bool, cookie uint64) {
 	t.Helper()
 	val := bpfTLSOffsets{
 		SSLToWRL:              off.SSLToWRL,
@@ -193,11 +191,7 @@ func (k *osslKprobeFixture) write(t *testing.T, fake *osslFake, off TLSOffsets, 
 	after := k.f.counters(t, names...)
 	delta = func(n string) uint64 { return after[n] - before[n] }
 
-	lerr := k.f.objs.LedgerInbox.Lookup(&lk, &in)
-	if lerr != nil && !errors.Is(lerr, ciliumebpf.ErrKeyNotExist) {
-		t.Fatal(lerr)
-	}
-	published = lerr == nil
+	in, published = readPending(t, k.f.objs, lk)
 	if published != (delta("ledger_publish") == 1) {
 		t.Fatalf("ledger_publish +%d but inbox entry found=%v", delta("ledger_publish"), published)
 	}

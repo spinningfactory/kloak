@@ -18,7 +18,8 @@ import (
 // connection's next writes one each for the bytes they carry, as long as
 // they continue the shadow.
 
-// xorContTTL is XOR_CONT_TTL_NS.
+// xorContTTL is the continuation's TTL these tests load (xor_cont_ttl_ns),
+// below XOR_CONT_TTL_NS (30 s) so that "continued too late" waits it out.
 const xorContTTL = 2 * time.Second
 
 // refRecorder is a connection's writer that records the references the
@@ -87,7 +88,8 @@ func (f *verifyFixture) piece(t *testing.T, wire []byte, writeOff, deltaOff, n i
 }
 
 func TestPlaceholderContinuation(t *testing.T) {
-	f := newVerifyFixture(t, realOfLen(300), realOfLen(5000), realOfLen(40))
+	objs := loadTestObjectsVars(t, map[string]any{"xor_cont_ttl_ns": uint64(xorContTTL)})
+	f := newVerifyFixtureObjs(t, objs, shadowSnapshot(t, realOfLen(300), realOfLen(5000), realOfLen(40)))
 	f.addr = startQuietTLSServer(t)
 	a, b, c := []byte(f.secrets[0].Shadow), []byte(f.secrets[1].Shadow), []byte(f.secrets[2].Shadow)
 	pad := func(n int) []byte { return bytes.Repeat([]byte{'.'}, n) }
