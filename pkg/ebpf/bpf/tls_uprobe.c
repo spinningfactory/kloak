@@ -195,14 +195,12 @@ struct {
 _Static_assert(XOR_MAX_REFS == XOR_MAX_MATCHES,
                "every verified match of a write is one of its references");
 
-// Per-CPU buffer the prescan reads the write into, one step at a time
-// (prescan_step). Used within one program run only, which may be preempted
-// (a uprobe program runs migrate-disabled, not preempt-disabled): another
-// task's uprobe can then read its own write into it. That only changes the
-// candidates the step sees: a candidate is verified against the store from
-// the write itself (placeholder_verify), so another task's bytes can't make
-// one pass, and a candidate they hide stays unrewritten (fail closed). The
-// state of the chain of programs is per thread (uprobe_chain).
+// The buffer the prescan reads the write into, one step at a time
+// (prescan_step). Per thread (task local storage), like the chain's state
+// (uprobe_chain), not per CPU: a uprobe program runs migrate-disabled but
+// preemptible, so another task's uprobe preempting this one on its CPU would
+// read its own write into a per-CPU buffer, and this one would resume
+// scanning the other write's bytes (TestUprobeChainPerThread).
 struct scratch_buf {
   __u32 read_len;       // bytes the entry uprobe read into data[] (debug traces)
   __u32 _pad;
@@ -210,9 +208,9 @@ struct scratch_buf {
 };
 
 struct {
-  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-  __uint(max_entries, 1);
-  __type(key, __u32);
+  __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __type(key, int);
   __type(value, struct scratch_buf);
 } scratch SEC(".maps");
 
@@ -856,8 +854,8 @@ struct {
 // find another thread's chain state in a per-CPU map when it resumes on the
 // same CPU, and commit that thread's references (offsets, deltas, a binding
 // checked in the other pod) as its own write's (TestUprobeChainPerThread).
-// The per-CPU maps the uprobes still use (scratch, verify_scratch) are read
-// buffers used within one program run, whose overwriting fails closed.
+// The prescan's read buffer and the verification's state (scratch,
+// verify_scratch) are per thread too, for the same reason.
 // Each context has its own maps: kprobe_stage for the tcp_sendmsg kprobe,
 // ghash_engine_scratch and ghash_job for tc (softirq, which can interrupt
 // either).
@@ -1783,7 +1781,7 @@ static __always_inline __u64 go_conn_sock(__u64 conn_ptr) {
 #define VERIFY_MISMATCH 1  // a byte differs from the stored shadow
 #define VERIFY_NO_CHUNK 2  // a chunk of the generation is missing: never use another
 #define VERIFY_READ_FAIL 3 // the write's bytes could not be read (a page not present)
-#define VERIFY_BUSY 4      // another task verified on this CPU meanwhile (see owner)
+#define VERIFY_BUSY 4      // no verification buffer, or not this verification's (see owner)
 
 // One verification's parameters, walk and result, and the buffer a piece of
 // the write is compared in. In a map value, not in the bpf_loop ctx on the
@@ -1791,12 +1789,12 @@ static __always_inline __u64 go_conn_sock(__u64 conn_ptr) {
 // the caller's stack as it was at the call, so a constant there hides the
 // callback's branches on it (and the caller's on what the callback wrote).
 //
-// Per CPU, used within one program run. That run can still be preempted (a
-// uprobe program runs migrate-disabled, not preempt-disabled), and another
-// task's uprobe can verify on this CPU meanwhile and overwrite all of it:
-// owner, written before anything else and checked after the walk, catches
-// that, and the verification fails (fail closed) rather than pass on another
-// task's bytes.
+// Per thread (task local storage), not per CPU: a uprobe program runs
+// migrate-disabled but preemptible, and with a per-CPU buffer another task's
+// uprobe could verify on this CPU in the middle of this verification and
+// leave its own result where this one reads it (TestUprobeChainPerThread).
+// owner, written before anything else and checked after the walk, stays as
+// a check that nothing else used the buffer.
 struct verify_buf {
   __u64 owner;                // bpf_get_current_pid_tgid() of the verifying program
   __u64 ptr;                  // user address of the first byte to verify
@@ -1817,9 +1815,9 @@ _Static_assert(offsetof(struct verify_buf, buf) % 8 == 0,
                "verify_buf.buf is compared as words");
 
 struct {
-  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-  __uint(max_entries, 1);
-  __type(key, __u32);
+  __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __type(key, int);
   __type(value, struct verify_buf);
 } verify_scratch SEC(".maps");
 
@@ -1830,8 +1828,8 @@ struct {
 // as words (store_chunk_differs); the entry's last byte gets its pad bits
 // filled first (placeholder_tail_fill).
 static int verify_piece(__u32 k, void *_unused) {
-  __u32 zero = 0;
-  struct verify_buf *v = bpf_map_lookup_elem(&verify_scratch, &zero);
+  struct verify_buf *v =
+      bpf_task_storage_get(&verify_scratch, bpf_get_current_task_btf(), 0, 0);
   if (!v || v->left == 0)
     return 1;
 
@@ -1883,9 +1881,9 @@ static __always_inline __u32 placeholder_verify(__u64 ptr,
                                                 __u32 gen, __u32 len,
                                                 __u8 pad_bits, __u32 doff,
                                                 __u32 n) {
-  __u32 zero = 0;
   __u64 me = bpf_get_current_pid_tgid();
-  struct verify_buf *v = bpf_map_lookup_elem(&verify_scratch, &zero);
+  struct verify_buf *v = bpf_task_storage_get(&verify_scratch, bpf_get_current_task_btf(), 0,
+                                              BPF_LOCAL_STORAGE_GET_F_CREATE);
   if (!v)
     return VERIFY_BUSY;
   v->owner = me;
@@ -1905,7 +1903,7 @@ static __always_inline __u32 placeholder_verify(__u64 ptr,
   __u64 pieces = n ? ((__u64)doff + n - 1) / SECRET_CHUNK_LEN - doff / SECRET_CHUNK_LEN + 1 : 0;
   bpf_loop(pieces, verify_piece, NULL, 0);
 
-  v = bpf_map_lookup_elem(&verify_scratch, &zero);
+  v = bpf_task_storage_get(&verify_scratch, bpf_get_current_task_btf(), 0, 0);
   if (!v || v->owner != me)
     return VERIFY_BUSY;
   if (v->result != VERIFY_OK)
@@ -2053,8 +2051,8 @@ static int prescan_step(__u32 step, void *ctx) {
   }
 
   __u32 offset = ch->scan_resume;
-  __u32 zero = 0;
-  struct scratch_buf *sd = bpf_map_lookup_elem(&scratch, &zero);
+  struct scratch_buf *sd =
+      bpf_task_storage_get(&scratch, bpf_get_current_task_btf(), 0, 0);
   if (!sd)
     return 1;
   if ((__u64)offset + SECRET_KEY_LEN > pctx->total_len)
@@ -3678,8 +3676,8 @@ int bpf_uprobe_go_tls_write(void *ctx) {
   if (!data_ptr || data_len == 0)
     return 0;
 
-  __u32 zero = 0;
-  struct scratch_buf *scratch_data = bpf_map_lookup_elem(&scratch, &zero);
+  struct scratch_buf *scratch_data = bpf_task_storage_get(
+      &scratch, bpf_get_current_task_btf(), 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
   if (!scratch_data)
     return 0;
   struct uprobe_chain *ch = uprobe_chain_get(BPF_LOCAL_STORAGE_GET_F_CREATE);
@@ -3784,8 +3782,8 @@ int bpf_uprobe_ssl_write(void *ctx) {
   if (!data_ptr || num <= 0)
     return 0;
 
-  __u32 zero = 0;
-  struct scratch_buf *scratch_data = bpf_map_lookup_elem(&scratch, &zero);
+  struct scratch_buf *scratch_data = bpf_task_storage_get(
+      &scratch, bpf_get_current_task_btf(), 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
   if (!scratch_data)
     return 0;
   struct uprobe_chain *ch = uprobe_chain_get(BPF_LOCAL_STORAGE_GET_F_CREATE);
