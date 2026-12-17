@@ -402,7 +402,11 @@ func openDispatch(r *pinRoot) (objs *dispatchObjects, adopted bool, err error) {
 			return nil, false, err
 		}
 	}
-	if err := loadDispatchObjects(objs, nil); err != nil {
+	opts, err := withKernelBTF(nil)
+	if err != nil {
+		return nil, false, fmt.Errorf("loading the uprobe trampolines: %w", err)
+	}
+	if err := loadDispatchObjects(objs, opts); err != nil {
 		return nil, false, fmt.Errorf("loading the uprobe trampolines: %w", err)
 	}
 	if r == nil {
