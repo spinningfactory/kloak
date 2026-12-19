@@ -245,6 +245,9 @@ func TestELFScanAllocations(t *testing.T) {
 	}
 }
 
+// scanTestMarkers are the strings TestScanReaderWindows looks for.
+var scanTestMarkers = []string{"openssl_is_boringssl", "vendor/boringssl"}
+
 // TestScanReaderWindows checks the windowed scans find what a scan of the
 // whole contents finds, wherever the windows cut: an OpenSSL version and a
 // marker at every place around a window's end.
@@ -261,10 +264,10 @@ func TestScanReaderWindows(t *testing.T) {
 				if err != nil || got != findVersionInData(data) || got != "3.5.10" {
 					t.Fatalf("chunk %d, at %d: version %q, %v; want %q", chunk, at, got, err, findVersionInData(data))
 				}
-				if !readerContainsAny(bytes.NewReader(data), boringSSLMarkers) {
+				if !readerContainsAny(bytes.NewReader(data), scanTestMarkers) {
 					t.Fatalf("chunk %d, at %d: marker not found", chunk, at)
 				}
-				if readerContainsAny(bytes.NewReader(filler), boringSSLMarkers) {
+				if readerContainsAny(bytes.NewReader(filler), scanTestMarkers) {
 					t.Fatalf("chunk %d: marker found in filler", chunk)
 				}
 			})

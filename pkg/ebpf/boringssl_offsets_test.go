@@ -1,10 +1,11 @@
 package ebpf
 
 import (
-	"bytes"
+	"debug/elf"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -149,11 +150,113 @@ func TestBoringSSLOffsetTable_Sane(t *testing.T) {
 	}
 }
 
-func TestIsBoringSSLMarkers(t *testing.T) {
-	if !bytes.Contains([]byte("xx\x00openssl_is_boringssl\x00yy"), []byte("openssl_is_boringssl")) {
-		t.Errorf("expected marker to be found")
+// buildELF compiles C source src with gcc and flags into a file in dir.
+func buildELF(t *testing.T, dir, name, src string, flags ...string) string {
+	t.Helper()
+	gcc, err := exec.LookPath("gcc")
+	if err != nil {
+		t.Skipf("no gcc to build test ELFs: %v", err)
 	}
-	if bytes.Contains([]byte("OpenSSL 3.2.1"), []byte("openssl_is_boringssl")) {
-		t.Errorf("did not expect marker in OpenSSL banner")
+	c := filepath.Join(dir, name+".c")
+	if err := os.WriteFile(c, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, name)
+	args := append(append([]string{"-O0", "-o", out}, flags...), c)
+	if b, err := exec.Command(gcc, args...).CombinedOutput(); err != nil {
+		t.Fatalf("gcc %v: %v\n%s", args, err, b)
+	}
+	return out
+}
+
+func isBoringSSLFile(t *testing.T, path string) bool {
+	t.Helper()
+	f, err := elf.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	return isBoringSSL(f)
+}
+
+// TestIsBoringSSL checks BoringSSL is told by its symbols, never by text in
+// the binary's data: node (OpenSSL) carries "openssl_is_boringssl" and
+// "BoringSSL" in its bundled JavaScript.
+func TestIsBoringSSL(t *testing.T) {
+	dir := t.TempDir()
+	const sslWrite = "int SSL_write(void *s, const void *b, int n) { return n; }\n"
+	// The text node's .rodata holds, in a library exporting OpenSSL's
+	// SSL_write.
+	const nodeText = "__attribute__((used)) const char js[] = " +
+		"\"openssl_is_boringssl: openSSLIsBoringSSL, BoringSSL, vendor/boringssl\";\n"
+	// A BoringSSL internal (bssl::seal_record), local to the binary: in
+	// .symtab only, as in Bun's profile build.
+	const bsslInternal = "__attribute__((used)) static int seal(void) __asm__(\"_ZN4bssl11seal_recordEv\");\n" +
+		"static int seal(void) { return 1; }\n"
+	for _, tc := range []struct {
+		name  string
+		src   string
+		flags []string
+		want  bool
+	}{
+		{"openssl with BoringSSL text", sslWrite + nodeText, []string{"-shared", "-fPIC"}, false},
+		{"exports EVP_AEAD_CTX_seal", sslWrite + "int EVP_AEAD_CTX_seal(void) { return 1; }\n", []string{"-shared", "-fPIC"}, true},
+		{"exports BORINGSSL_self_test", sslWrite + "int BORINGSSL_self_test(void) { return 1; }\n", []string{"-shared", "-fPIC"}, true},
+		{"static bssl internal", sslWrite + bsslInternal + "int main(void) { return 0; }\n", nil, true},
+		{"static bssl internal, stripped", sslWrite + bsslInternal + nodeText + "int main(void) { return 0; }\n", []string{"-s"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := buildELF(t, dir, strings.ReplaceAll(tc.name, " ", "_"), tc.src, tc.flags...)
+			if got := isBoringSSLFile(t, path); got != tc.want {
+				t.Errorf("isBoringSSL = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	// The host's OpenSSL.
+	for _, pattern := range []string{"/usr/lib/*-linux-gnu/lib*.so.3", "/usr/lib64/lib*.so.3"} {
+		libs, _ := filepath.Glob(pattern)
+		for _, lib := range libs {
+			if base := filepath.Base(lib); base != "libssl.so.3" && base != "libcrypto.so.3" {
+				continue
+			}
+			if isBoringSSLFile(t, lib) {
+				t.Errorf("%s (OpenSSL) taken for BoringSSL", lib)
+			}
+		}
+	}
+}
+
+// TestIsBoringSSLRealBinaries checks the detection on real builds, the
+// files under $KLOAK_TLS_DETECT_DIR/boringssl (BoringSSL: its shared
+// libssl and libcrypto, Bun's profile build) and .../openssl (OpenSSL:
+// node, a distro's libssl and libcrypto). CI's e2e job copies them from the
+// demo images; without the variable the test is skipped.
+func TestIsBoringSSLRealBinaries(t *testing.T) {
+	root := os.Getenv("KLOAK_TLS_DETECT_DIR")
+	if root == "" {
+		t.Skip("KLOAK_TLS_DETECT_DIR not set")
+	}
+	for _, kind := range []string{"boringssl", "openssl"} {
+		files, err := os.ReadDir(filepath.Join(root, kind))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("no %s binaries under %s: %v", kind, root, err)
+		}
+		for _, e := range files {
+			path := filepath.Join(root, kind, e.Name())
+			t.Run(kind+"/"+e.Name(), func(t *testing.T) {
+				abs, err := filepath.Abs(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _, err = DetectBoringSSL(0, "/proc/self/root"+abs)
+				if got, want := err == nil, kind == "boringssl"; got != want {
+					t.Errorf("DetectBoringSSL: BoringSSL = %v (%v), want %v", got, err, want)
+				}
+				if kind == "openssl" {
+					version, _, _, err := DetectOpenSSLVersion(0, "/proc/self/root"+abs)
+					t.Logf("OpenSSL version %q (%v)", version, err)
+				}
+			})
+		}
 	}
 }
