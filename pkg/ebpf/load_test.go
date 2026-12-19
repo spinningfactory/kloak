@@ -23,7 +23,7 @@ const verifierBudget = 500_000
 func loadTestObjects(t *testing.T) *tlsuprobeObjects {
 	t.Helper()
 	objs := &tlsuprobeObjects{}
-	if err := loadTlsuprobeObjects(objs, nil); err != nil {
+	if err := loadTlsuprobeObjects(objs, testLoadOptions(t, nil)); err != nil {
 		skipUnlessRejected(t, err)
 	}
 	t.Cleanup(func() { _ = objs.Close() })
@@ -44,7 +44,7 @@ func loadTestObjectsVars(t *testing.T, vars map[string]any) *tlsuprobeObjects {
 		}
 	}
 	objs := &tlsuprobeObjects{}
-	if err := spec.LoadAndAssign(objs, nil); err != nil {
+	if err := spec.LoadAndAssign(objs, testLoadOptions(t, nil)); err != nil {
 		skipUnlessRejected(t, err)
 	}
 	t.Cleanup(func() { _ = objs.Close() })
@@ -65,7 +65,7 @@ func loadTestObjectsLedgerHash(t *testing.T) *tlsuprobeObjects {
 		t.Fatal(err)
 	}
 	objs := &tlsuprobeObjects{}
-	if err := spec.LoadAndAssign(objs, nil); err != nil {
+	if err := spec.LoadAndAssign(objs, testLoadOptions(t, nil)); err != nil {
 		skipUnlessRejected(t, err)
 	}
 	t.Cleanup(func() { _ = objs.Close() })
@@ -81,6 +81,20 @@ func wireTCLedger(t testing.TB, objs *tlsuprobeObjects) {
 			t.Fatal(err)
 		}
 	}
+}
+
+// testLoadOptions is opts (nil for the defaults) as the controller loads
+// the objects (withKernelBTF).
+func testLoadOptions(t testing.TB, opts *ebpf.CollectionOptions) *ebpf.CollectionOptions {
+	t.Helper()
+	o, err := withKernelBTF(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o == nil {
+		o = &ebpf.CollectionOptions{}
+	}
+	return o
 }
 
 // skipUnlessRejected skips the test when the objects can't be loaded here (no
@@ -119,16 +133,16 @@ func TestVerifierBudget(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			one := spec.Copy()
 			one.Programs = map[string]*ebpf.ProgramSpec{name: one.Programs[name]}
-			coll, err := ebpf.NewCollectionWithOptions(one, ebpf.CollectionOptions{
+			coll, err := ebpf.NewCollectionWithOptions(one, *testLoadOptions(t, &ebpf.CollectionOptions{
 				Programs: ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats},
-			})
+			}))
 			if err != nil {
 				// With a log level set, a rejection's error only
 				// carries the stats log: load again with the
 				// defaults, whose error carries the verifier's
 				// instruction trace. A program that loads that way
 				// is measured without its stack depth.
-				c, again := ebpf.NewCollection(one)
+				c, again := ebpf.NewCollectionWithOptions(one, *testLoadOptions(t, &ebpf.CollectionOptions{}))
 				if again != nil {
 					skipUnlessRejected(t, again)
 				}
@@ -187,7 +201,7 @@ func TestLoadObjects(t *testing.T) {
 	// their slots: the kernel takes a program into a prog array only if it
 	// is compatible with the programs that tail-call through it.
 	dispatch := &dispatchObjects{}
-	if err := loadDispatchObjects(dispatch, nil); err != nil {
+	if err := loadDispatchObjects(dispatch, testLoadOptions(t, nil)); err != nil {
 		skipUnlessRejected(t, err)
 	}
 	t.Cleanup(func() { _ = dispatch.Close() })
