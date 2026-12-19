@@ -247,7 +247,7 @@ func TestUprobeChainPerThread(t *testing.T) {
 				for j, c := range r.Key.Prefix {
 					k[j] = byte(c)
 				}
-				got := ref{string(k[:]), r.Gen, r.WriteOff, r.DeltaOff, r.Len}
+				got := refOf(string(k[:]), r)
 				ok = got == wantRefs[i]
 			}
 			if ok {
@@ -261,7 +261,7 @@ func TestUprobeChainPerThread(t *testing.T) {
 						for n, c := range r.Key.Prefix {
 							k[n] = byte(c)
 						}
-						got := ref{string(k[:]), r.Gen, r.WriteOff, r.DeltaOff, r.Len}
+						got := refOf(string(k[:]), r)
 						whose := "neither writer's"
 						for n := range wantRefs {
 							if got == wantRefs[n] {
