@@ -151,16 +151,14 @@ const attrGoRuntimeType = dwarf.Attr(0x2904)
 
 // goTypesBase is the address of runtime.types, 0 if none.
 func goTypesBase(f *elf.File) uint64 {
-	syms, err := f.Symbols()
-	if err != nil {
-		return 0
-	}
-	for _, sym := range syms {
-		if sym.Name == "runtime.types" {
-			return sym.Value
+	var base uint64
+	found := false
+	_ = scanELFSymbols(f, elf.SHT_SYMTAB, []string{"runtime.types"}, func(s elf.Symbol) {
+		if !found {
+			base, found = s.Value, true
 		}
-	}
-	return 0
+	})
+	return base
 }
 
 // readELFU32 reads the uint32 at address addr of f's loaded image.
