@@ -311,7 +311,7 @@ func newLedgerFixtureSized(t *testing.T, recs, minFragment uint32) *ledgerFixtur
 		spec.Maps[ledgerRecsMap].MaxEntries = recs
 	}
 	objs := &tlsuprobeObjects{}
-	if err := spec.LoadAndAssign(objs, nil); err != nil {
+	if err := spec.LoadAndAssign(objs, testLoadOptions(t, nil)); err != nil {
 		skipUnlessRejected(t, err)
 	}
 	t.Cleanup(func() { _ = objs.Close() })
