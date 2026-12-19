@@ -232,7 +232,7 @@ func TestKprobePublishesBoringSSLVersion(t *testing.T) {
 			for j := range pv.Refs[0].Key.Prefix {
 				pv.Refs[0].Key.Prefix[j] = int8(r.key[j])
 			}
-			pv.Refs[0].Gen, pv.Refs[0].WriteOff, pv.Refs[0].DeltaOff, pv.Refs[0].Len = r.gen, r.writeOff, r.deltaOff, r.len
+			pv.Refs[0].Gen, pv.Refs[0].WriteOff, pv.Refs[0].DeltaOff, pv.Refs[0].Len, pv.Refs[0].First = r.gen, r.writeOff, r.deltaOff, r.len, r.len
 			// For no socket in particular (xor_pending_key): the kprobe of
 			// the process's next send takes it.
 			pk := tlsuprobeXorPendingKey{Tgid: uint32(os.Getpid())}
