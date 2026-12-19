@@ -601,10 +601,14 @@ func loadPipeline(spec *ebpf.CollectionSpec, objs *tlsuprobeObjects, pinPath str
 		LogSizeStart: 1 << 20, // 1 MB
 		LogLevel:     parseBPFLogLevel(os.Getenv("KLOAK_BPF_LOG_LEVEL")),
 	}
-	if err := spec.LoadAndAssign(objs, &ebpf.CollectionOptions{
+	opts, err := withKernelBTF(&ebpf.CollectionOptions{
 		Maps:     ebpf.MapOptions{PinPath: pinPath},
 		Programs: progOpts,
-	}); err != nil {
+	})
+	if err != nil {
+		return fmt.Errorf("loading eBPF objects: %w", err)
+	}
+	if err := spec.LoadAndAssign(objs, opts); err != nil {
 		var ve *ebpf.VerifierError
 		if errors.As(err, &ve) {
 			// Print only the error summary (includes rejection reason).

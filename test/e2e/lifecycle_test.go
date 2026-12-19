@@ -63,7 +63,9 @@ func TestEBPFLinkCountStable(t *testing.T) {
 	if err := waitForPodReady(ctx, testNamespace, podName); err != nil {
 		t.Fatalf("pod %s not ready: %v", podName, err)
 	}
-	ctrl := controllerPod(t)
+	// The controller the counts are of: one that restarts during the test
+	// fails it (linkCount), since a new controller's count is not comparable.
+	ctrl := currentController(t)
 	// The pod's own uprobes and tc programs are attached by then (the exec
 	// loop below checks that its processes get theirs).
 	baseline := stableLinkCount(t, ctrl)
@@ -116,41 +118,130 @@ func TestEBPFLinkCountStable(t *testing.T) {
 	})
 }
 
+// controller identifies a controller process: its pod, and the container
+// running in it (a new ID after a restart).
+type controller struct {
+	pod, containerID string
+}
+
+// currentController returns the running controller.
+func currentController(t *testing.T) controller {
+	t.Helper()
+	var c controller
+	waitFor(t, "a running controller container", func() bool {
+		var ok bool
+		c, ok = runningController(t)
+		return ok
+	})
+	return c
+}
+
+// runningController returns the controller whose container runs, if one
+// does.
+func runningController(t *testing.T) (controller, bool) {
+	t.Helper()
+	pods, err := clientset.CoreV1().Pods(kloakNamespace).List(context.Background(), metav1.ListOptions{
+		LabelSelector: "app.kubernetes.io/component=controller",
+	})
+	if err != nil {
+		t.Fatalf("listing controller pods: %v", err)
+	}
+	for _, p := range pods.Items {
+		if p.DeletionTimestamp != nil {
+			continue
+		}
+		for _, cs := range p.Status.ContainerStatuses {
+			if cs.Name == "controller" && cs.State.Running != nil && cs.ContainerID != "" {
+				return controller{pod: p.Name, containerID: cs.ContainerID}, true
+			}
+		}
+	}
+	return controller{}, false
+}
+
+// controllerRestartReport describes why the controller's container or pod
+// is no longer ctrl: the last termination of the container, and the logs of
+// the one that went.
+func controllerRestartReport(ctrl controller) string {
+	var b strings.Builder
+	if p, err := clientset.CoreV1().Pods(kloakNamespace).Get(context.Background(), ctrl.pod, metav1.GetOptions{}); err != nil {
+		fmt.Fprintf(&b, "pod %s: %v\n", ctrl.pod, err)
+	} else {
+		for _, cs := range p.Status.ContainerStatuses {
+			if cs.Name != "controller" {
+				continue
+			}
+			fmt.Fprintf(&b, "pod %s: container %s, %d restarts\n", ctrl.pod, cs.ContainerID, cs.RestartCount)
+			if term := cs.LastTerminationState.Terminated; term != nil {
+				fmt.Fprintf(&b, "last termination: %s, exit code %d, signal %d, at %s: %s\n",
+					term.Reason, term.ExitCode, term.Signal, term.FinishedAt.UTC().Format(time.RFC3339), term.Message)
+			}
+		}
+	}
+	out, _ := kubectl("logs", "-n", kloakNamespace, ctrl.pod, "-c", "controller", "--previous", "--tail=300")
+	fmt.Fprintf(&b, "=== Previous controller logs ===\n%s", out)
+	return b.String()
+}
+
 // linkCount returns how many eBPF links the controller process holds: its
 // bpf_link file descriptors (uprobes, kprobes, tracepoints, TCX and cgroup
-// hooks alike).
-func linkCount(t *testing.T, ctrl string) int {
+// hooks alike). It fails the test if the controller is no longer ctrl: a
+// controller restarted mid-test is a failure of its own, and its count
+// (links it adopted, none of the exited processes') is not comparable. A
+// failed exec (the container restarting, an API hiccup) is tried again.
+func linkCount(t *testing.T, ctrl controller) int {
 	t.Helper()
 	// hostPID: the controller is the process whose command line starts with
 	// "/kloak controller".
 	// 2>/dev/null comes before the input redirection: a process that exits
 	// during the scan makes that redirection fail, and the shell reports it
 	// on the stderr in effect when it opens it.
+	// A link's file is named bpf_link when it is created and bpf-link when
+	// it is opened again, from its pin (what a controller adopts from the
+	// previous one) or by ID: both are counted.
 	script := `for p in /proc/[0-9]*; do
   case "$(tr '\0' ' ' 2>/dev/null < "$p/cmdline")" in
-    "/kloak controller"*) ls -l "$p/fd" 2>/dev/null | grep -c 'anon_inode:bpf_link'; exit 0;;
+    "/kloak controller"*) ls -l "$p/fd" 2>/dev/null | grep -cE 'anon_inode:bpf[-_]link'; exit 0;;
   esac
 done
 echo none`
-	out, err := kubectl("exec", "-n", kloakNamespace, ctrl, "-c", "controller", "--", "sh", "-c", script)
-	if err != nil {
-		t.Fatalf("counting the controller's links: %v: %s", err, out)
+	var lastErr string
+	deadline := time.Now().Add(time.Minute)
+	for {
+		now, ok := runningController(t)
+		if ok && now != ctrl {
+			t.Fatalf("the controller restarted during the test (%+v, was %+v):\n%s", now, ctrl, controllerRestartReport(ctrl))
+		}
+		if ok {
+			out, err := kubectl("exec", "-n", kloakNamespace, ctrl.pod, "-c", "controller", "--", "sh", "-c", script)
+			// The count is the last line: kubectl exec merges the script's
+			// stderr into its output.
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			n, perr := strconv.Atoi(strings.TrimSpace(lines[len(lines)-1]))
+			if err == nil && perr == nil {
+				// The exec ran in the container counted: it may have
+				// restarted since the check above.
+				if again, ok := runningController(t); ok && again == ctrl {
+					return n
+				}
+				continue
+			}
+			lastErr = fmt.Sprintf("%v: %q", err, out)
+		} else {
+			lastErr = "no running controller container"
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("counting the controller's links: %s", lastErr)
+		}
+		time.Sleep(pollInterval)
 	}
-	// The count is the last line: kubectl exec merges the script's stderr
-	// into its output.
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	n, err := strconv.Atoi(strings.TrimSpace(lines[len(lines)-1]))
-	if err != nil {
-		t.Fatalf("counting the controller's links: unexpected output %q", out)
-	}
-	return n
 }
 
 // stableLinkCount returns the controller's link count once it accounts for
 // this test's pod alone: no other pod of the namespace is terminating (an
 // earlier test's pod releases its links as it goes), and the count held for
 // longer than a lifecycle sweep (which detaches what deleted pods left).
-func stableLinkCount(t *testing.T, ctrl string) int {
+func stableLinkCount(t *testing.T, ctrl controller) int {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Minute)
 	for terminatingPods(t) > 0 {
@@ -196,7 +287,7 @@ func terminatingPods(t *testing.T) int {
 // waitForLinkCount waits for the controller's link count to come back to
 // baseline: above it, links of exited processes or containers were left
 // behind; below it, links the pod still needs were detached.
-func waitForLinkCount(t *testing.T, ctrl string, baseline int, when string) {
+func waitForLinkCount(t *testing.T, ctrl controller, baseline int, when string) {
 	t.Helper()
 	var seen []int
 	deadline := time.Now().Add(linkSettleTimeout)
