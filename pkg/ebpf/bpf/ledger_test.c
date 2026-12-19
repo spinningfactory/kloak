@@ -921,9 +921,7 @@ static struct xor_ref mkref(const char *key, __u32 gen, __u32 write_off,
   memset(&r, 0, sizeof(r));
   memcpy(r.key.prefix, key, sizeof(r.key.prefix));
   r.gen = gen;
-  r.write_off = write_off;
-  r.delta_off = delta_off;
-  r.len = len;
+  xor_ref_plain(&r, write_off, delta_off, len);
   return r;
 }
 
@@ -972,7 +970,7 @@ static void test_xor_refs_prepend(void) {
     if (c == 0) memcpy(refs[0].key.prefix, "kl::ZZZZ", 8);
     if (c == 1) refs[0].gen = 2;
     if (c == 2) refs[0].delta_off = 101;
-    if (c == 3) prev[0].len = 99;
+    if (c == 3) prev[0].len = prev[0].first = 99;
     if (c == 4) refs[0].write_off = 1;
     assert(xor_refs_prepend(refs, 1, prev, 1, 100) == 2);
     assert(refs[0].len == prev[0].len && refs[1].write_off == 100 + (c == 4));
@@ -1002,7 +1000,7 @@ static void test_xor_refs_prepend(void) {
   assert(ref_eq(&refs[0], &keep[0]) && ref_eq(&refs[1], &keep[1]));
   for (int i = 0; i < 4; i++)
     prev[i] = mkref("kl::AAAA", 1, 10 * i, 0, 5);
-  prev[3].len = 70; // ends the 100-byte write: cut
+  prev[3].len = prev[3].first = 70; // ends the 100-byte write: cut
   refs[0] = mkref("kl::AAAA", 1, 0, 70, 30);
   assert(xor_refs_prepend(refs, 1, prev, 4, 100) == 4);
   assert(refs[3].len == 100 && refs[3].write_off == 30);
@@ -2179,6 +2177,131 @@ static void test_slot_csum_torn(void) {
   }
 }
 
+// A framed reference's pieces (xor_ref_piece, xor_ref_piece_at,
+// xor_ref_window_pieces) against the write it was cut from, built byte by
+// byte: frames of `period` payload bytes behind `gap` bytes of framing.
+static void test_xor_ref_pieces(void) {
+  static __u8 owner[1 << 16]; // write byte -> 1 + piece index, 0: framing/other
+  static __u32 dof[1 << 16];  // write byte -> delta offset
+  const __u32 periods[] = {1, 7, 100, 4096, 16384};
+  const __u16 gaps[] = {1, 6, 9, 18, 64};
+  for (unsigned pi = 0; pi < sizeof(periods) / sizeof(periods[0]); pi++)
+    for (unsigned gi = 0; gi < sizeof(gaps) / sizeof(gaps[0]); gi++)
+      for (__u32 first = 1; first < 40; first += 13)
+        for (__u32 extra = 1; extra < 3 * periods[pi] + 5; extra += 1 + periods[pi] / 3) {
+          struct xor_ref r = mkref("kl::AAAA", 1, 0, 0, 1);
+          r.write_off = 37;
+          r.delta_off = 1000;
+          r.first = first;
+          r.len = first + extra;
+          r.period = periods[pi];
+          r.gap = gaps[gi];
+          // The write, piece by piece.
+          memset(owner, 0, sizeof(owner));
+          __u32 w = r.write_off, d = 0, piece = 0, in = 0;
+          while (d < r.len) {
+            __u32 cap = piece == 0 ? r.first : r.period;
+            if (in == cap) {
+              w += r.gap;
+              piece++;
+              in = 0;
+              continue;
+            }
+            assert(w < sizeof(owner));
+            owner[w] = 1 + piece;
+            dof[w] = r.delta_off + d;
+            w++, d++, in++;
+          }
+          __u32 n = xor_ref_pieces(&r);
+          assert(n == piece + 1);
+          assert(xor_ref_extent(&r) == w - r.write_off);
+          assert(xor_ref_valid(&r, w) && !xor_ref_valid(&r, w - 1));
+          // Every piece is exactly its bytes.
+          __u32 total = 0;
+          for (__u32 j = 0; j <= n; j++) {
+            __u32 wo = 0, doff = 0, l = xor_ref_piece(&r, j, &wo, &doff);
+            if (j == n) {
+              assert(l == 0);
+              break;
+            }
+            assert(l >= 1 && (j == 0 || j == n - 1 || l == r.period));
+            for (__u32 k = 0; k < l; k++)
+              assert(owner[wo + k] == 1 + j && dof[wo + k] == doff + k);
+            assert(wo == 0 || owner[wo - 1] != 1 + j);
+            total += l;
+          }
+          assert(total == r.len);
+          // piece_at: the first piece ending after each offset.
+          for (__u32 o = 0; o < w + 3; o++) {
+            __u32 want = n;
+            for (__u32 x = o; x < w; x++)
+              if (owner[x]) {
+                want = owner[x] - 1;
+                break;
+              }
+            assert(xor_ref_piece_at(&r, o) == want);
+          }
+          // The window bound holds, and is reached.
+          const __u32 wins[] = {1, 2, 10, 300, 16384};
+          for (unsigned wi = 0; wi < sizeof(wins) / sizeof(wins[0]); wi++) {
+            __u32 W = wins[wi], best = 0;
+            for (__u32 a = r.write_off; a < w; a++) {
+              __u32 cnt = 0, last = 0;
+              for (__u32 x = a; x < a + W && x < w; x++)
+                if (owner[x] && owner[x] != last) {
+                  cnt++;
+                  last = owner[x];
+                }
+              if (cnt > best)
+                best = cnt;
+            }
+            __u32 bound = xor_ref_window_pieces(&r, W);
+            assert(best <= bound);
+            if (W >= w - r.write_off || best < n)
+              assert(best == bound || W < 2u + r.gap + r.period); // tight once a middle piece fits
+          }
+        }
+  // Not well formed.
+  struct xor_ref r = mkref("kl::AAAA", 1, 0, 0, 10);
+  assert(xor_ref_pieces(&r) == 1 && xor_ref_valid(&r, 10));
+  r.gap = 9; // plain with a gap
+  assert(!xor_ref_valid(&r, 100));
+  r = mkref("kl::AAAA", 1, 0, 0, 10);
+  r.first = 5; // framed without a period
+  assert(xor_ref_pieces(&r) == 0 && !xor_ref_valid(&r, 100));
+  r.first = 11;
+  assert(xor_ref_pieces(&r) == 0);
+  r.first = 0;
+  assert(xor_ref_pieces(&r) == 0);
+  // Extents near 2^32 do not wrap.
+  r = mkref("kl::AAAA", 1, 0xfffffff0u, 0, 8);
+  assert(xor_ref_valid(&r, 0xfffffff8u) && !xor_ref_valid(&r, 0xfffffff7u));
+  r.first = 1;
+  r.period = 1;
+  r.gap = 0xffff;
+  assert(!xor_ref_valid(&r, 0xffffffffu));
+}
+
+// xor_ref_reaches_end: a reference ending at the write's end, or framing
+// (slack) before it, reaches it; one ending earlier, past the write, or not
+// well formed does not.
+static void test_xor_ref_reaches_end(void) {
+  struct xor_ref r = mkref("kl::AAAA", 1, 10, 0, 90);
+  assert(xor_ref_reaches_end(&r, 100, 0));
+  assert(xor_ref_reaches_end(&r, 164, 64) && !xor_ref_reaches_end(&r, 165, 64));
+  assert(!xor_ref_reaches_end(&r, 99, 64)); // past the write
+  // Strided: 20 bytes, then 50-byte pieces behind 9-byte gaps.
+  r.first = 20;
+  r.len = 120;
+  r.period = 50;
+  r.gap = 9;
+  assert(xor_ref_extent(&r) == 138);
+  assert(xor_ref_reaches_end(&r, 148, 0) && !xor_ref_reaches_end(&r, 149, 0));
+  assert(xor_ref_reaches_end(&r, 157, 9));
+  r.period = 0; // not well formed
+  assert(!xor_ref_reaches_end(&r, 148, 64));
+}
+
 // A pool slot's checksum is keyed by its place: the same slot under another
 // connection, epoch or seq (an element recycled for another connection's
 // write and copied whole) does not pass, and the slot checksum is the
@@ -2250,6 +2373,7 @@ int main(void) {
   RUN_TEST(test_rec_fits_write);
   RUN_TEST(test_membio_rec_len);
   RUN_TEST(test_xor_refs_prepend);
+  RUN_TEST(test_xor_ref_pieces);
   RUN_TEST(test_membio_count);
   RUN_TEST(test_membio_counted_recs);
   RUN_TEST(test_membio_keystream);
@@ -2264,6 +2388,7 @@ int main(void) {
   RUN_TEST(test_model_full_records_64k);
   RUN_TEST(test_model_lost_track);
   RUN_TEST(test_slot_csum_torn);
+  RUN_TEST(test_xor_ref_reaches_end);
   RUN_TEST(test_pending_csum_keyed);
   RUN_TEST(test_inbox_csum_torn);
   printf("%d/%d tests passed\n", tests_passed, tests_run);

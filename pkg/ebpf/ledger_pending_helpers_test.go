@@ -53,8 +53,8 @@ func pendingCsum(t *testing.T, pk tlsuprobeLedgerPendingKey, sl *tlsuprobeLedger
 		t.Fatalf("ledger_pending_key is %d bytes, want 48", len(k))
 	}
 	b := structBytes(t, sl)
-	if len(b) != 160 {
-		t.Fatalf("ledger_slot is %d bytes, want 160", len(b))
+	if len(b) != 208 {
+		t.Fatalf("ledger_slot is %d bytes, want 208", len(b))
 	}
 	return fnvWords(fnvWords(fnvOffset, k), b[:len(b)-8])
 }

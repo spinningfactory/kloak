@@ -70,6 +70,21 @@ type ledgerRef struct {
 	e        *stageEntry
 	off, n   int
 	deltaOff int
+	// A strided reference (struct xor_ref): pieces of first, then period
+	// bytes, gap bytes apart. first 0: plain.
+	first, period, gap int
+}
+
+// pieces are r's pieces: write offset, delta offset, length.
+func (r ledgerRef) pieces() [][3]int {
+	if r.first == 0 || r.first >= r.n {
+		return [][3]int{{r.off, r.deltaOff, r.n}}
+	}
+	out := [][3]int{{r.off, r.deltaOff, r.first}}
+	for done, w := r.first, r.off+r.first+r.gap; done < r.n; done, w = done+r.period, w+r.period+r.gap {
+		out = append(out, [3]int{w, r.deltaOff + done, min(r.period, r.n-done)})
+	}
+	return out
 }
 
 // ledgerStream is a TLS connection's byte stream around one write.
@@ -134,6 +149,18 @@ func (s *ledgerStream) seal(buf []byte, r *ledgerRec, pt []byte) {
 func newLedgerStream(t *testing.T, rng *rand.Rand, tls12 bool, base uint32,
 	prefix, write, suffix []int, refs [][3]int) *ledgerStream {
 	t.Helper()
+	var lr []ledgerRef
+	for _, rf := range refs {
+		lr = append(lr, ledgerRef{off: rf[0], n: rf[1], deltaOff: rf[2]})
+	}
+	return newLedgerStreamRefs(t, rng, tls12, base, prefix, write, suffix, lr)
+}
+
+// newLedgerStreamRefs is newLedgerStream with references of any shape
+// (their entries are made here).
+func newLedgerStreamRefs(t *testing.T, rng *rand.Rand, tls12 bool, base uint32,
+	prefix, write, suffix []int, refs []ledgerRef) *ledgerStream {
+	t.Helper()
 	key := randBytes(rng, 16)
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -179,11 +206,13 @@ func newLedgerStream(t *testing.T, rng *rand.Rand, tls12 bool, base uint32,
 	writePT := randBytes(rng, s.writeLen)
 	finalPT := append([]byte{}, writePT...)
 	for i, rf := range refs {
-		e := newStageEntry(rng, byte(i+1), 1, rf[2]+rf[1])
-		for k := 0; k < rf[1]; k++ {
-			finalPT[rf[0]+k] ^= e.delta[rf[2]+k]
+		rf.e = newStageEntry(rng, byte(i+1), 1, rf.deltaOff+rf.n)
+		for _, p := range rf.pieces() {
+			for k := 0; k < p[2]; k++ {
+				finalPT[p[0]+k] ^= rf.e.delta[p[1]+k]
+			}
 		}
-		s.refs = append(s.refs, ledgerRef{e: e, off: rf[0], n: rf[1], deltaOff: rf[2]})
+		s.refs = append(s.refs, rf)
 	}
 	s.stream = make([]byte, off)
 	s.expected = make([]byte, off)
@@ -355,7 +384,10 @@ func (c *conn) publish(t *testing.T, mutate func(*tlsuprobeLedgerSlot)) {
 		Version: s.version(), NonceLen: uint8(s.nonceLen()), N_refs: uint16(len(s.refs))}
 	for i, rf := range s.refs {
 		sl.Refs[i] = tlsuprobeXorRef{Key: rf.e.key, Gen: rf.e.gen, WriteOff: uint32(rf.off),
-			DeltaOff: uint32(rf.deltaOff), Len: uint32(rf.n)}
+			DeltaOff: uint32(rf.deltaOff), Len: uint32(rf.n), First: uint32(rf.n)}
+		if rf.first > 0 && rf.first < rf.n {
+			sl.Refs[i].First, sl.Refs[i].Period, sl.Refs[i].Gap = uint32(rf.first), uint32(rf.period), uint16(rf.gap)
+		}
 	}
 	if mutate != nil {
 		mutate(&sl)
@@ -1042,7 +1074,7 @@ func TestTCLedgerSecondWrite(t *testing.T) {
 		sl.WriteSeq = s.base + uint32(suffix.off)
 		sl.WriteLen = uint32(suffix.ptLen)
 		sl.N_refs = 1
-		sl.Refs[0] = tlsuprobeXorRef{Key: e.key, Gen: 1, WriteOff: 200, Len: 30}
+		sl.Refs[0] = tlsuprobeXorRef{Key: e.key, Gen: 1, WriteOff: 200, Len: 30, First: 30}
 	})
 	// The retry: anchored mid-record.
 	c.publish(t, func(sl *tlsuprobeLedgerSlot) { sl.WriteSeq = s.base + 100 })
@@ -1294,5 +1326,71 @@ func TestTCLedgerSweep(t *testing.T) {
 	}
 	if n, err := sweepLedgerConns(f.objs.LedgerConns, now+ledgerIdleSweep+1_000_000_000); err != nil || n != 1 {
 		t.Fatalf("swept %d idle ledgers, want 1: %v", n, err)
+	}
+}
+
+// TestTCLedgerStrided: references cut by HTTP framing (a strided struct
+// xor_ref, kloak#383 notes/framing-design.md): each piece patched where it
+// is, the framing between them left alone, across records and segments;
+// a record holding more pieces than the GHASH stage takes is refused, as
+// written.
+func TestTCLedgerStrided(t *testing.T) {
+	f := newLedgerFixture(t)
+	for _, v := range ledgerVersions {
+		for _, w := range []struct {
+			name    string
+			sizes   []int
+			refs    []ledgerRef
+			patched bool
+		}{
+			// HTTP/2 DATA frames of 16000 bytes (9-byte headers), three
+			// pieces in the first record; chunks of 100 bytes in the third.
+			{"h2 and chunked", []int{16384, 16384, 16384, 100}, []ledgerRef{
+				{off: 100, n: 32350, first: 50, period: 16000, gap: 9},
+				{off: 40000, n: 203, first: 3, period: 100, gap: 8},
+			}, true},
+			// A piece in each of two records, the rest of a placeholder
+			// begun in an earlier write.
+			{"continued", []int{1000, 1000}, []ledgerRef{
+				{off: 5, n: 1500, deltaOff: 700, first: 900, period: 600, gap: 30},
+			}, true},
+			// Six pieces in one record.
+			{"too many pieces", []int{2000}, []ledgerRef{
+				{off: 100, n: 60, first: 10, period: 10, gap: 5},
+			}, false},
+		} {
+			t.Run(v.name+"/"+w.name, func(t *testing.T) {
+				rng := rand.New(rand.NewPCG(383, 13))
+				s := newLedgerStreamRefs(t, rng, v.tls12, 0x7FFFFF00, []int{300}, w.sizes, []int{1000}, w.refs)
+				before := ledgerCounter(t, f.objs, "ledger_refused_spans")
+				c := f.conn(t, s)
+				c.publish(t, nil)
+				for off := 0; off < len(s.stream); off += 1448 {
+					c.send(t, off, min(1448, len(s.stream)-off))
+				}
+				want := s.stream
+				if w.patched {
+					want = s.expected
+				}
+				if !bytes.Equal(c.rx, want) {
+					t.Fatalf("receiver's stream: %s", firstDiff(c.rx, want))
+				}
+				s.verify(t, c.rx, w.patched)
+				if d := ledgerCounter(t, f.objs, "ledger_refused_spans") - before; (d != 0) == w.patched {
+					t.Errorf("ledger_refused_spans +%d", d)
+				}
+				if !w.patched {
+					return
+				}
+				// Random cuts on a fresh connection.
+				c = f.conn(t, s)
+				c.publish(t, nil)
+				var cuts []int
+				for x := 1 + rng.IntN(ledgerMaxSeg); x < len(s.stream); x += 1 + rng.IntN(ledgerMaxSeg) {
+					cuts = append(cuts, x)
+				}
+				c.cuts(t, cuts...)
+			})
+		}
 	}
 }
