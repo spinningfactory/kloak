@@ -614,6 +614,25 @@ jobs:
             kloak-tls-echo:latest kloak-http-echo:latest \
             | sudo k3s ctr -n k8s.io images import -
 
+      - name: TLS library detection on the demo images' binaries
+        # isBoringSSL on real builds (TestIsBoringSSLRealBinaries): BoringSSL's
+        # shared libssl and libcrypto and Bun's profile build must be taken
+        # for BoringSSL, node and a distro's OpenSSL must not (node's bundled
+        # JavaScript names BoringSSL). The binaries are the same on every leg.
+        if: matrix.tc-attach-mode == 'auto' && matrix.nri && matrix.cni == 'flannel'
+        run: |
+          d="$RUNNER_TEMP/tls-detect"
+          mkdir -p "$d/boringssl" "$d/openssl"
+          # copy IMAGE PATH DEST: a file of an image, symlinks followed.
+          copy() { docker run --rm --entrypoint sh "$1" -c "cat $2" > "$3"; test -s "$3"; }
+          copy kloak-demo-boringssl:latest /usr/lib/libssl.so "$d/boringssl/libssl.so"
+          copy kloak-demo-boringssl:latest /usr/lib/libcrypto.so "$d/boringssl/libcrypto.so"
+          copy kloak-demo-bun:latest /usr/local/bin/bun "$d/boringssl/bun-profile"
+          copy kloak-demo-js:latest /usr/local/bin/node "$d/openssl/node"
+          copy kloak-demo-python:latest '/usr/lib/*-linux-gnu/libssl.so.3' "$d/openssl/libssl.so.3"
+          copy kloak-demo-python:latest '/usr/lib/*-linux-gnu/libcrypto.so.3' "$d/openssl/libcrypto.so.3"
+          KLOAK_TLS_DETECT_DIR="$d" go test -count=1 -v -run 'TestIsBoringSSLRealBinaries' ./pkg/ebpf/
+
       - name: Start BPF trace capture
         # bpf_printk in pkg/ebpf/bpf/tls_uprobe.c (compiled with BPF_DEBUG=1
         # above) streams to /sys/kernel/tracing/trace_pipe — a kernel ring

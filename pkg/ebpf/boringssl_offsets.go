@@ -110,16 +110,6 @@ var boringsslOffsetTable = map[string]BoringSSLOffsets{
 	"default": {SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40, S3ToClientRandom: 48, SSLToMaxSendFragment: 16, S3ToWriteSequence: 8, S3ToUnreportedBytes: 144, S3ToPendingWrite: 152, AEADToFixedNonce: 584}, // verified against 0.20261208.0
 }
 
-// boringSSLMarkers are .rodata strings that uniquely identify a BoringSSL
-// build (the version banner OpenSSL emits is absent; BoringSSL instead carries
-// these compiled-in markers). Used to distinguish BoringSSL from OpenSSL when
-// both expose an SSL_write symbol.
-var boringSSLMarkers = []string{
-	"openssl_is_boringssl",
-	"BoringSSL",
-	"vendor/boringssl",
-}
-
 // DetectBoringSSL reports whether the library/binary at libPath is BoringSSL
 // and, if so, returns its struct offsets. The library is accessed via
 // /proc/<pid>/root/<libPath> to reach into the container's overlay filesystem
@@ -154,24 +144,26 @@ func DetectBoringSSL(pid int, libPath string) (key string, offsets BoringSSLOffs
 // but never in OpenSSL's. BoringSSL is C++ and namespaces most of its internals
 // under `bssl::` (mangled as "N4bssl"...), exports BORINGSSL_-prefixed FIPS
 // self-test entry points, and is the only one of the two with the EVP_AEAD API.
-// These live in the symbol tables (.dynsym/.symtab → .dynstr/.strtab), NOT in
-// .rodata — which is why a .rodata-only scan misses them on shared libraries.
+// These live in the symbol tables (.dynsym/.symtab → .dynstr/.strtab).
 var boringSSLSymbolMarkers = []string{"BORINGSSL_", "N4bssl", "EVP_AEAD_CTX_seal"}
 
-// isBoringSSL reports whether an ELF is BoringSSL. It checks the symbol tables
-// for BoringSSL-only symbol names (the reliable signal on stripped-of-rodata
-// shared libs) and falls back to scanning .rodata/.data for the textual markers
-// (which the packaged claude binary carries). Both are read in windows
-// (elf_scan.go), not loaded: a symbol name is looked for in the string table
-// that holds it.
+// isBoringSSL reports whether an ELF is BoringSSL, from its symbols: a
+// BoringSSL-only symbol name (boringSSLSymbolMarkers) in .symtab or
+// .dynsym. A name is looked for in the string table that holds the table's
+// names, read in windows (elf_scan.go), not loaded.
+//
+// Text in the binary's data is no evidence: node (OpenSSL) bundles
+// JavaScript that names BoringSSL ("openssl_is_boringssl:
+// openSSLIsBoringSSL" in its process.config code, "BoringSSL" in others),
+// so a .rodata scan took node for BoringSSL, skipped its EVP_CipherInit
+// hook and kept it on the kprobe walk. Every BoringSSL build kloak attaches
+// has the symbols: a shared libssl or libcrypto exports them, a static one
+// (Bun's profile build) has them in .symtab, and a build stripped of them
+// (Bun's release build) exports no SSL_write for a uprobe either (a Bun
+// single-executable is found by DetectBun instead).
 func isBoringSSL(f *elf.File) bool {
 	for _, typ := range []elf.SectionType{elf.SHT_SYMTAB, elf.SHT_DYNSYM} {
 		if symbolNamesContainAny(f, typ, boringSSLSymbolMarkers) {
-			return true
-		}
-	}
-	for _, name := range []string{".rodata", ".data"} {
-		if sec := f.Section(name); sec != nil && sectionContainsAny(sec, boringSSLMarkers) {
 			return true
 		}
 	}
