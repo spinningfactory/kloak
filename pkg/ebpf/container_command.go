@@ -9,7 +9,6 @@ import (
 	"path"
 	"strings"
 
-	"github.com/cilium/ebpf/link"
 	"golang.org/x/sys/unix"
 )
 
@@ -58,7 +57,7 @@ func openContainerCommand(pid int, args, env []string) (*tlsProcess, error) {
 	// file opened in the container's root, whatever this process's mount
 	// namespace would resolve its name to.
 	exePath := fmt.Sprintf("/proc/self/fd/%d", f.Fd())
-	ex, err := link.OpenExecutable(exePath)
+	ex, err := openExecutable(exePath)
 	if err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("opening executable %s: %w", f.Name(), err)
