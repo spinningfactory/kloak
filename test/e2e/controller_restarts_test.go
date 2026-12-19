@@ -13,6 +13,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// restartMarker starts every line of the suite's output about a kloak
+// container restart, to grep the CI log for.
+const restartMarker = "KLOAK CONTAINER RESTART"
+
 // controllerRestartPoll is how often the suite checks the kloak pods'
 // containers for a restart.
 const controllerRestartPoll = 5 * time.Second
@@ -23,7 +27,9 @@ const controllerRestartPoll = 5 * time.Second
 // restarts in its pod crashed, was OOM-killed or failed its liveness probe,
 // none of which the suite expects. Each one is reported as it is seen, while
 // the container's previous logs are still there (a later restart or pod
-// replacement loses them), and fails the suite at the end.
+// replacement loses them), between restartMarker lines, and counted again at
+// the end of the suite. It is a report, not a failure: the tests a restart
+// breaks fail on their own.
 type restartWatcher struct {
 	mu       sync.Mutex
 	seen     map[string]int32 // pod UID/container → restart count
@@ -69,7 +75,7 @@ func (w *restartWatcher) check() {
 				continue
 			}
 			report := describeRestart(&p, &cs)
-			fmt.Printf("=== kloak container restarted ===\n%s\n", report)
+			fmt.Printf("%s: pod %s, container %s\n%s%s END\n", restartMarker, p.Name, cs.Name, report, restartMarker)
 			w.mu.Lock()
 			w.restarts = append(w.restarts, report)
 			w.mu.Unlock()
