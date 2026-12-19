@@ -112,7 +112,7 @@ func loadStageFixture(t testing.TB) *stageFixture {
 		objs = loadTestObjects(tt)
 	} else {
 		objs = &tlsuprobeObjects{}
-		if err := loadTlsuprobeObjects(objs, nil); err != nil {
+		if err := loadTlsuprobeObjects(objs, testLoadOptions(t, nil)); err != nil {
 			t.Skipf("eBPF objects not available: %v", err)
 		}
 		t.Cleanup(func() { _ = objs.Close() })
