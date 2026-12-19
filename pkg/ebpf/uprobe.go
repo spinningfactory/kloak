@@ -1557,7 +1557,7 @@ type tlsProcess struct {
 	pid     int
 	start   uint64 // procStartTime
 	exePath string // /proc/<pid>/exe, or /proc/self/fd/<file> for a command not run yet
-	exe     *link.Executable
+	exe     *executable
 	exeFile fileKey // exeFileKey; exeFile.ino is the exe_inode of the per-binary maps
 	// file is the executable of a container's command, open while it is
 	// attached (exePath names it); nil for a running process.
@@ -1579,7 +1579,7 @@ func discoverProcess(pid int) (*tlsProcess, error) {
 		return nil, fmt.Errorf("reading the start time of pid %d: %w", pid, err)
 	}
 	exePath := fmt.Sprintf("/proc/%d/exe", pid)
-	ex, err := link.OpenExecutable(exePath)
+	ex, err := openExecutable(exePath)
 	if err != nil {
 		return nil, fmt.Errorf("opening executable %s: %w", exePath, err)
 	}
@@ -1609,7 +1609,7 @@ func (m *TLSUprobeManager) exeUprobe(p *tlsProcess, symbol string, addr uint64, 
 
 // libUprobe is the uprobe running prog at symbol of the library ex, file
 // file, for every process that maps it.
-func (m *TLSUprobeManager) libUprobe(ex *link.Executable, file fileKey, symbol string, prog uprobeProg) *uprobeSpec {
+func (m *TLSUprobeManager) libUprobe(ex *executable, file fileKey, symbol string, prog uprobeProg) *uprobeSpec {
 	spec := &uprobeSpec{key: uprobeLinkKey{file: file, symbol: symbol, prog: prog}}
 	spec.attach = func() ([]io.Closer, error) {
 		return m.attachUprobe(&spec.key, ex, nil)
@@ -1630,7 +1630,21 @@ func (m *TLSUprobeManager) ensureUprobe(spec *uprobeSpec, cgroupID uint64) (bool
 // attachUprobe attaches the uprobe of key, at key.symbol (or opts.Address)
 // of ex: it runs the trampoline of key.prog (dispatch_v1.c), and is pinned
 // under its key (uprobePinName) to outlive the controller.
-func (m *TLSUprobeManager) attachUprobe(key *uprobeLinkKey, ex *link.Executable, opts *link.UprobeOptions) ([]io.Closer, error) {
+func (m *TLSUprobeManager) attachUprobe(key *uprobeLinkKey, ex *executable, opts *link.UprobeOptions) ([]io.Closer, error) {
+	// The symbol's offset, looked up by kloak: link.Executable would load
+	// every function of the binary to find it (elf_scan.go).
+	o := link.UprobeOptions{}
+	if opts != nil {
+		o = *opts
+	}
+	if o.Address == 0 && key.symbol != "" {
+		off, err := ex.offset(key.symbol)
+		if err != nil {
+			return nil, err
+		}
+		o.Address = off
+	}
+	opts = &o
 	var links []link.Link
 	switch key.prog {
 	case progSSLWrite, progGoTLSWrite:
@@ -1690,6 +1704,25 @@ func (m *TLSUprobeManager) retainProcess(pid int) {
 	m.detachAsync(m.registry.retainProcess(pid, start, exe), "uprobes of a process's previous executable", "pid", pid)
 }
 
+// tlsWriteSymbols are the TLS libraries' write functions kloak attaches
+// (OpenSSL and BoringSSL, GnuTLS), in an executable or a shared library.
+var tlsWriteSymbols = []string{"SSL_write", "SSL_write_ex", "gnutls_record_send", "gnutls_record_send2"}
+
+// goTLSWriteSymbol is Go crypto/tls's write function.
+const goTLSWriteSymbol = "crypto/tls.(*Conn).Write"
+
+// cipherInitSymbols are OpenSSL's cipher init functions the libcrypto hook
+// attaches (attachLibcryptoCipherInit). OpenSSL 3.x exposes two independent
+// cipher-init entry points:
+//   - EVP_CipherInit_ex  (1.1+ compat): calls evp_cipher_init_internal directly
+//   - EVP_CipherInit_ex2 (3.0+):        calls evp_cipher_init_internal directly
+//
+// Neither wraps the other. OpenSSL's own TLS layer (t1_enc.c, tls13_enc.c)
+// uses EVP_CipherInit_ex when keying the per-record cipher; new application
+// code may use _ex2. Hooking both catches any caller path. Double-attach is
+// safe because the cache write is idempotent for the same EVP_CIPHER_CTX *.
+var cipherInitSymbols = []string{"EVP_CipherInit_ex", "EVP_CipherInit_ex2"}
+
 // attachTLS is AttachTLS, for the process's executable too when withExe, or
 // for the executable of the container's command cmd (AttachContainerTLS).
 func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool, cmd *tlsProcess) error {
@@ -1703,7 +1736,6 @@ func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool, cmd
 	// H extraction now happens in the entry uprobe via 4-step pointer chain.
 	// The offsets are pushed to the BPF config map by pushTLSOffsets below.
 
-	tlsSymbols := []string{"SSL_write", "SSL_write_ex", "gnutls_record_send", "gnutls_record_send2"}
 	attached := false
 
 	// 1-2. The TLS linked into the executable.
@@ -1717,7 +1749,7 @@ func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool, cmd
 		defer m.retainProcess(pid)
 	}
 	if proc != nil {
-		done, exeAttached := m.attachExecutable(proc, cgroupID, tlsSymbols)
+		done, exeAttached := m.attachExecutable(proc, cgroupID, tlsWriteSymbols)
 		if done {
 			return nil
 		}
@@ -1733,7 +1765,7 @@ func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool, cmd
 
 	for _, containerPath := range containerLibs {
 		hostPath := fmt.Sprintf("/proc/%d/root%s", pid, containerPath)
-		libEx, err := link.OpenExecutable(hostPath)
+		libEx, err := openExecutable(hostPath)
 		if err != nil {
 			continue
 		}
@@ -1741,7 +1773,7 @@ func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool, cmd
 		if err != nil {
 			continue
 		}
-		for _, sym := range tlsSymbols {
+		for _, sym := range tlsWriteSymbols {
 			created, err := m.ensureUprobe(m.libUprobe(libEx, file, sym, progSSLWrite), cgroupID)
 			if err != nil {
 				continue
@@ -1818,7 +1850,7 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 	// first instruction, as before: counted (goWriteEntryFallbacks) and
 	// logged, for operators to alert on. The tests run the decoder over
 	// Write as every supported Go release compiles it (go_write_stack_check_test.go).
-	goWriteSym := "crypto/tls.(*Conn).Write"
+	goWriteSym := goTLSWriteSymbol
 	goWriteAddr, goWriteErr := goFuncBodyOffset(p.exePath, goWriteSym)
 	// The Go-specific struct offsets for H extraction go into
 	// go_tls_offset_config before the uprobe is attached: once attached, it
@@ -2002,14 +2034,7 @@ func (m *TLSUprobeManager) attachLibcryptoCipherInit(pid int, p *tlsProcess, cgr
 		return false
 	}
 
-	// OpenSSL 3.x exposes two independent cipher-init entry points:
-	//   - EVP_CipherInit_ex  (1.1+ compat): calls evp_cipher_init_internal directly
-	//   - EVP_CipherInit_ex2 (3.0+):        calls evp_cipher_init_internal directly
-	// Neither wraps the other. OpenSSL's own TLS layer (t1_enc.c, tls13_enc.c)
-	// uses EVP_CipherInit_ex when keying the per-record cipher; new application
-	// code may use _ex2. Hooking both catches any caller path. Double-attach is
-	// safe because the cache write is idempotent for the same EVP_CIPHER_CTX *.
-	cipherInitSymbols := []string{"EVP_CipherInit_ex", "EVP_CipherInit_ex2"}
+	// Both cipher-init entry points (cipherInitSymbols).
 	attached := false
 
 	// 1. Main executable, PID-scoped — for statically-linked OpenSSL (Node.js).
@@ -2042,7 +2067,7 @@ func (m *TLSUprobeManager) attachLibcryptoCipherInit(pid int, p *tlsProcess, cgr
 		}
 		libcryptoFound = true
 		hostPath := fmt.Sprintf("/proc/%d/root%s", pid, containerPath)
-		libEx, err := link.OpenExecutable(hostPath)
+		libEx, err := openExecutable(hostPath)
 		var file fileKey
 		if err == nil {
 			file, err = fileIdentity(hostPath)

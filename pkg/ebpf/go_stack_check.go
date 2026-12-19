@@ -307,16 +307,16 @@ func goFuncBodyOffset(path, symbol string) (uint64, error) {
 		// Not a Go executable: no need to read its symbol table.
 		return 0, fmt.Errorf("%w: %s is not a Go executable", errNotGoFunction, path)
 	}
-	syms, err := f.Symbols()
+	// Looked up, not loaded (elf_scan.go): a Go binary's symbol table is
+	// large.
+	var sym *elf.Symbol
+	err = scanELFSymbols(f, elf.SHT_SYMTAB, []string{symbol}, func(s elf.Symbol) {
+		if sym == nil && elf.ST_TYPE(s.Info) == elf.STT_FUNC {
+			sym = &s
+		}
+	})
 	if err != nil {
 		return 0, fmt.Errorf("reading the symbols of %s: %w", path, err)
-	}
-	var sym *elf.Symbol
-	for i := range syms {
-		if syms[i].Name == symbol && elf.ST_TYPE(syms[i].Info) == elf.STT_FUNC {
-			sym = &syms[i]
-			break
-		}
 	}
 	if sym == nil {
 		return 0, fmt.Errorf("%w: no function %s in %s", errNotGoFunction, symbol, path)

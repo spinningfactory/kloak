@@ -4,6 +4,7 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 )
@@ -313,6 +314,7 @@ func DetectOpenSSLVersion(pid int, libPath string) (version, row string, offsets
 
 // readOpenSSLVersion attempts to find the OpenSSL version string in the
 // library's .rodata section. Looks for patterns like "OpenSSL 3.2.1 ".
+// The sections are read in windows (scanSection): node's .rodata is 52 MB.
 func readOpenSSLVersion(f *elf.File) (string, error) {
 	// Try .rodata first, then .data
 	for _, name := range []string{".rodata", ".data"} {
@@ -320,33 +322,63 @@ func readOpenSSLVersion(f *elf.File) (string, error) {
 		if sec == nil {
 			continue
 		}
-		data, err := sec.Data()
+		if sec.Type == elf.SHT_NOBITS {
+			continue
+		}
+		best, err := findVersionInReader(sec.Open())
 		if err != nil {
 			continue
 		}
-		if v := findVersionInData(data); v != "" {
-			return v, nil
+		if best != "" {
+			return best, nil
 		}
 	}
 
 	// Fallback: check for OpenSSL_version_num symbol
-	syms, err := f.DynamicSymbols()
-	if err == nil {
-		for _, sym := range syms {
-			if sym.Name == "OpenSSL_version_num" && sym.Value != 0 {
-				return readVersionFromSymbol(f, &sym)
-			}
+	var sym *elf.Symbol
+	_ = scanELFSymbols(f, elf.SHT_DYNSYM, []string{"OpenSSL_version_num"}, func(s elf.Symbol) {
+		if sym == nil && s.Value != 0 {
+			sym = &s
 		}
+	})
+	if sym != nil {
+		return readVersionFromSymbol(f, sym)
 	}
 
 	return "", fmt.Errorf("could not determine OpenSSL version")
 }
 
+// opensslVersionSpan bounds the bytes of an "OpenSSL X.Y.Z" string
+// findVersionInData reads: its prefix and up to 20 bytes of version.
+const opensslVersionSpan = 64
+
 // findVersionInData scans a byte slice for "OpenSSL X.Y.Z" patterns.
 func findVersionInData(data []byte) string {
-	prefix := []byte("OpenSSL ")
+	return bestVersionIn(data, len(data), "")
+}
+
+// findVersionInReader is findVersionInData over r's contents, read in
+// windows (scanReader).
+func findVersionInReader(r io.Reader) (string, error) {
 	var best string
-	for i := 0; i+len(prefix)+5 < len(data); i++ {
+	err := scanReader(r, opensslVersionSpan, func(window []byte, last bool) bool {
+		limit := len(window)
+		if !last {
+			// A version starting in the last opensslVersionSpan bytes is
+			// read whole from the next window.
+			limit -= opensslVersionSpan
+		}
+		best = bestVersionIn(window, limit, best)
+		return true
+	})
+	return best, err
+}
+
+// bestVersionIn is findVersionInData for the versions starting before
+// limit in data, best the best found so far.
+func bestVersionIn(data []byte, limit int, best string) string {
+	prefix := []byte("OpenSSL ")
+	for i := 0; i < limit && i+len(prefix)+5 < len(data); i++ {
 		if data[i] != 'O' {
 			continue
 		}
@@ -416,15 +448,23 @@ func readVersionFromSymbol(f *elf.File, sym *elf.Symbol) (string, error) {
 			continue
 		}
 		offset := sym.Value - sec.Addr
-		data, err := sec.Data()
-		if err != nil || offset+4 > uint64(len(data)) {
+		if sec.Type == elf.SHT_NOBITS || offset+4 > sec.Size {
+			continue
+		}
+		// The 4 bytes only, not the section (.text: 40 MB in node).
+		var data [4]byte
+		r := sec.Open()
+		if _, err := r.Seek(int64(offset), io.SeekStart); err != nil {
+			continue
+		}
+		if _, err := io.ReadFull(r, data[:]); err != nil {
 			continue
 		}
 		var num uint32
 		if f.ByteOrder == binary.LittleEndian {
-			num = binary.LittleEndian.Uint32(data[offset:])
+			num = binary.LittleEndian.Uint32(data[:])
 		} else {
-			num = binary.BigEndian.Uint32(data[offset:])
+			num = binary.BigEndian.Uint32(data[:])
 		}
 		if num > 0 {
 			major := (num >> 28) & 0xF

@@ -116,7 +116,16 @@ func TestMain(m *testing.M) {
 	}
 
 	fmt.Println("Kloak deployed and ready. Running tests...")
+	watchCtx, stopWatch := context.WithCancel(context.Background())
+	restarts := watchKloakRestarts(watchCtx)
 	code := m.Run()
+	// A kloak container that restarted in its pod crashed or was killed:
+	// reported (each one when it was seen, above), not a failure.
+	if seen := restarts.report(); len(seen) > 0 {
+		fmt.Printf("%s: %d kloak container restarts during the suite (each reported above, between %q lines)\n",
+			restartMarker, len(seen), restartMarker)
+	}
+	stopWatch()
 
 	teardown()
 	os.Exit(code)

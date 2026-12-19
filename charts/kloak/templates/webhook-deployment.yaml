@@ -39,6 +39,10 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/kloak", "webhook"]
+          # A container that crashes (a Go panic) gets the end of its log
+          # as its termination message: kubectl describe shows why it
+          # restarted after its logs are gone.
+          terminationMessagePolicy: FallbackToLogsOnError
           args:
             - --cert-dir=/certs
             - --max-secret-length={{ include "kloak.bytes" (.Values.secrets.maxLength | default "64Ki") }}
