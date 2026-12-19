@@ -1,7 +1,6 @@
 package ebpf
 
 import (
-	"bytes"
 	"debug/elf"
 	"fmt"
 	"strings"
@@ -162,48 +161,19 @@ var boringSSLSymbolMarkers = []string{"BORINGSSL_", "N4bssl", "EVP_AEAD_CTX_seal
 // isBoringSSL reports whether an ELF is BoringSSL. It checks the symbol tables
 // for BoringSSL-only symbol names (the reliable signal on stripped-of-rodata
 // shared libs) and falls back to scanning .rodata/.data for the textual markers
-// (which the packaged claude binary carries).
+// (which the packaged claude binary carries). Both are read in windows
+// (elf_scan.go), not loaded: a symbol name is looked for in the string table
+// that holds it.
 func isBoringSSL(f *elf.File) bool {
-	for _, syms := range [][]elf.Symbol{symbolsOf(f), dynSymbolsOf(f)} {
-		for i := range syms {
-			name := syms[i].Name
-			for _, m := range boringSSLSymbolMarkers {
-				if strings.Contains(name, m) {
-					return true
-				}
-			}
+	for _, typ := range []elf.SectionType{elf.SHT_SYMTAB, elf.SHT_DYNSYM} {
+		if symbolNamesContainAny(f, typ, boringSSLSymbolMarkers) {
+			return true
 		}
 	}
 	for _, name := range []string{".rodata", ".data"} {
-		sec := f.Section(name)
-		if sec == nil {
-			continue
-		}
-		data, err := sec.Data()
-		if err != nil {
-			continue
-		}
-		for _, m := range boringSSLMarkers {
-			if bytes.Contains(data, []byte(m)) {
-				return true
-			}
+		if sec := f.Section(name); sec != nil && sectionContainsAny(sec, boringSSLMarkers) {
+			return true
 		}
 	}
 	return false
-}
-
-func symbolsOf(f *elf.File) []elf.Symbol {
-	s, err := f.Symbols()
-	if err != nil {
-		return nil
-	}
-	return s
-}
-
-func dynSymbolsOf(f *elf.File) []elf.Symbol {
-	s, err := f.DynamicSymbols()
-	if err != nil {
-		return nil
-	}
-	return s
 }

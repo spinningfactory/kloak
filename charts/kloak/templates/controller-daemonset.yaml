@@ -70,6 +70,10 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/kloak", "controller"]
+          # A container that crashes (a Go panic) gets the end of its log
+          # as its termination message: kubectl describe shows why it
+          # restarted after its logs are gone.
+          terminationMessagePolicy: FallbackToLogsOnError
           args:
             - --enable-ebpf={{ .Values.controller.ebpf.enabled }}
             - --cgroup-path={{ .Values.controller.cgroupPath }}
