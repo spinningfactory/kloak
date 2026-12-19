@@ -136,16 +136,13 @@ func TestEBPFHttp2HpackOverPadding(t *testing.T) {
 }
 
 // e2eHTTP2SecretLengths are the lengths TestEBPFSecretLengthsHTTP2 tries.
-// Longer values are left out: demo-go sends the allowed value twice and the
-// blocked one once, and past ~6 KiB their HPACK encodings no longer fit one
-// 16 KiB HEADERS frame. Go's framer cuts the header block into CONTINUATION
-// frames, so a 9-byte frame header can land inside a placeholder's bytes.
-// TODO(kloak#383): frame-aware matching, which skips the 9-byte frame
-// header between a HEADERS frame and its CONTINUATION frames when it
-// compares and patches a placeholder. Until then this is a documented
-// limit: such a placeholder must go out unpatched, not corrupted
-// (TestXorPathPlaceholderAcrossFrames in pkg/ebpf).
-var e2eHTTP2SecretLengths = []int{8, 12, 64, 127, 128, 129, 1024, 4096}
+// demo-go sends the allowed value twice and the blocked one once: past ~6
+// KiB their HPACK encodings no longer fit one 16 KiB HEADERS frame, and
+// Go's framer cuts the header block into CONTINUATION frames, so 9-byte
+// frame headers land inside the placeholders' bytes (each frame its own
+// TLS write). The data plane rewrites the pieces around them
+// (spinningfactory/kloak#383, frame-aware matching).
+var e2eHTTP2SecretLengths = []int{8, 12, 64, 127, 128, 129, 1024, 4096, 16 << 10, 64 << 10}
 
 // echoedHeader reports whether one of the echoes demo-go printed (the http
 // echo's JSON, {"headers": {...}}, one per line) has the header with exactly

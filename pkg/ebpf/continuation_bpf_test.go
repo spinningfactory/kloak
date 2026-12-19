@@ -42,7 +42,7 @@ func (r *refRecorder) Write(p []byte) (int, error) {
 			for j, b := range x.Key.Prefix {
 				k[j] = byte(b)
 			}
-			refs = append(refs, ref{string(k[:]), x.Gen, x.WriteOff, x.DeltaOff, x.Len})
+			refs = append(refs, refOf(string(k[:]), x))
 		}
 	}
 	r.refs = append(r.refs, refs)
@@ -83,7 +83,7 @@ func (f *verifyFixture) bufferedWrites(t *testing.T, pause time.Duration, payloa
 func (f *verifyFixture) piece(t *testing.T, wire []byte, writeOff, deltaOff, n int) ref {
 	t.Helper()
 	r := f.wantRef(t, wire, writeOff)
-	r.deltaOff, r.len = uint32(deltaOff), uint32(n)
+	r.deltaOff, r.len, r.first = uint32(deltaOff), uint32(n), uint32(n)
 	return r
 }
 

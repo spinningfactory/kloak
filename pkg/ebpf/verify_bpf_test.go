@@ -99,6 +99,21 @@ type ref struct {
 	key                     string
 	gen, writeOff, deltaOff uint32
 	len                     uint32
+	// A reference cut by HTTP framing (struct xor_ref): its first piece's
+	// bytes, every later piece's, and the framing between them. A plain one
+	// has first == len, period and gap 0.
+	first, period uint32
+	gap           uint16
+}
+
+// plainRef is a reference with no gap.
+func plainRef(key string, gen, writeOff, deltaOff, n uint32) ref {
+	return ref{key, gen, writeOff, deltaOff, n, n, 0, 0}
+}
+
+// refOf is the reference x of placeholder key.
+func refOf(key string, x tlsuprobeXorRef) ref {
+	return ref{key, x.Gen, x.WriteOff, x.DeltaOff, x.Len, x.First, x.Period, x.Gap}
 }
 
 // write sends payload in one crypto/tls Write and returns the references
@@ -116,7 +131,7 @@ func (f *verifyFixture) write(t *testing.T, payload []byte) (refs []ref, patches
 		for j, b := range r.Key.Prefix {
 			k[j] = byte(b)
 		}
-		refs = append(refs, ref{string(k[:]), r.Gen, r.WriteOff, r.DeltaOff, r.Len})
+		refs = append(refs, refOf(string(k[:]), r))
 	}
 	return refs, patches
 }
@@ -138,7 +153,7 @@ func (f *verifyFixture) entry(t *testing.T, key []byte) (secretKey, secretValue)
 func (f *verifyFixture) wantRef(t *testing.T, wire []byte, off int) ref {
 	t.Helper()
 	_, v := f.entry(t, wire[:secrets.ShadowPrefixLen])
-	return ref{string(wire[:secrets.ShadowPrefixLen]), v.Gen, uint32(off), 0, uint32(len(wire))}
+	return plainRef(string(wire[:secrets.ShadowPrefixLen]), v.Gen, uint32(off), 0, uint32(len(wire)))
 }
 
 // counters reads the named debug counters.
@@ -266,11 +281,15 @@ func TestXorPathVerifiesHuffmanPlaceholder(t *testing.T) {
 		t.Fatalf("the next character did not change the code's last byte")
 	}
 	const off = 9 // after an HTTP/2 frame header, say
-	payload := append(bytes.Repeat([]byte{0}, off), str...)
+	// More of the header block after the string: a placeholder whose bytes
+	// stop matching within a frame header's reach of the write's end is
+	// taken as cut there by framing (its matching bytes referenced, the
+	// rest left to the next write, as for any cut placeholder).
+	payload := append(append(bytes.Repeat([]byte{0}, off), str...), bytes.Repeat([]byte{'x'}, 16)...)
 
 	before := f.counters(t, verifyCounters...)
 	refs, patches := f.write(t, payload)
-	if want := []ref{{string(code[:secrets.ShadowPrefixLen]), v.Gen, off, 0, uint32(len(code))}}; !slices.Equal(refs, want) {
+	if want := []ref{plainRef(string(code[:secrets.ShadowPrefixLen]), v.Gen, off, 0, uint32(len(code)))}; !slices.Equal(refs, want) {
 		t.Errorf("refs %+v, want %+v", refs, want)
 	}
 	if len(patches) != 1 {
@@ -285,7 +304,13 @@ func TestXorPathVerifiesHuffmanPlaceholder(t *testing.T) {
 	if refs, _ := f.write(t, p); refs != nil {
 		t.Errorf("refs %+v for a code whose last byte differs", refs)
 	}
-	f.checkCounters(t, before, map[string]uint64{"xor_verify_mismatch": 1})
+	// A differing byte that can start framing (a frame header's top length
+	// byte, a chunk's CR) is counted as framing that does not parse.
+	want := map[string]uint64{"xor_verify_mismatch": 1}
+	if c := p[off+len(code)-1]; c == 0 || c == '\r' {
+		want = nil
+	}
+	f.checkCounters(t, before, want)
 }
 
 // TestXorPathVerifyRefusesMissingStore checks that a placeholder whose

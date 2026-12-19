@@ -255,7 +255,7 @@ func (c *tcConn) stage(t *testing.T, writeSeq uint32, membio bool, writeLen int,
 		}
 		e.put(t, c.objs)
 		c.entries = append(c.entries, e)
-		sl.Refs[i] = tlsuprobeXorRef{Key: e.key, Gen: e.gen, WriteOff: uint32(x.off), Len: uint32(len(x.shadow))}
+		sl.Refs[i] = tlsuprobeXorRef{Key: e.key, Gen: e.gen, WriteOff: uint32(x.off), Len: uint32(len(x.shadow)), First: uint32(len(x.shadow))}
 	}
 	publishPending(t, c.objs, k, 0, sl) // cookie 0: not checked (test runs get new sockets)
 }

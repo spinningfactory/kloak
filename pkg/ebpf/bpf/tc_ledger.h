@@ -94,6 +94,7 @@ enum {
   LDG_REFUSED_KEY,     // record refused by the GHASH stage: the write's H is zero
   LDG_PENDING_WAIT_DROP, // segment past the adopted writes while the next one is not readable: dropped
   LDG_RENEWED,         // a slot or write past LEDGER_SLOT_TTL_NS, its generations current: renewed
+  LDG_REFUSED_SPANS,   // record refused: its pieces of the write's references are more than GHASH_JOB_MAX_SPANS
   LDG_MAX,
 };
 
@@ -195,6 +196,21 @@ struct {
 #define LEDGER_PHASE_ENTRY 1 // set by tc_egress_patch
 #define LEDGER_PHASE_GHASH 2 // set before the tail call to the GHASH stage
 
+// ledger_decide's walk over the pieces of a write's references that a record
+// holds (ledger_decide_step): the reference and piece next, and what it found.
+struct ledger_decide_cur {
+  struct ledger_cursor cur;   // the cursor at its header (layout: ledger_pkt.layout)
+  __u32 rec_end;              // write offset after its plaintext
+  __u32 n_refs;               // the write's references
+  __u32 k;                    // reference next
+  __u32 j;                    // its piece next
+  __u32 refs_here;            // references with a piece in the record
+  __u32 first;                // sequence number of the first byte it changes
+  __u32 overflow;             // more pieces than GHASH_JOB_MAX_SPANS
+  __u32 refused;              // the write's refused_refs
+  struct xor_ref refs[XOR_MAX_REFS]; // the write's references
+};
+
 struct ledger_pkt {
   struct ledger_key key;
   __u64 now;
@@ -213,6 +229,7 @@ struct ledger_pkt {
   struct ledger_slot slot; // a slot being adopted
   struct ledger_inbox inbox; // the connection's inbox, as last read (ledger_inbox_read)
   struct ledger_pending_key pk; // the slot being adopted's key
+  struct ledger_decide_cur dc; // ledger_decide's walk over the write's pieces
 };
 
 struct {
@@ -628,8 +645,76 @@ static __always_inline struct ledger_conn *ledger_get(struct __sk_buff *skb,
   return sk ? bpf_sk_storage_get(&ledger_sk, sk, NULL, 0) : NULL;
 }
 
+// Steps of ledger_decide's walk: a piece added, or a reference finished, per
+// step; past GHASH_JOB_MAX_SPANS pieces it stops.
+#define LEDGER_DECIDE_STEPS (XOR_MAX_REFS * (GHASH_JOB_MAX_SPANS + 2) + 1)
+
+struct ledger_decide_ctx {
+  struct ledger_pkt *p;
+  struct ghash_job *job;
+};
+
+// ledger_decide_step takes the record's next piece of the write's
+// references (ledger_decide_cur), as a range of the record and a span of its
+// GHASH job.
+static int ledger_decide_step(__u32 i, struct ledger_decide_ctx *c) {
+  struct ledger_pkt *p = c->p;
+  struct ghash_job *job = c->job;
+  struct ledger_decide_cur *d = &p->dc;
+  struct ledger_rec *r = &p->rec;
+  __u32 k = d->k;
+  if (k >= d->n_refs || k >= XOR_MAX_REFS)
+    return 1;
+  barrier_var(k); // keep the mask: older verifiers lose k's bound
+  const struct xor_ref *ref = &d->refs[k & (XOR_MAX_REFS - 1)];
+  __u32 woff = 0, doff = 0;
+  __u32 plen = xor_ref_piece(ref, d->j, &woff, &doff);
+  int next = plen == 0 || woff >= d->rec_end;
+  struct ledger_piece pc;
+  if (!next) {
+    d->j++;
+    if (!ledger_rec_piece(&d->cur, &p->layout, woff, plen, &pc))
+      return 0;
+    d->refs_here |= 1u << k;
+    if ((d->refused >> k) & 1) {
+      ldg_inc(LDG_REFUSED_TAINT);
+      next = 1;
+    }
+  }
+  if (next) {
+    __u32 nk = k + 1;
+    d->k = nk;
+    if (nk < d->n_refs && nk < XOR_MAX_REFS) {
+      barrier_var(nk);
+      d->j = xor_ref_piece_at(&d->refs[nk & (XOR_MAX_REFS - 1)], d->cur.pt_done);
+    }
+    return 0;
+  }
+  if (r->n_ranges >= XOR_MAX_REFS) {
+    d->overflow = 1; // the uprobe's density rule keeps this from happening
+    return 1;
+  }
+  __u32 n = r->n_ranges & (XOR_MAX_REFS - 1);
+  struct ledger_range *rg = &r->ranges[n];
+  __builtin_memcpy(&rg->key, &ref->key, sizeof(rg->key));
+  rg->gen = ref->gen;
+  rg->delta_off = doff + pc.range_off;
+  rg->len = pc.len;
+  rg->seq = pc.seq;
+  struct ghash_job_span *sp = &job->spans[n];
+  __builtin_memcpy(&sp->key, &ref->key, sizeof(sp->key));
+  sp->gen = ref->gen;
+  sp->delta_off = rg->delta_off;
+  sp->len = pc.len;
+  sp->ct_off = pc.rec_off;
+  r->n_ranges = n + 1;
+  if (ledger_seq_before(pc.seq, d->first))
+    d->first = pc.seq;
+  return 0;
+}
+
 // ledger_decide works out the record at the cursor (layout in p->layout) of the
-// current write: its pieces of w's placeholders. Global function (KLOAK_GLOBAL_FN):
+// current write: its pieces of the write's placeholders. Global function (KLOAK_GLOBAL_FN):
 // verified once on its own rather than per incoming branch state of
 // ledger_follow_step. Returns 1 when its GHASH job is filled (the cursor
 // already past it), 0 when there is nothing to decide or it was refused (the
@@ -656,35 +741,29 @@ KLOAK_GLOBAL_FN int ledger_decide(struct __sk_buff *skb) {
   struct ghash_job *job = bpf_map_lookup_elem(&ghash_job, &z);
   if (!job)
     return 0;
-  for (__u32 k = 0; k < XOR_MAX_REFS; k++) {
-    if (k >= n_refs)
-      break;
-    const struct xor_ref *ref = &w->slot.refs[k];
-    struct ledger_piece pc;
-    if (!ledger_rec_piece(&lc->cur, l, ref->write_off, ref->len, &pc))
-      continue;
-    refs_here |= 1u << k;
-    if ((w->refused_refs >> k) & 1) {
-      ldg_inc(LDG_REFUSED_TAINT);
-      continue;
-    }
-    __u32 n = r->n_ranges & (XOR_MAX_REFS - 1);
-    struct ledger_range *rg = &r->ranges[n];
-    __builtin_memcpy(&rg->key, &ref->key, sizeof(rg->key));
-    rg->gen = ref->gen;
-    rg->delta_off = ref->delta_off + pc.range_off;
-    rg->len = pc.len;
-    rg->seq = pc.seq;
-    struct ghash_job_span *sp = &job->spans[n];
-    __builtin_memcpy(&sp->key, &ref->key, sizeof(sp->key));
-    sp->gen = ref->gen;
-    sp->delta_off = rg->delta_off;
-    sp->len = pc.len;
-    sp->ct_off = pc.rec_off;
-    r->n_ranges = n + 1;
-    if (ledger_seq_before(pc.seq, first))
-      first = pc.seq;
-  }
+  // Each reference's pieces in the record (one for a plain reference; a
+  // reference cut by HTTP framing has a piece per frame or chunk: struct
+  // xor_ref), from the first that ends after the record's first byte. A
+  // bpf_loop: the verifier would walk a loop over references and pieces
+  // once per path through it.
+  struct ledger_decide_cur *d = &p->dc;
+  d->cur = lc->cur;
+  d->rec_end = lc->cur.pt_done + l->pt_len;
+  d->n_refs = n_refs;
+  d->k = 0;
+  d->refused = w->refused_refs;
+  __builtin_memcpy(d->refs, w->slot.refs, sizeof(d->refs));
+  d->j = xor_ref_piece_at(&d->refs[0], lc->cur.pt_done);
+  d->refs_here = 0;
+  d->first = first;
+  d->overflow = 0;
+  struct ledger_decide_ctx dctx = {.p = p, .job = job};
+  bpf_loop(LEDGER_DECIDE_STEPS, ledger_decide_step, &dctx, 0);
+  if (d->k < n_refs && !d->overflow)
+    d->overflow = 1; // the walk did not finish
+  refs_here = d->refs_here;
+  first = d->first;
+  __u32 overflow = d->overflow;
   if (r->n_ranges == 0)
     return 0;
   if (p->decisions >= LEDGER_MAX_DECISIONS_PER_SKB) {
@@ -696,6 +775,10 @@ KLOAK_GLOBAL_FN int ledger_decide(struct __sk_buff *skb) {
   // gets a whole shadow, not a mix).
   __u32 taint = refs_here & ~w->refused_refs;
   w->refused_refs |= refs_here;
+  if (overflow) {
+    ldg_inc(LDG_REFUSED_SPANS);
+    return 0;
+  }
   if (!ledger_rec_untouched(first, lc->sent_end)) {
     ldg_inc(LDG_REFUSED_LATE);
     return 0;
