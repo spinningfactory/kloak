@@ -397,7 +397,7 @@ func TestMemoryBIOCountedAnchor(t *testing.T) {
 			for j := range pv.Refs[0].Key.Prefix {
 				pv.Refs[0].Key.Prefix[j] = int8(want.key[j])
 			}
-			pv.Refs[0].Gen, pv.Refs[0].WriteOff, pv.Refs[0].DeltaOff, pv.Refs[0].Len = want.gen, want.writeOff, want.deltaOff, want.len
+			pv.Refs[0].Gen, pv.Refs[0].WriteOff, pv.Refs[0].DeltaOff, pv.Refs[0].Len, pv.Refs[0].First = want.gen, want.writeOff, want.deltaOff, want.len, want.len
 			pk := tlsuprobeXorPendingKey{Tgid: tgid}
 			if err := f.objs.XorPending.Put(&pk, &pv); err != nil {
 				t.Fatal(err)

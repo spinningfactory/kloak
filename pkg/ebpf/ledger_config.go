@@ -46,8 +46,8 @@ const (
 
 // LedgerPendingEntryBytes is about what one ledger_pending entry takes in
 // the kernel, reserved at load (the map is preallocated): the 48-byte
-// element header, the 48-byte key and the 160-byte struct ledger_slot.
-const LedgerPendingEntryBytes = 256
+// element header, the 48-byte key and the 208-byte struct ledger_slot.
+const LedgerPendingEntryBytes = 304
 
 // LedgerConfig sizes the tc ledger. The zero value is the defaults.
 type LedgerConfig struct {

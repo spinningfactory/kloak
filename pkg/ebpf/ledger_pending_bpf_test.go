@@ -66,7 +66,7 @@ func newQueuedWrites(t *testing.T, f *ledgerFixture, rng *rand.Rand, vers uint16
 		sl := tlsuprobeLedgerSlot{CreatedAt: monotonicNow(t), H: q.c.h, WriteSeq: r.seq, WriteLen: uint32(writeLen),
 			Version: vers, NonceLen: uint8(q.c.explicitNonceLen()), N_refs: 1}
 		sl.Refs[0] = tlsuprobeXorRef{Key: q.e.key, Gen: q.e.gen, WriteOff: uint32(off), DeltaOff: uint32(deltaOff),
-			Len: uint32(end - off)}
+			Len: uint32(end - off), First: uint32(end - off)}
 		deltaOff += end - off
 		q.recs = append(q.recs, r)
 		q.want = append(q.want, want)
@@ -403,6 +403,53 @@ func TestKprobePendingFull(t *testing.T) {
 	c.write(t, append([]byte("k: "), b...))
 	f.checkDeltas(t, before, map[string]uint64{"ledger_publish": 1, "ledger_pending_full": 1,
 		"ledger_pending_cont": 1, "xor_cont_match": 1})
+
+	in, ok := f.inbox(t, c)
+	if !ok || in.NextSeq != 2 {
+		t.Fatalf("inbox: %v, next_seq %d: want the third write only, as seq 1", ok, in.NextSeq)
+	}
+	if got, want := slotRefs(&in, 1), []ref{f.wantRef(t, b, 3)}; !slicesEqual(got, want) {
+		t.Errorf("refs %+v, want %+v", got, want)
+	}
+	if in.Poison.Gen != 0 {
+		t.Errorf("poison %+v left after a write that does not continue it", in.Poison)
+	}
+}
+
+// TestKprobePendingFullFramed: as TestKprobePendingFull, for a placeholder a
+// chunked body cuts: the write the pool refused ends with its first piece,
+// and the next one continues it behind the chunk-size line (its reference at
+// write_off > 0). That rest is not published either.
+func TestKprobePendingFullFramed(t *testing.T) {
+	f := newInboxFixture(t, shadowSnapshot(t, realOfLen(3000), realOfLen(64)))
+	a, b := []byte(f.secrets[0].Shadow), []byte(f.secrets[1].Shadow)
+	c := f.dial(t, true)
+
+	var filler []tlsuprobeLedgerPendingKey
+	for i := uint64(1); ; i++ {
+		pk := tlsuprobeLedgerPendingKey{Conn: tlsuprobeLedgerKey{SrcPort: 1, CgroupId: 0x383}, Epoch: 1, Seq: i}
+		if err := f.objs.LedgerPending.Update(&pk, &tlsuprobeLedgerSlot{Seq: i}, ciliumebpf.UpdateNoExist); err != nil {
+			break
+		}
+		filler = append(filler, pk)
+	}
+	empty := func() {
+		for i := range filler {
+			_ = f.objs.LedgerPending.Delete(&filler[i])
+		}
+	}
+	t.Cleanup(empty)
+
+	names := []string{"ledger_publish", "ledger_pending_full", "ledger_pending_cont", "xor_framed_chunked"}
+	before := f.counters(t, names...)
+	cut := 1000
+	rest := a[cut:]
+	c.write(t, append([]byte(fmt.Sprintf("%x\r\n", cut)), a[:cut]...))
+	empty()
+	c.write(t, append([]byte(fmt.Sprintf("\r\n%x\r\n", len(rest))), append(append([]byte{}, rest...), "\r\n"...)...))
+	c.write(t, append([]byte("k: "), b...))
+	f.checkDeltas(t, before, map[string]uint64{"ledger_publish": 1, "ledger_pending_full": 1,
+		"ledger_pending_cont": 1, "xor_framed_chunked": 1})
 
 	in, ok := f.inbox(t, c)
 	if !ok || in.NextSeq != 2 {

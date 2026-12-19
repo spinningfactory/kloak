@@ -2314,6 +2314,254 @@ static void test_vip_socket_check(void) {
   assert(vip_socket_check(api, api_len, api, 16, real6, tail, 443, 443) == VIP_SOCK_DENY_ADDR);
 }
 
+// ============================================================================
+// frame_gap_step (HTTP framing inside a placeholder)
+// ============================================================================
+
+// gap_feed runs frame_gap_step over b[0..n) and returns the first result
+// that is not FRAME_GAP_MORE (FRAME_GAP_MORE if none), with *used the bytes
+// taken up to and including it.
+static int gap_feed(struct frame_gap *g, const __u8 *b, __u32 n, __u32 *used) {
+  for (__u32 i = 0; i < n; i++) {
+    int r = frame_gap_step(g, b[i]);
+    if (r != FRAME_GAP_MORE) {
+      *used = i + 1;
+      return r;
+    }
+  }
+  *used = n;
+  return FRAME_GAP_MORE;
+}
+
+static __u32 h2_hdr(__u8 *b, __u32 len, __u8 type, __u8 flags, __u32 sid) {
+  b[0] = len >> 16;
+  b[1] = len >> 8;
+  b[2] = len;
+  b[3] = type;
+  b[4] = flags;
+  b[5] = sid >> 24;
+  b[6] = sid >> 16;
+  b[7] = sid >> 8;
+  b[8] = sid;
+  return 9;
+}
+
+static int gap_run(const __u8 *b, __u32 n, __u8 kind, __u32 sid, __u8 zeros,
+                   struct frame_gap *g, __u32 *used) {
+  frame_gap_begin(g, kind, sid, zeros);
+  return gap_feed(g, b, n, used);
+}
+
+static void test_frame_gap_h2_data(void) {
+  __u8 b[FRAME_GAP_MAX];
+  struct frame_gap g;
+  __u32 used, n = h2_hdr(b, 16384, H2_FRAME_DATA, 0, 1);
+  assert(gap_run(b, n, FRAME_KIND_NONE, 0, 0, &g, &used) == FRAME_GAP_OK);
+  assert(used == 9 && g.pos == 9 && g.val == 16384 && g.kind == FRAME_KIND_H2_DATA);
+  assert(g.sid == 1 && !g.last && g.pad == 0);
+  // The run's stream and kind, END_STREAM.
+  n = h2_hdr(b, 32, H2_FRAME_DATA, H2_FLAG_END_STREAM, 3);
+  assert(gap_run(b, n, FRAME_KIND_H2_DATA, 3, 0, &g, &used) == FRAME_GAP_OK);
+  assert(g.val == 32 && g.last);
+  // Another stream's DATA frame.
+  n = h2_hdr(b, 16384, H2_FRAME_DATA, 0, 5);
+  assert(gap_run(b, n, FRAME_KIND_H2_DATA, 3, 0, &g, &used) == FRAME_GAP_STREAM);
+  // A frame size raised by SETTINGS (1 MiB) is read from the header.
+  n = h2_hdr(b, 1 << 20, H2_FRAME_DATA, 0, 1);
+  assert(gap_run(b, n, FRAME_KIND_NONE, 0, 0, &g, &used) == FRAME_GAP_OK && g.val == 1u << 20);
+}
+
+static void test_frame_gap_h2_padded(void) {
+  __u8 b[FRAME_GAP_MAX];
+  struct frame_gap g;
+  __u32 used, n = h2_hdr(b, 100, H2_FRAME_DATA, H2_FLAG_PADDED, 1);
+  b[n++] = 10; // pad length
+  assert(gap_run(b, n, FRAME_KIND_H2_DATA, 1, 0, &g, &used) == FRAME_GAP_OK);
+  assert(used == 10 && g.val == 89 && g.pad == 10);
+  // The next gap starts with the 10 zero bytes of padding.
+  __u8 c[FRAME_GAP_MAX] = {0};
+  n = 10 + h2_hdr(c + 10, 50, H2_FRAME_DATA, 0, 1);
+  assert(gap_run(c, n, FRAME_KIND_H2_DATA, 1, 10, &g, &used) == FRAME_GAP_OK);
+  assert(used == 19 && g.val == 50);
+  c[3] = 1; // padding that is not zero
+  assert(gap_run(c, n, FRAME_KIND_H2_DATA, 1, 10, &g, &used) == FRAME_GAP_BAD && used == 4);
+  // Padding that leaves no payload.
+  n = h2_hdr(b, 11, H2_FRAME_DATA, H2_FLAG_PADDED, 1);
+  b[n++] = 10;
+  assert(gap_run(b, n, FRAME_KIND_H2_DATA, 1, 0, &g, &used) == FRAME_GAP_BAD);
+  // Padding longer than a gap may hold.
+  __u8 z[FRAME_GAP_MAX] = {0};
+  assert(gap_run(z, FRAME_GAP_MAX, FRAME_KIND_H2_DATA, 1, 200, &g, &used) == FRAME_GAP_MORE);
+  assert(frame_gap_step(&g, 0) == FRAME_GAP_LONG);
+}
+
+static void test_frame_gap_h2_control(void) {
+  __u8 b[FRAME_GAP_MAX];
+  struct frame_gap g;
+  __u32 used, n = 0;
+  // SETTINGS ACK, then DATA (every client at a body's 64 KiB, measured).
+  n += h2_hdr(b + n, 0, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0);
+  n += h2_hdr(b + n, 1, H2_FRAME_DATA, 0, 1);
+  assert(gap_run(b, n, FRAME_KIND_H2_DATA, 1, 0, &g, &used) == FRAME_GAP_OK);
+  assert(used == 18 && g.val == 1);
+  // WINDOW_UPDATE, PING, SETTINGS (one parameter), then DATA.
+  n = h2_hdr(b, 4, H2_FRAME_WINDOW_UPDATE, 0, 0);
+  memset(b + n, 0x01, 4);
+  n += 4;
+  n += h2_hdr(b + n, 8, H2_FRAME_PING, 0, 0);
+  memset(b + n, 0xab, 8);
+  n += 8;
+  n += h2_hdr(b + n, 6, H2_FRAME_SETTINGS, 0, 0);
+  memset(b + n, 0, 6);
+  n += 6;
+  __u32 at = n;
+  n += h2_hdr(b + n, 16384, H2_FRAME_DATA, 0, 1);
+  assert(gap_run(b, n, FRAME_KIND_NONE, 0, 0, &g, &used) == FRAME_GAP_OK);
+  assert(used == n && g.kind == FRAME_KIND_H2_DATA && g.ctrl == 3);
+  // A fourth control frame.
+  __u8 c[FRAME_GAP_MAX];
+  __u32 m = 0;
+  for (int i = 0; i < 4; i++)
+    m += h2_hdr(c + m, 0, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0);
+  assert(gap_run(c, m, FRAME_KIND_H2_DATA, 1, 0, &g, &used) == FRAME_GAP_LONG && used == 36);
+  // Bad control frames.
+  m = h2_hdr(c, 0, H2_FRAME_SETTINGS, H2_FLAG_ACK, 1); // stream 1
+  assert(gap_run(c, m, FRAME_KIND_H2_DATA, 1, 0, &g, &used) == FRAME_GAP_BAD);
+  m = h2_hdr(c, 6, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0); // ACK with a payload
+  assert(gap_run(c, m, FRAME_KIND_H2_DATA, 1, 0, &g, &used) == FRAME_GAP_BAD);
+  m = h2_hdr(c, 4, H2_FRAME_PING, 0, 0); // PING is 8 bytes
+  assert(gap_run(c, m, FRAME_KIND_H2_DATA, 1, 0, &g, &used) == FRAME_GAP_BAD);
+  // No control frame inside a header block.
+  m = h2_hdr(c, 0, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0);
+  assert(gap_run(c, m, FRAME_KIND_H2_CONT, 1, 0, &g, &used) == FRAME_GAP_BAD && used == 4);
+  m += h2_hdr(c + m, 100, H2_FRAME_CONTINUATION, 0, 1);
+  assert(gap_run(c, m, FRAME_KIND_NONE, 0, 0, &g, &used) == FRAME_GAP_BAD && used == 13);
+  (void)at;
+}
+
+static void test_frame_gap_h2_continuation(void) {
+  __u8 b[FRAME_GAP_MAX];
+  struct frame_gap g;
+  __u32 used, n = h2_hdr(b, 16384, H2_FRAME_CONTINUATION, 0, 1);
+  assert(gap_run(b, n, FRAME_KIND_NONE, 0, 0, &g, &used) == FRAME_GAP_OK);
+  assert(g.kind == FRAME_KIND_H2_CONT && g.val == 16384 && !g.last);
+  n = h2_hdr(b, 77, H2_FRAME_CONTINUATION, H2_FLAG_END_HEADERS, 1);
+  assert(gap_run(b, n, FRAME_KIND_H2_CONT, 1, 0, &g, &used) == FRAME_GAP_OK && g.last);
+  // Wrong kind, wrong stream, bad flags, the reserved bit, stream 0.
+  n = h2_hdr(b, 16384, H2_FRAME_DATA, 0, 1);
+  assert(gap_run(b, n, FRAME_KIND_H2_CONT, 1, 0, &g, &used) == FRAME_GAP_BAD);
+  n = h2_hdr(b, 16384, H2_FRAME_CONTINUATION, 0, 1);
+  assert(gap_run(b, n, FRAME_KIND_H2_DATA, 1, 0, &g, &used) == FRAME_GAP_BAD);
+  assert(gap_run(b, n, FRAME_KIND_H2_CONT, 3, 0, &g, &used) == FRAME_GAP_STREAM);
+  n = h2_hdr(b, 16384, H2_FRAME_CONTINUATION, H2_FLAG_PADDED, 1);
+  assert(gap_run(b, n, FRAME_KIND_H2_CONT, 1, 0, &g, &used) == FRAME_GAP_BAD && used == 5);
+  n = h2_hdr(b, 16384, H2_FRAME_CONTINUATION, 0, 0x80000001u);
+  assert(gap_run(b, n, FRAME_KIND_H2_CONT, 1, 0, &g, &used) == FRAME_GAP_BAD && used == 6);
+  n = h2_hdr(b, 16384, H2_FRAME_CONTINUATION, 0, 0);
+  assert(gap_run(b, n, FRAME_KIND_NONE, 0, 0, &g, &used) == FRAME_GAP_BAD && used == 9);
+  n = h2_hdr(b, 0, H2_FRAME_CONTINUATION, 0, 1); // no payload
+  assert(gap_run(b, n, FRAME_KIND_H2_CONT, 1, 0, &g, &used) == FRAME_GAP_BAD);
+}
+
+static void test_frame_gap_h2_interleaved(void) {
+  __u8 b[FRAME_GAP_MAX];
+  struct frame_gap g;
+  __u32 used;
+  const __u8 types[] = {H2_FRAME_HEADERS, 0x2, 0x3, 0x5, 0x7, 0xa, 0x10};
+  for (unsigned i = 0; i < sizeof(types); i++) {
+    __u32 n = h2_hdr(b, 20, types[i], 0, 3);
+    assert(gap_run(b, n, FRAME_KIND_H2_DATA, 1, 0, &g, &used) == FRAME_GAP_INTERLEAVED);
+    assert(used == 4);
+  }
+}
+
+static void test_frame_gap_chunked(void) {
+  struct frame_gap g;
+  __u32 used;
+  const char *a = "\r\n4000\r\n";
+  assert(gap_run((const __u8 *)a, 8, FRAME_KIND_NONE, 0, 0, &g, &used) == FRAME_GAP_OK);
+  assert(used == 8 && g.kind == FRAME_KIND_CHUNKED && g.val == 0x4000);
+  const char *e = "\r\nfff4 ;name=\"v\\\" x\"\t;n2\r\n";
+  __u32 el = (__u32)strlen(e);
+  assert(gap_run((const __u8 *)e, el, FRAME_KIND_CHUNKED, 0, 0, &g, &used) == FRAME_GAP_OK);
+  assert(used == el && g.val == 0xfff4);
+  const char *u = "\r\n1A2b3C4d\r\n"; // 8 digits, mixed case
+  assert(gap_run((const __u8 *)u, 12, FRAME_KIND_CHUNKED, 0, 0, &g, &used) == FRAME_GAP_OK);
+  assert(g.val == 0x1a2b3c4d);
+  // Malformed lines.
+  const char *bad[] = {"\r\n\r\n", "\n4000\r\n", "\r4000\r\n", "\r\n4000\n",
+                       "\r\n123456789\r\n", "\r\n40 00\r\n", "\r\nx\r\n",
+                       "\r\n40;\x01\r\n", "\r\n40\r\r"};
+  for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    __u32 n = (__u32)strlen(bad[i]);
+    int r = gap_run((const __u8 *)bad[i], n, FRAME_KIND_CHUNKED, 0, 0, &g, &used);
+    assert(r == FRAME_GAP_BAD);
+  }
+  // The last chunk: the value cannot go on.
+  assert(gap_run((const __u8 *)"\r\n0\r\n", 5, FRAME_KIND_CHUNKED, 0, 0, &g, &used) == FRAME_GAP_END);
+  // An HTTP/2 header in a chunked run.
+  __u8 b[9];
+  h2_hdr(b, 16384, H2_FRAME_DATA, 0, 1);
+  assert(gap_run(b, 9, FRAME_KIND_CHUNKED, 0, 0, &g, &used) == FRAME_GAP_BAD && used == 1);
+  // A chunk line in an HTTP/2 run is a frame header that does not parse.
+  assert(gap_run((const __u8 *)a, 8, FRAME_KIND_H2_DATA, 1, 0, &g, &used) != FRAME_GAP_OK);
+  // Too long an extension.
+  char lng[FRAME_GAP_MAX + 8];
+  memset(lng, 'x', sizeof(lng));
+  memcpy(lng, "\r\n10;", 5);
+  assert(gap_run((const __u8 *)lng, sizeof(lng), FRAME_KIND_CHUNKED, 0, 0, &g, &used) == FRAME_GAP_LONG);
+  assert(used == FRAME_GAP_MAX + 1);
+}
+
+// A gap cut anywhere resumes from its state, byte for byte the same as whole.
+static void test_frame_gap_resume(void) {
+  __u8 b[FRAME_GAP_MAX];
+  __u32 n = 0;
+  n += h2_hdr(b + n, 0, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0);
+  n += h2_hdr(b + n, 200, H2_FRAME_DATA, H2_FLAG_PADDED, 7);
+  b[n++] = 3;
+  for (__u32 cut = 0; cut <= n; cut++) {
+    struct frame_gap g, h;
+    __u32 used;
+    frame_gap_begin(&g, FRAME_KIND_NONE, 0, 0);
+    assert(gap_feed(&g, b, cut, &used) == FRAME_GAP_MORE || cut == n);
+    h = g; // carried to the next write
+    int r = gap_feed(&h, b + cut, n - cut, &used);
+    if (cut < n)
+      assert(r == FRAME_GAP_OK && used == n - cut);
+    assert(h.val == 196 && h.pad == 3 && h.sid == 7 && h.pos == n);
+  }
+  const char *c = "\r\n8000;a=b\r\n";
+  __u32 cl = (__u32)strlen(c);
+  for (__u32 cut = 0; cut < cl; cut++) {
+    struct frame_gap g;
+    __u32 used;
+    frame_gap_begin(&g, FRAME_KIND_NONE, 0, 0);
+    assert(gap_feed(&g, (const __u8 *)c, cut, &used) == FRAME_GAP_MORE);
+    assert(gap_feed(&g, (const __u8 *)c + cut, cl - cut, &used) == FRAME_GAP_OK);
+    assert(g.val == 0x8000 && g.kind == FRAME_KIND_CHUNKED);
+  }
+}
+
+// Random bytes almost never parse as a gap (the false-accept bound in
+// notes/framing-design.md counts on that).
+static void test_frame_gap_random(void) {
+  __u32 x = 12345, ok = 0, trials = 2000000;
+  for (__u32 t = 0; t < trials; t++) {
+    __u8 b[FRAME_GAP_MAX];
+    for (int i = 0; i < FRAME_GAP_MAX; i++) {
+      x = x * 1103515245u + 12345u;
+      b[i] = x >> 16;
+    }
+    struct frame_gap g;
+    __u32 used;
+    if (gap_run(b, FRAME_GAP_MAX, FRAME_KIND_NONE, 0, 0, &g, &used) == FRAME_GAP_OK)
+      ok++;
+  }
+  printf("(%u of %u parse) ", ok, trials);
+  assert(ok * 4096u < trials); // under 2^-12
+}
+
 int main(void) {
   printf("parse_http_host:\n");
   RUN_TEST(test_parse_host_basic);
@@ -2400,6 +2648,16 @@ int main(void) {
   RUN_TEST(test_ghash_block_chunks);
   RUN_TEST(test_ghash_ring_spans);
   RUN_TEST(test_ghash_store_spans_vs_definition);
+
+  printf("frame_gap_step (HTTP framing in a placeholder):\n");
+  RUN_TEST(test_frame_gap_h2_data);
+  RUN_TEST(test_frame_gap_h2_padded);
+  RUN_TEST(test_frame_gap_h2_control);
+  RUN_TEST(test_frame_gap_h2_continuation);
+  RUN_TEST(test_frame_gap_h2_interleaved);
+  RUN_TEST(test_frame_gap_chunked);
+  RUN_TEST(test_frame_gap_resume);
+  RUN_TEST(test_frame_gap_random);
 
   printf("tls_parse_sni (SNI check):\n");
   RUN_TEST(test_sni_go);
