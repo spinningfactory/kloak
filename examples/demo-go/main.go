@@ -51,6 +51,11 @@ func main() {
 	// token, not also as X-Secret-Allowed: a long token (a JWT) and the
 	// blocked secret then still fit one HTTP/2 HEADERS frame (16 KiB).
 	authOnly := os.Getenv("AUTH_HEADER_ONLY") == "true"
+	// Optional, test-only: POST the allowed secret as the request body,
+	// streamed (no Content-Length: chunked over HTTP/1.1, DATA frames over
+	// HTTP/2), and not in a header. The e2e suite checks that a long
+	// secret cut by the chunk-size lines or frame headers arrives whole.
+	bodySecret := os.Getenv("BODY_SECRET") == "true"
 
 	targetURL := os.Getenv("TARGET_URL")
 	if targetURL == "" {
@@ -127,17 +132,25 @@ func main() {
 	send := func() {
 		fmt.Printf("\n--- Request #%d ---\n", requestCount.Add(1))
 
-		req, err := http.NewRequest("GET", targetURL, nil)
+		method, reqBody := "GET", io.Reader(nil)
+		if bodySecret {
+			// A plain io.Reader (no WriteTo, no length): net/http copies
+			// it 32 KiB at a time, as an application streaming a body.
+			method, reqBody = "POST", struct{ io.Reader }{strings.NewReader(keyAllowed)}
+		}
+		req, err := http.NewRequest(method, targetURL, reqBody)
 		if err != nil {
 			log.Printf("Error creating request: %v", err)
 			return
 		}
 
-		if !authOnly {
+		if !authOnly && !bodySecret {
 			req.Header.Set("X-Secret-Allowed", keyAllowed)
 		}
 		req.Header.Set("X-Secret-Blocked", keyBlocked)
-		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", keyAllowed))
+		if !bodySecret {
+			req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", keyAllowed))
+		}
 		if allowedSuffix != "" {
 			req.Header.Set("X-Secret-Suffixed", keyAllowed+allowedSuffix)
 		}

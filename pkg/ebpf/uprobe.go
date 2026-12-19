@@ -1737,6 +1737,7 @@ func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool, cmd
 	// The offsets are pushed to the BPF config map by pushTLSOffsets below.
 
 	attached := false
+	exeAttached := false // SSL_write attached in the executable
 
 	// 1-2. The TLS linked into the executable.
 	proc := cmd
@@ -1749,7 +1750,8 @@ func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool, cmd
 		defer m.retainProcess(pid)
 	}
 	if proc != nil {
-		done, exeAttached := m.attachExecutable(proc, cgroupID, tlsWriteSymbols)
+		var done bool
+		done, exeAttached = m.attachExecutable(proc, cgroupID, tlsWriteSymbols)
 		if done {
 			return nil
 		}
@@ -1797,12 +1799,14 @@ func (m *TLSUprobeManager) attachTLS(pid int, cgroupID uint64, withExe bool, cmd
 		// tls_strategy[(cgroup, exe)] = STRATEGY_LIBCRYPTO_HOOK so SSL_write
 		// routes through h_extract → cache lookup. Otherwise (BoringSSL,
 		// statically linked) leave strategy at 0 (default) — the binary stays
-		// on the kprobe-walks-chain path. Without the executable (a
-		// container's command that could not be resolved before it starts),
-		// the hooks are attached but the strategy is left to the command's
-		// exec event, which knows what the command is (a Bun binary must
-		// stay on the kprobe walk).
-		if m.attachLibcryptoCipherInit(pid, proc, cgroupID, containerLibs) && proc != nil {
+		// on the kprobe-walks-chain path. An executable that carries its own
+		// TLS (exeAttached: node's bundled OpenSSL) stays on the kprobe walk
+		// too: the hooked libcrypto.so is not the one its SSL_write uses.
+		// Without the executable (a container's command that could not be
+		// resolved before it starts), the hooks are attached but the
+		// strategy is left to the command's exec event, which knows what the
+		// command is (a Bun binary must stay on the kprobe walk).
+		if m.attachLibcryptoCipherInit(pid, proc, cgroupID, containerLibs) && proc != nil && !exeAttached {
 			key := tlsuprobeTlsBinaryKey{CgroupId: cgroupID, ExeInode: proc.exeFile.ino}
 			strategyVal := strategyLibcryptoHook
 			if err := m.objs.TlsStrategy.Update(&key, &strategyVal, 0); err != nil {
@@ -1999,27 +2003,20 @@ func (m *TLSUprobeManager) processUsesBoringSSL(pid int, containerLibs []string,
 // Returns true if any attach point succeeded, in which case the caller marks
 // the process's binary as STRATEGY_LIBCRYPTO_HOOK.
 //
-// Tries two attach points:
+// It attaches each libcrypto.so found in containerLibs, system-wide: apps
+// that dynamically link to system libcrypto (curl, python, ruby, ...).
+// System-wide because the BPF cgroup filter narrows it to tracked
+// containers and one attach covers every process linking the same .so copy.
 //
-//  1. The main executable of p (when the attach looks at it), PID-scoped.
-//     This catches apps that statically link OpenSSL into the binary — most
-//     notably Node.js, which bundles OpenSSL 3.x inside the `node` ELF and
-//     exports EVP_CipherInit_ex / _ex2 directly. PID-scoped because the exe
-//     is the process's own, and we don't want the hook firing for unrelated
-//     copies on the host.
-//
-//  2. Each libcrypto.so found in containerLibs, system-wide. This catches
-//     apps that dynamically link to system libcrypto (curl, python, ruby,
-//     ...). System-wide because the BPF cgroup filter narrows it to tracked
-//     containers and one attach covers every process linking the same .so
-//     copy.
-//
-// Order matters only for log clarity — both attach points fire independently
-// and double-attach for the same EVP_CIPHER_CTX is idempotent at the cache.
-//
-// BoringSSL apps that don't expose EVP_CipherInit_ex anywhere (rare in
-// practice — Node.js publishes as OpenSSL despite the historical "uses
-// BoringSSL" reputation) stay on STRATEGY_KPROBE_WALK.
+// An executable that statically links OpenSSL (node) is not hooked: it
+// stays on STRATEGY_KPROBE_WALK, which reads H from the cipher context at
+// each write. On the hook path, a node process attached after it started
+// (no NRI: the exec event or the pod reconciler attaches it) had every
+// connection's H refused by bpf_h_extract (h_extract_cache_miss, nothing
+// rewritten), while the kprobe walk rewrites it in every mode; node was on
+// the walk all along, taken for BoringSSL until isBoringSSL stopped reading
+// its bundled JavaScript. TODO(kloak#383): find why bpf_h_extract's live
+// walk fails for node's OpenSSL 3.5 where the kprobe walk succeeds.
 func (m *TLSUprobeManager) attachLibcryptoCipherInit(pid int, p *tlsProcess, cgroupID uint64, containerLibs []string) bool {
 	// BoringSSL must stay on STRATEGY_KPROBE_WALK. Its libcrypto also exports
 	// EVP_CipherInit_ex, but BoringSSL's cipher init does NOT populate the
@@ -2037,28 +2034,7 @@ func (m *TLSUprobeManager) attachLibcryptoCipherInit(pid int, p *tlsProcess, cgr
 	// Both cipher-init entry points (cipherInitSymbols).
 	attached := false
 
-	// 1. Main executable, PID-scoped — for statically-linked OpenSSL (Node.js).
-	if p != nil {
-		exeAttached := false
-		for _, sym := range cipherInitSymbols {
-			created, err := m.ensureUprobe(m.exeUprobe(p, sym, 0, progEVPCipherInit), cgroupID)
-			if err != nil {
-				continue
-			}
-			if created {
-				m.log.Debugw("Attached EVP_CipherInit hooks (main exe, PID-scoped)",
-					"pid", pid, "symbol", sym)
-			}
-			attached = true
-			exeAttached = true
-		}
-		if !exeAttached {
-			m.log.Debugw("Main exe has no EVP_CipherInit symbols — likely dynamically links libcrypto",
-				"pid", pid)
-		}
-	}
-
-	// 2. libcrypto.so libraries, system-wide — for dynamically-linked apps.
+	// libcrypto.so libraries, system-wide — for dynamically-linked apps.
 	libcryptoFound := false
 	for _, containerPath := range containerLibs {
 		base := filepath.Base(containerPath)
@@ -2099,7 +2075,7 @@ func (m *TLSUprobeManager) attachLibcryptoCipherInit(pid int, p *tlsProcess, cgr
 	}
 
 	if !attached && !libcryptoFound {
-		m.log.Debugw("No libcrypto.so and no exe symbols — staying on KPROBE_WALK",
+		m.log.Debugw("No libcrypto.so — staying on KPROBE_WALK",
 			"pid", pid, "containerLibs", containerLibs)
 	}
 

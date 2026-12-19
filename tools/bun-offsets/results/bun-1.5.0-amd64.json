@@ -1,0 +1,20 @@
+{
+  "version": "1.5.0",
+  "arch": "amd64",
+  "chain": "bun",
+  "ssl_write_offset": 52242544,
+  "boringssl": {
+    "SSLToS3": 48,
+    "S3ToAEAD": 272,
+    "S3ToVersion": 208,
+    "AEADToAESKey": 288,
+    "SSLToWBIO": 32,
+    "BIOToNum": 40,
+    "S3ToClientRandom": 48,
+    "SSLToMaxSendFragment": 16,
+    "S3ToWriteSequence": 8,
+    "S3ToUnreportedBytes": 144,
+    "S3ToPendingWrite": 152,
+    "AEADToFixedNonce": 584
+  }
+}

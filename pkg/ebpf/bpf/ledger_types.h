@@ -30,15 +30,138 @@
 // "Placeholder reference"). Its delta bytes are
 // secret_chunks[(key, gen, (delta_off + i) / 256)].delta[(delta_off + i) % 256];
 // the delta itself never leaves the secret store.
+//
+// HTTP framing can cut a placeholder into pieces (HTTP/2 frame headers,
+// chunk-size lines between them: notes/framing-design.md). A regular run of
+// pieces is one reference: piece 0 is the first `first` bytes at write_off,
+// then every later piece is `period` bytes (the last one fewer), `gap` write
+// bytes after the one before. The gap bytes are framing: never patched. A
+// plain reference (no gap) has first == len, period == gap == 0.
 struct xor_ref {
   struct secret_key key; // store entry (raw or HPACK-Huffman), secret_chunks key
   __u32 gen;             // generation the uprobe verified the placeholder against (never 0)
   __u32 write_off;       // offset of the first patched byte in the write's plaintext
   __u32 delta_off;       // offset of that byte in the entry's delta
                          // (0 unless the placeholder began in an earlier write)
-  __u32 len;             // bytes to patch in this write, >= 1
+  __u32 len;             // delta bytes to patch in this write, over all the pieces, >= 1
+  __u32 first;           // bytes of the first piece, 1 .. len (len: plain)
+  __u32 period;          // bytes of each later piece but the last; 0: plain
+  __u16 gap;             // write bytes between two pieces; 0: plain
+  __u16 _pad;            // 0
 };
-_Static_assert(sizeof(struct xor_ref) == 24, "xor_ref layout");
+_Static_assert(sizeof(struct xor_ref) == 36, "xor_ref layout");
+
+// Plaintext bytes of a TLS record at most (RFC 8446 §5.1, RFC 5246 §6.2.1):
+// a record overlaps at most this many bytes of a write.
+#define TLS_MAX_PLAINTEXT 16384
+
+// xor_ref_plain fills r as a plain reference.
+HELPER_INLINE void xor_ref_plain(struct xor_ref *r, __u32 write_off,
+                                 __u32 delta_off, __u32 len) {
+  r->write_off = write_off;
+  r->delta_off = delta_off;
+  r->len = len;
+  r->first = len;
+  r->period = 0;
+  r->gap = 0;
+  r->_pad = 0;
+}
+
+// xor_ref_pieces returns r's pieces; 0 for a reference that is not well
+// formed (xor_ref_valid).
+HELPER_INLINE __u32 xor_ref_pieces(const struct xor_ref *r) {
+  if (r->len == 0 || r->first == 0 || r->first > r->len)
+    return 0;
+  if (r->first == r->len)
+    return 1;
+  if (r->period == 0 || r->gap == 0)
+    return 0;
+  return 1 + (r->len - r->first + r->period - 1) / r->period;
+}
+
+// xor_ref_extent returns the write bytes r spans, gaps between its pieces
+// included: [write_off, write_off + extent). 0 when not well formed.
+HELPER_INLINE __u32 xor_ref_extent(const struct xor_ref *r) {
+  __u32 n = xor_ref_pieces(r);
+  if (n == 0)
+    return 0;
+  return r->len + (n - 1) * (__u32)r->gap;
+}
+
+// xor_ref_valid reports whether r is well formed and lies within a write of
+// write_len bytes. Its pieces then fit in 32 bits: extent <= write_len.
+HELPER_INLINE int xor_ref_valid(const struct xor_ref *r, __u32 write_len) {
+  __u32 n = xor_ref_pieces(r);
+  if (n == 0 || (n == 1 && (r->period || r->gap)))
+    return 0;
+  __u64 ext = r->len + (__u64)(n - 1) * r->gap;
+  return (__u64)r->write_off + ext <= write_len;
+}
+
+// xor_ref_reaches_end reports whether r, well formed and within a write of
+// write_len bytes, ends no more than slack bytes before the write's end:
+// what follows it there can only be framing (a placeholder cut by HTTP
+// framing at the write's end goes on after the gap, in the next write).
+HELPER_INLINE int xor_ref_reaches_end(const struct xor_ref *r, __u32 write_len,
+                                      __u32 slack) {
+  if (!xor_ref_valid(r, write_len))
+    return 0;
+  __u32 end = r->write_off + xor_ref_extent(r);
+  return write_len - end <= slack;
+}
+
+// xor_ref_piece returns piece j of r (0-based): its write offset, delta
+// offset and length; 0 when r has no piece j.
+HELPER_INLINE __u32 xor_ref_piece(const struct xor_ref *r, __u32 j,
+                                  __u32 *woff, __u32 *doff) {
+  __u32 n = xor_ref_pieces(r);
+  if (j >= n)
+    return 0;
+  if (j == 0) {
+    *woff = r->write_off;
+    *doff = r->delta_off;
+    return r->first;
+  }
+  __u32 done = r->first + (j - 1) * r->period;
+  *woff = r->write_off + done + j * (__u32)r->gap;
+  *doff = r->delta_off + done;
+  __u32 left = r->len - done;
+  return left < r->period ? left : r->period;
+}
+
+// xor_ref_piece_at returns the first piece of r that ends after write
+// offset off (xor_ref_pieces(r) when none does).
+HELPER_INLINE __u32 xor_ref_piece_at(const struct xor_ref *r, __u32 off) {
+  __u32 n = xor_ref_pieces(r);
+  if (n <= 1 || off < r->write_off + r->first)
+    return off < r->write_off + r->len ? 0 : n;
+  __u32 base = r->write_off + r->first + r->gap; // piece 1's first byte
+  if (off < base)
+    return 1;
+  __u32 stride = r->period + r->gap;
+  __u32 rel = off - base;
+  __u32 j = 1 + rel / stride;
+  if (rel % stride >= r->period)
+    j++; // in the gap after piece j: the next one
+  if (j >= n)
+    return n;
+  if (j == n - 1 && off >= r->write_off + xor_ref_extent(r))
+    return n; // past the last piece, which may be shorter than period
+  return j;
+}
+
+// xor_ref_window_pieces returns how many of r's pieces a window of w write
+// bytes (a TLS record's plaintext) overlaps at most. A window over m >= 2
+// pieces holds the last byte of the first, m - 1 gaps, m - 2 whole periods
+// (a piece other than the first and the last carries period bytes) and the
+// first byte of the last: w >= 2 + gap + (m - 2) * (period + gap).
+HELPER_INLINE __u32 xor_ref_window_pieces(const struct xor_ref *r, __u32 w) {
+  __u32 n = xor_ref_pieces(r);
+  if (n <= 1 || w < 2 + (__u32)r->gap)
+    return n ? 1 : 0;
+  __u32 m = 2 + (w - 2 - r->gap) / (r->period + r->gap);
+  return m < n ? m : n;
+}
 
 // xor_refs_prepend makes one write of two consecutive memory-BIO writes of a
 // connection: the first's references prev[0 .. n_prev), of a write of
@@ -61,7 +184,10 @@ HELPER_INLINE __u32 xor_refs_prepend(struct xor_ref *refs, __u32 n,
     __u64 ka, kb;
     __builtin_memcpy(&ka, &a->key, sizeof(ka));
     __builtin_memcpy(&kb, &refs[0].key, sizeof(kb));
+    // Plain references only: a framed one's pieces could not run on
+    // across the two writes' boundary as one stride.
     if (ka == kb && a->gen == refs[0].gen && refs[0].write_off == 0 &&
+        a->first == a->len && refs[0].first == refs[0].len &&
         a->write_off + a->len == prev_len &&
         refs[0].delta_off == a->delta_off + a->len)
       join = 1;
@@ -82,8 +208,10 @@ HELPER_INLINE __u32 xor_refs_prepend(struct xor_ref *refs, __u32 n,
   }
   for (__u32 i = 0; i < XOR_MAX_REFS && i < n_prev; i++)
     refs[i] = prev[i];
-  if (join)
+  if (join) {
     refs[(n_prev - 1) & (XOR_MAX_REFS - 1)].len += joined_len;
+    refs[(n_prev - 1) & (XOR_MAX_REFS - 1)].first += joined_len;
+  }
   return total;
 }
 
@@ -179,7 +307,7 @@ struct ledger_slot {
   __u8 nonce_len;      // 8 (TLS 1.2), 0 (TLS 1.3), TLS_NONCE_UNKNOWN with version 0
   __u8 flags;          // LEDGER_SLOT_*
   __u16 n_refs;        // 1 .. XOR_MAX_REFS, in write_off order, not overlapping,
-                       // write_off + len <= write_len
+                       // each xor_ref_valid in write_len
   __u16 frag;          // memory BIO, not anchored: the library's record size
                        // (BoringSSL's max_send_fragment): every record of the write
                        // but its last carries frag bytes. 0: unknown, the write must
@@ -187,7 +315,7 @@ struct ledger_slot {
   struct xor_ref refs[XOR_MAX_REFS];
   __u64 csum;          // ledger_pending_csum: its key, then everything above
 };
-_Static_assert(sizeof(struct ledger_slot) == 160, "ledger_slot layout");
+_Static_assert(sizeof(struct ledger_slot) == 208, "ledger_slot layout");
 
 // The rest of a placeholder whose write was not published (the pool was
 // full): a later write of the connection that continues it is not published
@@ -408,9 +536,9 @@ struct ledger_conn {
   __u32 rec_next;          // ordinal of the next record decided
   struct ledger_write writes[LEDGER_MAX_WRITES];
 };
-_Static_assert(sizeof(struct ledger_write) == 168, "ledger_write layout");
-_Static_assert(sizeof(struct ledger_conn) == 120 + 168 * LEDGER_MAX_WRITES,
-               "ledger_conn layout (792 bytes)");
+_Static_assert(sizeof(struct ledger_write) == 216, "ledger_write layout");
+_Static_assert(sizeof(struct ledger_conn) == 120 + 216 * LEDGER_MAX_WRITES,
+               "ledger_conn layout (984 bytes)");
 
 // A holder older than this is taken over (ledger_conn.owner, ledger_chain):
 // only a chain that ended without releasing (the GHASH stage's tail call

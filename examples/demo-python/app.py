@@ -64,6 +64,9 @@ def main():
         verify = False
         urllib3.disable_warnings()
 
+    # BODY_SECRET (test-only): POST the allowed secret as the request body.
+    body_secret = os.getenv("BODY_SECRET") == "true"
+
     # Make requests in a loop
     request_count = 0
     while True:
@@ -77,12 +80,25 @@ def main():
                 "Authorization": f"Bearer {key_allowed}",
             }
 
-            response = requests.get(
-                target_url,
-                headers=headers,
-                verify=verify,
-                timeout=10
-            )
+            if body_secret:
+                # Test-only: the allowed secret as a streamed body (a
+                # generator: chunked, 16 KiB a chunk), not in a header.
+                del headers["X-Secret-Allowed"], headers["Authorization"]
+                response = requests.post(
+                    target_url,
+                    headers=headers,
+                    data=(key_allowed[i:i + 16384].encode()
+                          for i in range(0, len(key_allowed), 16384)),
+                    verify=verify,
+                    timeout=10
+                )
+            else:
+                response = requests.get(
+                    target_url,
+                    headers=headers,
+                    verify=verify,
+                    timeout=10
+                )
 
             print(f"Status: {response.status_code}")
             print("Response headers echoed back by httpbin:")

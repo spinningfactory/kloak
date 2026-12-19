@@ -373,6 +373,16 @@ enum {
   DBG_OSSL_GCM_GATE_ALT,     // OpenSSL: algctx passed the gcm.key self-pointer gate at a distro build's ks (ossl_algctx_to_ks_alt)
   DBG_LEDGER_PENDING_FULL,   // ledger_pending full (--ledger-pending-writes): the write was not published
   DBG_LEDGER_PENDING_CONT,   // the rest of a placeholder whose write was not published: not published either
+  DBG_XOR_FRAMED_H2,         // a placeholder (or its part in a write) referenced around HTTP/2 frame headers
+  DBG_XOR_FRAMED_CHUNKED,    // a placeholder (or its part in a write) referenced around chunk-size lines
+  DBG_XOR_GAP_BAD,           // a placeholder cut by bytes that are not the framing that can be there: as written
+  DBG_XOR_GAP_STREAM,        // an HTTP/2 frame of the placeholder's kind for another stream cuts it: as written
+  DBG_XOR_GAP_INTERLEAVED,   // another stream's or kind's HTTP/2 frame cuts a placeholder: as written
+  DBG_XOR_GAP_LONG,          // framing longer than FRAME_GAP_MAX (padding, control frames) cuts a placeholder: as written
+  DBG_XOR_GAP_END,           // a placeholder goes on past its stream's or header block's end, or the last chunk: as written
+  DBG_XOR_GAP_REFS,          // a framed placeholder needs more references than the write has left: as written
+  DBG_XOR_GAP_DENSE,         // a framed placeholder's pieces could put more than 4 in a TLS record: as written
+  DBG_XOR_GAP_STEPS,         // a write's placeholders take more than FRAME_WRITE_STEPS pieces and gaps: as written
   DBG_MAX,
 };
 
@@ -871,6 +881,67 @@ struct {
   __type(value, struct xor_pending_val);
 } xor_pending SEC(".maps");
 
+// =============================================================================
+// Framed placeholders (spinningfactory/kloak#383, notes/framing-design.md)
+//
+// HTTP framing cuts a long placeholder into pieces: HTTP/2 frame headers
+// (CONTINUATION in a header block, DATA in a body) and chunk-size lines sit
+// between them (frame_gap_step in helpers.h). The prescan walks a placeholder
+// piece by piece: the first gap is where its bytes stop matching the shadow,
+// every later one exactly where the frame or chunk before it ends. Each piece
+// is verified against the store, each gap must parse as the framing that can
+// be there, and the gap's bytes are never patched. A regular run of pieces is
+// one strided reference (struct xor_ref).
+// =============================================================================
+
+#define WALK_IDLE 0
+#define WALK_PIECE 1 // verify the placeholder's next piece, at off
+#define WALK_CAND 2  // the first gap: try it at q - cand
+#define WALK_GAP 3   // parse the gap at off (gs)
+
+// Gap starts tried back from the first byte that differs: an HPACK Huffman
+// shadow's last bytes can equal a CONTINUATION header's first ones by chance.
+// A raw shadow's bytes are printable; a frame header's first byte (its
+// length's top byte), a chunk line's CR and padding are not: one try.
+#define FRAME_GAP_CANDS 9
+// Walk steps (pieces, gaps, gap starts tried) of one write at most: 1 MiB in
+// 16 KiB frames takes ~130.
+#define FRAME_WRITE_STEPS 1024
+
+struct frame_walk {
+  struct secret_key key; // the placeholder's store entry
+  __u32 gen;
+  __u32 len;             // its length
+  __u32 doff;            // its delta bytes taken so far
+  __u32 off;             // write offset of the walk's next byte
+  __u32 start;           // write offset of its key; 0 for a continuation
+  __u32 piece_left;      // payload bytes left in the frame or chunk at off; 0: not known
+  __u32 frame_len;       // the payload length of the frame or chunk at off (0: not known)
+  __u32 q;               // WALK_CAND: write offset of the first byte that differed
+  __u32 last_piece;      // bytes of the last piece added to refs
+  __u32 run_sid;         // HTTP/2 stream of the run (0: none yet)
+  __u32 gap_used;        // bytes the last gap parse took
+  __s32 gap_r;           // its frame_gap_step result
+  __s32 first_r;         // WALK_CAND: the first try's result (the counters)
+  __u32 cand_off;        // WALK_CAND: off and doff before the gap tried, to
+  __u32 cand_doff;       // try the next if the piece after it does not verify
+  __u8 state;            // WALK_*
+  __u8 pad_bits;         // secret_value.pad_bits
+  __u8 cand;             // WALK_CAND: gap starts tried
+  __u8 nref;             // references in refs
+  __u8 pad_after;        // padding after the payload at off: zero bytes before the next gap
+  __u8 cont;             // the placeholder began in an earlier write
+  __u8 run_kind;         // FRAME_KIND_* of its gaps so far
+  __u8 gaps;             // gaps taken in this write (the counters)
+  __u8 in_gap;           // a cut: the write ended in a gap (gs carries it)
+  __u8 zrun;             // zero bytes at the first difference (WALK_CAND)
+  __u8 first_c;          // the byte at the first difference
+  __u8 trial;            // the piece after a first gap tried is being verified
+  struct frame_gap gs;   // the gap being parsed
+  struct xor_ref refs[XOR_MAX_REFS]; // its pieces in this write, as runs
+  __u8 buf[FRAME_GAP_MAX];           // the gap's bytes, read from the write
+};
+
 // The state of one write's chain of uprobe programs (entry uprobe ->
 // bpf_h_extract -> bpf_xor_path, once per match): the write, its verified
 // matches, the prescan's walk, and the xor_pending entry it builds until it
@@ -916,7 +987,9 @@ struct uprobe_chain {
   __u64 membio_seq;     // the write's first record's sequence number (TLS 1.2: its explicit nonce)
   __u8  membio_counted;
   __u8  membio_ovh;     // the count's overhead (struct membio_count)
-  __u8  _pad3[6];
+  __u8  _pad3[2];
+  __u32 walk_steps;     // walk steps taken in this write (FRAME_WRITE_STEPS)
+  struct frame_walk walk; // the placeholder the prescan is walking
   // The xor_pending entry being built (bpf_xor_path), committed whole.
   struct xor_pending_val pending;
 };
@@ -941,8 +1014,15 @@ struct xor_cont_val {
   __u32 len;             // the placeholder's length
   __u32 next_off;        // entry offset of the next byte the next write must start with
   __u8  pad_bits;        // secret_value.pad_bits: its last byte's tail mask
-  __u8  _pad[3];
+  __u8  in_gap;          // the write ended in a gap, or where one starts: gs carries it
+  __u8  run_kind;        // FRAME_KIND_* of the placeholder's gaps so far
+  __u8  pad_after;       // padding after the current payload (frame_walk.pad_after)
   __u64 created_at;      // bpf_ktime_get_ns() of the write that left it
+  __u32 piece_left;      // frame_walk.piece_left at the write's end
+  __u32 frame_len;       // frame_walk.frame_len
+  __u32 run_sid;         // frame_walk.run_sid
+  __u32 _pad2;
+  struct frame_gap gs;   // in_gap: the gap so far
 };
 
 struct {
@@ -951,6 +1031,21 @@ struct {
   __type(key, struct tls_conn_key);
   __type(value, struct xor_cont_val);
 } xor_continuation SEC(".maps");
+
+// KLOAK_GLOBAL_FN marks a global BPF function: the verifier checks it once,
+// on its own, with only its arguments' types (scalars here, which every
+// kernel kloak supports takes; pointer arguments are not), and a
+// call to it costs the caller one instruction whatever the function's
+// paths. A static subprogram is instead verified again at each call, for
+// each state reaching the call, and its every exit state goes on through
+// the caller. The memory-BIO count's steps loop over a send's records and
+// a count's writes and try every layout in a bpf_loop callback (which newer
+// kernels verify as a loop): as static subprograms, clang 21's code for
+// them took the tcp_sendmsg kprobe past the verifier's 1M instructions.
+// The framing walk's commit (walk_commit), reached from every step of
+// the prescan's walk, took the TLS-write uprobes past it on Linux 7.0.
+// Each looks up the scratch it works on itself.
+#define KLOAK_GLOBAL_FN __attribute__((noinline))
 
 // uprobe_chain_get returns this thread's chain state; with
 // BPF_LOCAL_STORAGE_GET_F_CREATE (the entry uprobes), a zeroed one if it has
@@ -2112,8 +2207,16 @@ struct verify_buf {
   __u32 result;               // VERIFY_*
   __u8 pad_bits;              // the entry's secret_value.pad_bits
   __u8 _pad[3];
+  // VERIFY_MISMATCH: where the differing chunk's bytes are in buf (diff_o,
+  // diff_n bytes, read from ptr + src), the chunk's shadow being copied into
+  // buf's second half; verify_first_diff's result.
+  __u32 diff_o;
+  __u32 diff_n;
+  __u32 diff_at;
+  __u32 _pad2;
   // A copy of the stored chunk with the write's piece read over it: room for
   // a SECRET_CHUNK_LEN-byte read at any offset in the chunk, for the verifier.
+  // The read ends inside the first half (a piece stays in its chunk).
   __u8 buf[2 * SECRET_CHUNK_LEN];
 };
 
@@ -2170,6 +2273,10 @@ static int verify_piece(__u32 k, void *_unused) {
     v->buf[t] = placeholder_tail_fill(v->buf[t], v->pad_bits);
   }
   if (store_chunk_differs(v->buf, c->shadow)) {
+    // For verify_first_diff (a framed placeholder's first gap starts there).
+    __builtin_memcpy(v->buf + SECRET_CHUNK_LEN, c->shadow, SECRET_CHUNK_LEN);
+    v->diff_o = o;
+    v->diff_n = m + 1;
     v->result = VERIFY_MISMATCH;
     return 1;
   }
@@ -2217,15 +2324,50 @@ static __always_inline __u32 placeholder_verify(__u64 ptr,
   return v->left == 0 ? VERIFY_OK : VERIFY_BUSY;
 }
 
+// first_diff_step: bpf_loop callback over the bytes of the chunk
+// placeholder_verify found different (verify_buf.diff_o, diff_n): stops at
+// the first one that differs from the shadow.
+static int first_diff_step(__u32 i, void *_unused) {
+  struct verify_buf *v =
+      bpf_task_storage_get(&verify_scratch, bpf_get_current_task_btf(), 0, 0);
+  if (!v)
+    return 1;
+  __u32 j = (v->diff_o + i) & (SECRET_CHUNK_LEN - 1);
+  if (v->buf[j] != v->buf[SECRET_CHUNK_LEN + j]) {
+    v->diff_at = v->src + i;
+    return 1;
+  }
+  return 0;
+}
+
+// verify_first_diff returns, after placeholder_verify reported
+// VERIFY_MISMATCH, the offset from the pointer it verified of the first byte
+// that differs from the shadow; -1 when the thread's verification buffer is
+// gone or not that verification's.
+static __always_inline __s64 verify_first_diff(void) {
+  __u64 me = bpf_get_current_pid_tgid();
+  struct verify_buf *v =
+      bpf_task_storage_get(&verify_scratch, bpf_get_current_task_btf(), 0, 0);
+  if (!v || v->owner != me || v->result != VERIFY_MISMATCH)
+    return -1;
+  v->diff_at = ~0u;
+  bpf_loop(v->diff_n, first_diff_step, NULL, 0);
+  v = bpf_task_storage_get(&verify_scratch, bpf_get_current_task_btf(), 0, 0);
+  if (!v || v->owner != me || v->diff_at == ~0u)
+    return -1;
+  return v->diff_at;
+}
+
 // -----------------------------------------------------------------------------
 // Prescan: bpf_loop callback that finds the placeholders in the SSL_write (or
 // Go Write) buffer. Each call is one step: a scan step reads MAX_DATA_SIZE
 // bytes at scan_resume and tries the start positions whose SECRET_KEY_LEN-
 // byte key lies in them (prescan_scan_len in helpers.h), up to the first
-// candidate confirmed in secret_map; the next step verifies that candidate.
-// Scan steps advance by CHUNK_STRIDE, or past a candidate (prescan_verify_cand),
-// so each start position is tried at most once and a placeholder straddling
-// two reads is found once. Positions are global byte offsets in the write.
+// candidate confirmed in secret_map; the next steps walk that candidate's
+// placeholder (walk_step): a piece verified, a gap parsed per step. Scan steps
+// advance by CHUNK_STRIDE, or past a candidate, so each start position is
+// tried at most once and a placeholder straddling two reads is found once.
+// Positions are global byte offsets in the write.
 //
 // A candidate (kl::, or its HPACK Huffman prefix) takes one of the
 // XOR_MAX_MATCHES slots only once its key is confirmed in secret_map and its
@@ -2236,7 +2378,7 @@ static __always_inline __u32 placeholder_verify(__u64 ptr,
 // pod is not bound to still takes a slot: bpf_xor_path checks the pod binding
 // and reports the refusal.
 //
-// The verification is a step of its own rather than a call in the scan loop,
+// The walk is made of steps of their own rather than calls in the scan loop,
 // whose 249 exits the verifier walks one by one: the scan only records the
 // candidate in the map value, and the loop's exits converge.
 // -----------------------------------------------------------------------------
@@ -2247,28 +2389,466 @@ static __always_inline __u32 placeholder_verify(__u64 ptr,
 #define PRESCAN_MAX_CONFIRMED 16
 
 // The number of prescan steps a write of total_len bytes takes at most: a
-// scan step per chunk, and for each confirmed candidate a verify step and the
-// scan step it cut short.
+// scan step per chunk, and for each confirmed candidate the step that
+// confirms it and the scan step it cut short, and the walks' steps.
 #define PRESCAN_STEPS(total_len) \
-  (prescan_num_chunks(total_len) + 2 * PRESCAN_MAX_CONFIRMED)
+  (prescan_num_chunks(total_len) + 2 * PRESCAN_MAX_CONFIRMED + FRAME_WRITE_STEPS + 1)
 
 struct prescan_ctx {
   __u64 user_data_ptr;
   __u32 total_len;
 };
 
-// prescan_verify_cand verifies the candidate the last scan step confirmed
-// (uprobe_chain.scan_cand) and, verified, gives it a slot. The scan resumes after
-// a candidate that does not verify, and after the end of one that does: a
-// key inside a verified placeholder (another secret's, in a shadow minted
-// before the generator avoided them), or straddling its end with the text
-// after it, would take a slot for bytes the first reference already patches,
-// and the references of a write must not overlap (struct ledger_slot). A key
-// inside a placeholder that does not verify is still tried.
-static __always_inline void prescan_verify_cand(struct prescan_ctx *pctx) {
+// min_nb returns min(a, b) without a branch: the verifier would walk what
+// follows once per side.
+static __always_inline __u64 min_nb(__u64 a, __u64 b) {
+  __s64 d = (__s64)(a - b);
+  barrier_var(d);
+  return a - (__u64)(d & ~(d >> 63));
+}
+
+static __always_inline __u32 walk_gap_dbg(__s32 r) {
+  return r == FRAME_GAP_STREAM      ? DBG_XOR_GAP_STREAM :
+         r == FRAME_GAP_INTERLEAVED ? DBG_XOR_GAP_INTERLEAVED :
+         r == FRAME_GAP_LONG        ? DBG_XOR_GAP_LONG :
+         r == FRAME_GAP_MORE        ? DBG_XOR_GAP_LONG :
+         r == FRAME_GAP_END         ? DBG_XOR_GAP_END :
+                                      DBG_XOR_GAP_BAD;
+}
+
+static __always_inline __u32 walk_verify_dbg(__u32 r, __u8 cont) {
+  if (r == VERIFY_MISMATCH)
+    return cont ? DBG_XOR_CONT_MISMATCH : DBG_XOR_VERIFY_MISMATCH;
+  return r == VERIFY_NO_CHUNK  ? DBG_XOR_VERIFY_NO_CHUNK :
+         r == VERIFY_READ_FAIL ? DBG_XOR_SHADOW_READ_FAIL :
+                                 DBG_XOR_VERIFY_BUSY;
+}
+
+// walk_refuse ends the walk without a reference: the placeholder (its rest,
+// for a continuation) goes out as written. The scan resumes after the key of
+// a placeholder that does not verify (a key inside it is still tried), and at
+// the write's first byte after a continuation that does not.
+static __always_inline void walk_refuse(struct uprobe_chain *ch, __u32 dbg) {
+  dbg_inc(dbg);
+  ch->scan_resume = ch->walk.cont ? 0 : ch->walk.start + 1;
+  ch->walk.state = WALK_IDLE;
+}
+
+// walk_add_piece appends the n verified bytes at write offset woff (the
+// placeholder's delta bytes from walk.doff) to the walk's references: to the
+// last one when its run goes on (a whole period before the same gap, the
+// piece a period at most), else as a new one. 0 when all
+// XOR_MAX_REFS are taken.
+static __always_inline int walk_add_piece(struct frame_walk *w, __u32 woff,
+                                          __u32 n) {
+  __u32 k = w->nref;
+  if (k > 0 && k <= XOR_MAX_REFS) {
+    // The masks reach the verifier only on an index hidden from clang
+    // (barrier_var): clang 21 proves k - 1 <= 3 here, drops the mask and
+    // indexes with an unbounded copy of k.
+    __u64 last = (__u64)k - 1;
+    barrier_var(last);
+    struct xor_ref *r = &w->refs[last & (XOR_MAX_REFS - 1)];
+    __u32 end = r->write_off + xor_ref_extent(r);
+    __u32 g = woff - end;
+    if (woff > end && g <= 0xffff && w->frame_len && n <= w->frame_len) {
+      if (r->first == r->len) { // plain: its one piece becomes the first
+        r->period = w->frame_len;
+        r->gap = (__u16)g;
+        r->len += n;
+        w->last_piece = n;
+        return 1;
+      }
+      // The next piece one gap after a whole period, of a period at most
+      // (a shorter one is the last: the value ends in its frame).
+      if (g == r->gap && w->last_piece == r->period && n <= r->period) {
+        r->len += n;
+        w->last_piece = n;
+        return 1;
+      }
+    }
+  }
+  if (k >= XOR_MAX_REFS)
+    return 0;
+  __u64 next = k;
+  barrier_var(next);
+  struct xor_ref *r = &w->refs[next & (XOR_MAX_REFS - 1)];
+  __builtin_memcpy(&r->key, &w->key, sizeof(r->key));
+  r->gen = w->gen;
+  xor_ref_plain(r, woff, w->doff, n);
+  w->nref = k + 1;
+  w->last_piece = n;
+  return 1;
+}
+
+// walk_commit gives the walk's references slots (the placeholder ended in
+// this write, or the write ended: cut), all or none, and for a cut leaves its
+// continuation (xor_continuation, prescan_continue). A record carries
+// GHASH_JOB_MAX_SPANS pieces at most, which tc must never have to refuse (it
+// would leave the rest of the placeholder real and its start not): the
+// write's references must fit that in any record (xor_ref_window_pieces).
+// A global function (KLOAK_GLOBAL_FN): verified once, not again for each
+// state of the walk that reaches one of its calls.
+KLOAK_GLOBAL_FN int walk_commit(int cut) {
   struct uprobe_chain *ch = uprobe_chain_get(0);
   if (!ch)
+    return 0;
+  struct frame_walk *w = &ch->walk;
+  __u32 have = ch->xor_match_count, nref = w->nref;
+  if (have + nref > XOR_MAX_MATCHES) {
+    walk_refuse(ch, DBG_XOR_GAP_REFS);
+    return 0;
+  }
+  __u32 cost = 0;
+  for (__u32 i = 0; i < XOR_MAX_MATCHES; i++)
+    if (i < have)
+      cost += xor_ref_window_pieces(&ch->xor_matches[i], TLS_MAX_PLAINTEXT);
+  for (__u32 i = 0; i < XOR_MAX_REFS; i++)
+    if (i < nref)
+      cost += xor_ref_window_pieces(&w->refs[i], TLS_MAX_PLAINTEXT);
+  if (cost > GHASH_JOB_MAX_SPANS) {
+    walk_refuse(ch, DBG_XOR_GAP_DENSE);
+    return 0;
+  }
+  for (__u32 i = 0; i < XOR_MAX_REFS; i++)
+    if (i < nref)
+      ch->xor_matches[(have + i) & (XOR_MAX_MATCHES - 1)] = w->refs[i];
+  ch->xor_match_count = have + nref;
+  ch->scan_resume = w->off;
+  w->state = WALK_IDLE;
+  if (nref)
+    dbg_inc(w->cont ? DBG_XOR_CONT_MATCH : DBG_XOR_PRESCAN_MATCH);
+  if (nref && w->gaps)
+    dbg_inc(w->run_kind == FRAME_KIND_CHUNKED ? DBG_XOR_FRAMED_CHUNKED
+                                              : DBG_XOR_FRAMED_H2);
+  if (!cut)
+    return 0;
+
+  // The next write must continue it: its next bytes, or the gap it is in.
+  // Its bytes here are never patched past the write's plaintext: that would
+  // be over its record's inner content type and tag, or another write's
+  // record.
+  struct tls_conn_key ck = {};
+  ck.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+  ck.ssl_ptr = ch->ssl_ptr;
+  struct xor_cont_val cv = {};
+  __builtin_memcpy(&cv.key, &w->key, sizeof(cv.key));
+  cv.gen = w->gen;
+  cv.len = w->len;
+  cv.next_off = w->doff;
+  cv.pad_bits = w->pad_bits;
+  cv.created_at = ch->started_at;
+  cv.piece_left = w->piece_left;
+  cv.frame_len = w->frame_len;
+  cv.run_kind = w->run_kind;
+  cv.run_sid = w->run_sid;
+  cv.pad_after = w->pad_after;
+  if (w->in_gap) {
+    cv.in_gap = 1;
+    cv.gs = w->gs;
+  } else if (w->piece_left == 0 && w->run_kind != FRAME_KIND_NONE) {
+    cv.in_gap = 1; // its frame ended with the write: a gap comes next
+    frame_gap_begin(&cv.gs, w->run_kind, w->run_sid, w->pad_after);
+  }
+  bpf_map_update_elem(&xor_continuation, &ck, &cv, BPF_ANY);
+  if (!w->cont)
+    dbg_inc(DBG_XOR_PLACEHOLDER_CUT);
+  return 0;
+}
+
+// gap_byte_step: bpf_loop callback feeding the walk's gap bytes (walk.buf)
+// to frame_gap_step, up to the end of the gap.
+static int gap_byte_step(__u32 i, void *_unused) {
+  struct uprobe_chain *ch = uprobe_chain_get(0);
+  if (!ch)
+    return 1;
+  struct frame_walk *w = &ch->walk;
+  __s32 r = frame_gap_step(&w->gs, w->buf[i & (FRAME_GAP_MAX - 1)]);
+  w->gap_r = r;
+  w->gap_used = i + 1;
+  return r != FRAME_GAP_MORE;
+}
+
+// zero_run_step: bpf_loop callback counting the zero bytes walk.buf starts
+// with (walk.zrun).
+static int zero_run_step(__u32 i, void *_unused) {
+  struct uprobe_chain *ch = uprobe_chain_get(0);
+  if (!ch || ch->walk.buf[i & (FRAME_GAP_MAX - 1)])
+    return 1;
+  ch->walk.zrun = (__u8)(i + 1);
+  return 0;
+}
+
+// walk_parse_gap reads the write's bytes at `at` (to its end, FRAME_GAP_MAX
+// at most) and feeds them to walk.gs. Returns the chain (NULL: gone), with
+// walk.gap_r and walk.gap_used set, and *n the bytes read; gap_r is
+// FRAME_GAP_BAD when they could not be read.
+static __always_inline struct uprobe_chain *walk_parse_gap(__u64 ptr, __u32 at,
+                                                           __u32 total,
+                                                           __u32 *n) {
+  struct uprobe_chain *ch = uprobe_chain_get(0);
+  if (!ch)
+    return NULL;
+  struct frame_walk *w = &ch->walk;
+  w->gap_r = FRAME_GAP_MORE;
+  w->gap_used = 0;
+  *n = 0;
+  if (at >= total)
+    return ch;
+  __u64 m = min_nb(total - at, FRAME_GAP_MAX) - 1;
+  barrier_var(m);
+  m &= FRAME_GAP_MAX - 1;
+  if (bpf_probe_read_user(w->buf, m + 1, (void *)(ptr + at)) < 0) {
+    w->gap_r = FRAME_GAP_BAD;
+    return ch;
+  }
+  *n = m + 1;
+  bpf_loop(m + 1, gap_byte_step, NULL, 0);
+  return uprobe_chain_get(0);
+}
+
+// walk_gap_done takes the gap that ends walk.gap_used bytes after `at`: the
+// next piece is the payload it opens.
+static __always_inline void walk_gap_done(struct uprobe_chain *ch, __u32 at) {
+  struct frame_walk *w = &ch->walk;
+  if (w->gs.last && w->len - w->doff > w->gs.val) {
+    walk_refuse(ch, DBG_XOR_GAP_END); // the stream, block or body ends first
     return;
+  }
+  w->off = at + w->gap_used;
+  w->run_kind = w->gs.kind;
+  w->run_sid = w->gs.sid;
+  w->piece_left = w->gs.val;
+  w->frame_len = w->gs.val;
+  w->pad_after = w->gs.pad;
+  w->gaps++;
+  w->state = WALK_PIECE;
+}
+
+// walk_piece verifies the placeholder's next piece: to its end, the write's,
+// or the end of the frame or chunk it is in. A piece whose frame is not
+// known (from the key, or a continuation before any gap) is verified as far
+// as it matches: the first byte that differs is where a gap may start.
+static __always_inline void walk_piece(struct uprobe_chain *ch,
+                                       struct prescan_ctx *pctx) {
+  struct frame_walk *w = &ch->walk;
+  __u32 total = pctx->total_len, off = w->off, doff = w->doff;
+  __u32 known = w->piece_left;
+  if (doff >= w->len || off >= total) {
+    w->in_gap = 0;
+    walk_commit(doff < w->len);
+    return;
+  }
+  // n = min(rest, write left, payload left); known 0 is no limit.
+  __u64 lim = (((__u64)known - 1) & 0xffffffffULL) + 1;
+  __u32 n = (__u32)min_nb(min_nb(w->len - doff, total - off), lim);
+  struct secret_key key;
+  __builtin_memcpy(&key, &w->key, sizeof(key));
+  __u32 r = placeholder_verify(pctx->user_data_ptr + off, &key, w->gen,
+                               w->len, w->pad_bits, doff, n);
+  __s64 q = -1;
+  if (r == VERIFY_MISMATCH && known == 0)
+    q = verify_first_diff();
+  ch = uprobe_chain_get(0);
+  if (!ch)
+    return;
+  w = &ch->walk;
+  if (r == VERIFY_MISMATCH && known == 0) {
+    if (q < 0) {
+      walk_refuse(ch, DBG_XOR_VERIFY_BUSY);
+      return;
+    }
+    w->q = off + (__u32)q;
+    w->cand = 0;
+    w->state = WALK_CAND;
+    return;
+  }
+  if (r == VERIFY_MISMATCH && w->trial) {
+    // The first gap tried parsed by chance: back to the bytes before it,
+    // and the next start (walk_cand). Its piece is the walk's only one.
+    if (w->cand == 0)
+      w->first_r = FRAME_GAP_OK;
+    w->trial = 0;
+    w->nref = 0;
+    w->off = w->cand_off;
+    w->doff = w->cand_doff;
+    w->run_kind = FRAME_KIND_NONE;
+    w->run_sid = 0;
+    w->piece_left = 0;
+    w->frame_len = 0;
+    w->pad_after = 0;
+    w->gaps = 0;
+    w->cand++;
+    w->state = WALK_CAND;
+    return;
+  }
+  if (r != VERIFY_OK) {
+    walk_refuse(ch, walk_verify_dbg(r, w->cont));
+    return;
+  }
+  w->trial = 0;
+  if (!walk_add_piece(w, off, n)) {
+    walk_refuse(ch, DBG_XOR_GAP_REFS);
+    return;
+  }
+  w->off = off + n;
+  w->doff = doff + n;
+  w->piece_left = known ? known - n : 0;
+  if (w->doff >= w->len || w->off >= total) {
+    w->in_gap = 0;
+    walk_commit(w->doff < w->len);
+    return;
+  }
+  // The frame or chunk ended inside the placeholder: the next gap is here.
+  frame_gap_begin(&w->gs, w->run_kind, w->run_sid, w->pad_after);
+  w->state = WALK_GAP;
+}
+
+// walk_cand tries the placeholder's first gap at q - cand: the bytes before
+// it verified (the first difference is at q), and a gap must parse there.
+static __always_inline void walk_cand(struct uprobe_chain *ch,
+                                      struct prescan_ctx *pctx) {
+  struct frame_walk *w = &ch->walk;
+  __u32 total = pctx->total_len, off = w->off, q = w->q, c = w->cand;
+  // A raw shadow's bytes are printable, framing's first byte is not.
+  int huff = !is_kloak_prefix((const char *)w->key.prefix);
+  __u32 ncand = huff ? FRAME_GAP_CANDS : 1;
+  // The first frame's padding (zero bytes, a PADDED DATA frame's: so not
+  // in a header block) is not known: past the first difference's zero run
+  // the next frame header starts with 0 to 2 zero bytes of its length.
+  __u32 npad = huff || w->run_kind == FRAME_KIND_CHUNKED ? 0 : 3;
+  __u32 zeros = 0;
+  if (c >= ncand && c < ncand + npad) {
+    __u32 k = c - ncand; // the header's leading zeros: 1, 2, 0
+    __u32 hz = k == 2 ? 0 : k + 1;
+    if (w->zrun <= hz) {
+      w->cand = c + 1;
+      return;
+    }
+    zeros = w->zrun - hz;
+  }
+  // A placeholder's key stays whole (a key cut by framing is not found).
+  __u32 lo = w->cont ? off : off + SECRET_KEY_LEN;
+  __u32 back = c < ncand ? c : 0;
+  if (c >= ncand + npad || back > q || q - back < lo || q - back >= total) {
+    // Framing starts with a CR or a frame header's top length byte (0 below
+    // 64 KiB): any other byte is not framing at all, and a gap that parsed
+    // but had no shadow after it was not either.
+    __u32 dbg = walk_gap_dbg(w->first_r);
+    if (w->first_r == FRAME_GAP_OK || (w->first_c && w->first_c != '\r'))
+      dbg = walk_verify_dbg(VERIFY_MISMATCH, w->cont);
+    walk_refuse(ch, dbg);
+    return;
+  }
+  __u32 f = q - back;
+  // An HPACK Huffman placeholder is in a header block: CONTINUATION only.
+  __u8 kind = w->run_kind;
+  if (kind == FRAME_KIND_NONE && huff)
+    kind = FRAME_KIND_H2_CONT;
+  frame_gap_begin(&w->gs, kind, w->run_sid, (__u8)zeros);
+  __u32 got = 0;
+  ch = walk_parse_gap(pctx->user_data_ptr, f, total, &got);
+  if (!ch)
+    return;
+  w = &ch->walk;
+  __s32 r = w->gap_r;
+  // A frame that ends its stream or header block before the value's end.
+  if (r == FRAME_GAP_OK && w->gs.last &&
+      w->len - w->doff - (f - off) > w->gs.val)
+    r = FRAME_GAP_END;
+  if (c == 0) {
+    w->first_r = r;
+    w->first_c = got ? w->buf[0] : 0;
+    w->zrun = 0;
+    if (got)
+      bpf_loop(got, zero_run_step, NULL, 0); // walk.buf holds the bytes at q
+    ch = uprobe_chain_get(0);
+    if (!ch)
+      return;
+    w = &ch->walk;
+  }
+  int open = r == FRAME_GAP_MORE && got && f + got == total;
+  if (r != FRAME_GAP_OK && !open) {
+    w->cand = c + 1;
+    return;
+  }
+  w->cand_off = off;
+  w->cand_doff = w->doff;
+  if (f > off) {
+    if (!walk_add_piece(w, off, f - off)) {
+      walk_refuse(ch, DBG_XOR_GAP_REFS);
+      return;
+    }
+    w->doff += f - off;
+  }
+  if (open) { // the write ends in the gap: the next one goes on with it
+    w->off = total;
+    w->in_gap = 1;
+    walk_commit(1);
+    return;
+  }
+  w->trial = 1;
+  walk_gap_done(ch, f);
+}
+
+// walk_gap parses the gap at off, where the frame or chunk before it ended
+// (or where the previous write left it).
+static __always_inline void walk_gap(struct uprobe_chain *ch,
+                                     struct prescan_ctx *pctx) {
+  __u32 total = pctx->total_len, off = ch->walk.off, got = 0;
+  ch = walk_parse_gap(pctx->user_data_ptr, off, total, &got);
+  if (!ch)
+    return;
+  struct frame_walk *w = &ch->walk;
+  __s32 r = w->gap_r;
+  if (r == FRAME_GAP_OK) {
+    walk_gap_done(ch, off);
+    return;
+  }
+  if (r == FRAME_GAP_MORE && off + got == total) {
+    w->off = total; // the write ends in the gap
+    w->in_gap = 1;
+    walk_commit(1);
+    return;
+  }
+  walk_refuse(ch, walk_gap_dbg(r == FRAME_GAP_MORE ? FRAME_GAP_LONG : r));
+}
+
+// walk_step takes one step of the placeholder walk_start began.
+static __always_inline void walk_step(struct uprobe_chain *ch,
+                                      struct prescan_ctx *pctx) {
+  if (++ch->walk_steps > FRAME_WRITE_STEPS) {
+    walk_refuse(ch, DBG_XOR_GAP_STEPS);
+    return;
+  }
+  __u8 st = ch->walk.state;
+  if (st == WALK_PIECE)
+    walk_piece(ch, pctx);
+  else if (st == WALK_CAND)
+    walk_cand(ch, pctx);
+  else
+    walk_gap(ch, pctx);
+}
+
+// prescan_verify_cand starts the walk of the candidate the last scan step
+// confirmed (uprobe_chain.scan_cand). The scan resumes after a candidate that
+// does not verify, and after the end of one that does: a key inside a
+// verified placeholder (another secret's, in a shadow minted before the
+// generator avoided them), or straddling its end with the text after it,
+// would take a slot for bytes the first reference already patches, and the
+// references of a write must not overlap (struct ledger_slot). A key inside
+// a placeholder that does not verify is still tried.
+//
+// A placeholder cut off at the write's end (its key is in the write, the rest
+// in the app's next write: a buffered writer flushing) gets references for
+// the bytes it has, if they verify, and leaves what the next write must start
+// with (xor_continuation, prescan_continue). A placeholder cut inside its key
+// is not found at all (its bytes in this write can't be told from text, and
+// leave before the next write shows the rest): it goes out as it is.
+// TODO(kloak#383): carry the last SECRET_KEY_LEN - 1 bytes of a write per
+// connection, so that a key cut across two writes is found in the next
+// (notes/key-cut-design.md).
+static __always_inline void prescan_verify_cand(struct uprobe_chain *ch) {
   __u32 pos = ch->scan_cand;
   struct secret_key key;
   __builtin_memcpy(&key, &ch->scan_key, sizeof(key));
@@ -2277,71 +2857,29 @@ static __always_inline void prescan_verify_cand(struct prescan_ctx *pctx) {
   struct secret_value *val = bpf_map_lookup_elem(&secret_map, &key);
   if (!val || val->len == 0)
     return; // removed since the scan step
-  __u32 len = val->len, gen = val->gen;
-  __u8 pad_bits = val->pad_bits;
-  if (gen == 0) {
+  if (val->gen == 0) {
     dbg_inc(DBG_XOR_VERIFY_GEN0); // no chunks to verify (or patch) against
     return;
   }
-  // A placeholder cut off at the write's end (its key is in the write, the
-  // rest in the app's next write: a buffered writer flushing) gets a
-  // reference for the bytes it has, if they verify, and leaves what the
-  // next write must start with (xor_continuation, prescan_continue). Its
-  // bytes are never patched past the write's plaintext: that would be over
-  // its record's inner content type and tag, or another write's record.
-  // A placeholder cut inside its key is not found at all (its bytes in this
-  // write can't be told from text, and leave before the next write shows
-  // the rest): it goes out as it is.
-  // TODO(kloak#383): carry the last SECRET_KEY_LEN - 1 bytes of a write per
-  // connection, so that a key cut across two writes is found in the next.
-  // n = min(len, the bytes from pos to the write's end: >= SECRET_KEY_LEN,
-  // the scan step found the key there), without a branch: the verifier
-  // would walk the verification below once per side (2x the entry
-  // uprobes' cost).
-  __s64 d = (__s64)len - (__s64)(pctx->total_len - pos);
-  barrier_var(d);
-  __u32 n = (__u32)((__s64)len - (d & ~(d >> 63)));
-
-  __u32 r = placeholder_verify(pctx->user_data_ptr + pos, &key, gen, len,
-                               pad_bits, 0, n);
-  if (r != VERIFY_OK) {
-    dbg_inc(r == VERIFY_MISMATCH  ? DBG_XOR_VERIFY_MISMATCH :
-            r == VERIFY_NO_CHUNK  ? DBG_XOR_VERIFY_NO_CHUNK :
-            r == VERIFY_READ_FAIL ? DBG_XOR_SHADOW_READ_FAIL :
-                                    DBG_XOR_VERIFY_BUSY);
-    return;
-  }
-
-  ch = uprobe_chain_get(0);
-  if (!ch)
-    return;
-  __u32 idx = ch->xor_match_count;
-  if (idx >= XOR_MAX_MATCHES)
-    return;
-  struct xor_ref *ref = &ch->xor_matches[idx & (XOR_MAX_MATCHES - 1)];
-  __builtin_memcpy(&ref->key, &key, sizeof(key));
-  ref->gen = gen;
-  ref->write_off = pos;
-  ref->delta_off = 0;
-  ref->len = n;
-  ch->xor_match_count = idx + 1;
-  ch->scan_resume = pos + n;
-  dbg_inc(DBG_XOR_PRESCAN_MATCH);
-
-  if (n < len) {
-    struct tls_conn_key ck = {};
-    ck.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
-    ck.ssl_ptr = ch->ssl_ptr;
-    struct xor_cont_val cv = {};
-    __builtin_memcpy(&cv.key, &key, sizeof(key));
-    cv.gen = gen;
-    cv.len = len;
-    cv.next_off = n;
-    cv.pad_bits = pad_bits;
-    cv.created_at = ch->started_at;
-    bpf_map_update_elem(&xor_continuation, &ck, &cv, BPF_ANY);
-    dbg_inc(DBG_XOR_PLACEHOLDER_CUT);
-  }
+  struct frame_walk *w = &ch->walk;
+  __builtin_memcpy(&w->key, &key, sizeof(key));
+  w->gen = val->gen;
+  w->len = val->len;
+  w->pad_bits = val->pad_bits;
+  w->doff = 0;
+  w->off = pos;
+  w->start = pos;
+  w->piece_left = 0;
+  w->frame_len = 0;
+  w->run_kind = FRAME_KIND_NONE;
+  w->run_sid = 0;
+  w->pad_after = 0;
+  w->cont = 0;
+  w->nref = 0;
+  w->gaps = 0;
+  w->in_gap = 0;
+  w->trial = 0;
+  w->state = WALK_PIECE;
 }
 
 static int prescan_step(__u32 step, void *ctx) {
@@ -2350,9 +2888,13 @@ static int prescan_step(__u32 step, void *ctx) {
   if (!ch || ch->xor_match_count >= XOR_MAX_MATCHES)
     return 1; // all slots taken: stop scanning
 
+  if (ch->walk.state != WALK_IDLE) {
+    walk_step(ch, pctx);
+    return 0;
+  }
   if (ch->scan_pending) {
     ch->scan_pending = 0;
-    prescan_verify_cand(pctx);
+    prescan_verify_cand(ch);
     return 0;
   }
 
@@ -2408,12 +2950,15 @@ static int prescan_step(__u32 step, void *ctx) {
 volatile const __u64 xor_cont_ttl_ns = XOR_CONT_TTL_NS;
 
 // prescan_continue takes the continuation the connection's previous write
-// left (a placeholder cut at its end, xor_continuation): the write must
-// start with the placeholder's next bytes, still those of the generation in
-// secret_map, to get the first reference (write_off 0, delta_off the bytes
-// already written). A write that ends inside them too leaves the rest to
-// the next one. Anything else ends the continuation, and what the app
-// writes goes out as it is: the scan starts at the write's first byte.
+// left (a placeholder cut at its end, xor_continuation): the write must go on
+// with it, still the generation in secret_map: with the placeholder's next
+// bytes, or with the framing it was cut by (walk_step from offset 0: a gap,
+// and the bytes after it). Its references then have delta_off > 0 (and
+// write_off > 0 after a gap). A write that ends inside it too leaves the rest
+// to the next one; a write that is only framing (a chunk's CRLF, a SETTINGS
+// ACK written alone) carries it on with no reference. Anything else ends the
+// continuation, and what the app writes goes out as it is: the scan starts
+// at the write's first byte.
 //
 // Deliberately __noinline: its own stack frame, away from the entry
 // uprobes'.
@@ -2429,10 +2974,8 @@ static __attribute__((noinline)) void prescan_continue(struct uprobe_chain *ch) 
     return;
   struct xor_cont_val cv = *cvp;
   bpf_map_delete_elem(&xor_continuation, &ck);
-  __u64 ptr = ch->user_data_ptr;
-  __u64 started_at = ch->started_at;
 
-  if (tc_entry_expired(started_at, cv.created_at, xor_cont_ttl_ns)) {
+  if (tc_entry_expired(ch->started_at, cv.created_at, xor_cont_ttl_ns)) {
     dbg_inc(DBG_XOR_CONT_EXPIRED);
     return;
   }
@@ -2442,38 +2985,28 @@ static __attribute__((noinline)) void prescan_continue(struct uprobe_chain *ch) 
     dbg_inc(DBG_XOR_CONT_MISMATCH); // the entry changed since
     return;
   }
-  __u32 rest = cv.len - cv.next_off;
-  __u32 n = rest < total ? rest : total;
-  int r = placeholder_verify(ptr, &cv.key, cv.gen, cv.len, cv.pad_bits,
-                             cv.next_off, n);
-  if (r != VERIFY_OK) {
-    // Counted by reason too, as the scan does: a mismatch is the app
-    // writing something else, the others are kloak's.
-    dbg_inc(DBG_XOR_CONT_MISMATCH);
-    dbg_inc(r == VERIFY_MISMATCH  ? DBG_XOR_VERIFY_MISMATCH :
-            r == VERIFY_NO_CHUNK  ? DBG_XOR_VERIFY_NO_CHUNK :
-            r == VERIFY_READ_FAIL ? DBG_XOR_SHADOW_READ_FAIL :
-                                    DBG_XOR_VERIFY_BUSY);
-    return;
-  }
-
-  ch = uprobe_chain_get(0);
-  if (!ch)
-    return;
-  struct xor_ref *ref = &ch->xor_matches[0];
-  __builtin_memcpy(&ref->key, &cv.key, sizeof(cv.key));
-  ref->gen = cv.gen;
-  ref->write_off = 0;
-  ref->delta_off = cv.next_off;
-  ref->len = n;
-  ch->xor_match_count = 1;
-  ch->scan_resume = n;
-  dbg_inc(DBG_XOR_CONT_MATCH);
-
-  if (n < rest) {
-    cv.next_off += n;
-    cv.created_at = started_at;
-    bpf_map_update_elem(&xor_continuation, &ck, &cv, BPF_ANY);
+  struct frame_walk *w = &ch->walk;
+  __builtin_memcpy(&w->key, &cv.key, sizeof(cv.key));
+  w->gen = cv.gen;
+  w->len = cv.len;
+  w->pad_bits = cv.pad_bits;
+  w->doff = cv.next_off;
+  w->off = 0;
+  w->start = 0;
+  w->piece_left = cv.piece_left;
+  w->frame_len = cv.frame_len;
+  w->run_kind = cv.run_kind;
+  w->run_sid = cv.run_sid;
+  w->pad_after = cv.pad_after;
+  w->cont = 1;
+  w->nref = 0;
+  w->gaps = 0;
+  w->in_gap = 0;
+  w->trial = 0;
+  w->state = WALK_PIECE;
+  if (cv.in_gap) {
+    w->gs = cv.gs;
+    w->state = WALK_GAP;
   }
 }
 
@@ -2488,6 +3021,8 @@ static __always_inline void prescan_start(struct uprobe_chain *ch) {
   ch->scan_cand = 0;
   ch->scan_confirmed = 0;
   ch->scan_pending = 0;
+  ch->walk_steps = 0;
+  ch->walk.state = WALK_IDLE;
   prescan_continue(ch);
   ch = uprobe_chain_get(0);
   if (!ch)
@@ -3545,7 +4080,10 @@ static __attribute__((noinline)) __u32 socket_filter_refs(__u64 sk_key,
 
 // ledger_poison_set remembers, in the inbox, the placeholder the write's
 // last reference cuts at the write's end (its rest would come in the next
-// write): the write was not published.
+// write): the write was not published. A placeholder cut by HTTP framing
+// may end up to FRAME_GAP_MAX bytes before it (the gap's first bytes are in
+// this write). One that is whole there instead (a header line's CRLF after
+// it) poisons only its own continuation, which no write has.
 static __always_inline void ledger_poison_set(struct ledger_inbox *in,
                                               const struct kprobe_stage_buf *st) {
   __builtin_memset(&in->poison, 0, sizeof(in->poison));
@@ -3553,7 +4091,7 @@ static __always_inline void ledger_poison_set(struct ledger_inbox *in,
   if (n == 0 || n > XOR_MAX_REFS)
     return;
   const struct xor_ref *r = &st->refs[(n - 1) & (XOR_MAX_REFS - 1)];
-  if (r->write_off + r->len != st->plaintext_len)
+  if (!xor_ref_reaches_end(r, st->plaintext_len, FRAME_GAP_MAX))
     return;
   in->poison.key = r->key;
   in->poison.gen = r->gen;
@@ -3562,21 +4100,24 @@ static __always_inline void ledger_poison_set(struct ledger_inbox *in,
 
 // ledger_poison_apply drops the write's first reference when it continues a
 // placeholder whose earlier write was not published (ledger_poison_set),
-// and carries the poison on if it reaches this write's end too. Any other
-// write ends it: a continuation only ever starts the connection's next write.
+// and carries the poison on if it reaches this write's end too. A
+// continuation is the connection's next write with a reference, its first,
+// starting at the write's start or after the gap's rest (FRAME_GAP_MAX): a
+// write with no reference keeps the poison (a chunk's CRLF written alone,
+// between a placeholder's pieces), any other ends it.
 static __always_inline void ledger_poison_apply(struct ledger_inbox *in,
                                                 struct kprobe_stage_buf *st) {
-  if (in->poison.gen == 0)
+  if (in->poison.gen == 0 || st->ref_count == 0)
     return;
   struct xor_ref *r = &st->refs[0];
-  if (st->ref_count == 0 || r->write_off != 0 || r->gen != in->poison.gen ||
+  if (r->write_off > FRAME_GAP_MAX || r->gen != in->poison.gen ||
       r->delta_off != in->poison.delta_off ||
       __builtin_memcmp(&r->key, &in->poison.key, sizeof(r->key)) != 0) {
     __builtin_memset(&in->poison, 0, sizeof(in->poison));
     return;
   }
   dbg_inc(DBG_LEDGER_PENDING_CONT);
-  if (r->len == st->plaintext_len)
+  if (xor_ref_reaches_end(r, st->plaintext_len, FRAME_GAP_MAX))
     in->poison.delta_off += r->len;
   else
     __builtin_memset(&in->poison, 0, sizeof(in->poison));
@@ -3721,19 +4262,6 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
     dbg_inc(DBG_LEDGER_PUBLISH);
 }
 
-// -----------------------------------------------------------------------------
-// KLOAK_GLOBAL_FN marks a global BPF function: the verifier checks it once,
-// on its own, with only its arguments' types (scalars here, which every
-// kernel kloak supports takes; pointer arguments are not), and a
-// call to it costs the caller one instruction whatever the function's
-// paths. A static subprogram is instead verified again at each call, for
-// each state reaching the call, and its every exit state goes on through
-// the caller. The memory-BIO count's steps loop over a send's records and
-// a count's writes and try every layout in a bpf_loop callback (which newer
-// kernels verify as a loop): as static subprograms, clang 21's code for
-// them took the tcp_sendmsg kprobe past the verifier's 1M instructions.
-// Each looks up the per-CPU scratch it works on itself.
-#define KLOAK_GLOBAL_FN __attribute__((noinline))
 
 // The tcp_sendmsg kprobe's own scratch for a send's records, a count's record
 // lengths and what its first record is checked with (membio_count_base): tc,
