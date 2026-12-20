@@ -89,6 +89,7 @@ const (
 	ledgerRecsMap    = "ledger_recs"
 	ledgerPendingMap = "ledger_pending"
 	ledgerChainMap   = "ledger_chain"
+	xorPendingMap    = "xor_pending" // sized like ledger_pending (not emptied by teardownGen)
 )
 
 // buildID returns the identity of the BPF pipeline this binary embeds:
