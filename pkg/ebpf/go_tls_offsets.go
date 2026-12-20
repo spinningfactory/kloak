@@ -45,6 +45,14 @@ type GoTLSOffsets struct {
 	TCPConnHash    uint32 // *net.TCPConn's type hash, the compiler's (per Go version); 0: unknown, no socket
 	TCPConnToNetFD uint32 // net.TCPConn.conn + net.conn.fd
 	NetFDToSysfd   uint32 // net.netFD.pfd + internal/poll.FD.Sysfd
+
+	// The net.Conn wrappers the uprobe follows to a *net.TCPConn
+	// (goConnWrappers; GO_CONN_WRAPS): an interface value whose itab
+	// hash is WrapHash[i] holds a pointer to a struct whose embedded
+	// net.Conn is at WrapOff[i]. From DWARF only: none without it.
+	WrapCount uint32
+	WrapHash  [goConnWraps]uint32
+	WrapOff   [goConnWraps]uint32
 }
 
 // goTLSOffsetTableBase stores architecture-independent offsets plus the
@@ -233,9 +241,10 @@ func detectGoTLSFromDWARF(exePath string) (string, GoTLSOffsets, error) {
 		goVersion = bi.GoVersion
 	}
 
-	// Walk DWARF to find our target structs.
+	// Walk DWARF to find our target structs, and the net.Conn wrappers.
 	structFields := map[string]map[string]uint32{}
 	var tcpConnType uint64 // *net.TCPConn's runtime type descriptor
+	wraps := newGoConnWrapScan(dw)
 	reader := dw.Reader()
 	for {
 		entry, err := reader.Next()
@@ -243,18 +252,20 @@ func detectGoTLSFromDWARF(exePath string) (string, GoTLSOffsets, error) {
 			break
 		}
 		name, _ := entry.Val(dwarf.AttrName).(string)
+		wraps.visit(entry, name)
 		if entry.Tag == dwarf.TagPointerType && name == "*net.TCPConn" {
 			tcpConnType, _ = entry.Val(attrGoRuntimeType).(uint64)
+			continue
+		}
+		if entry.Tag == dwarf.TagSubprogram {
+			reader.SkipChildren()
 			continue
 		}
 		if entry.Tag != dwarf.TagStructType {
 			continue
 		}
-		if !isGoTLSTargetStruct(name) {
-			reader.SkipChildren()
-			continue
-		}
 
+		target := isGoTLSTargetStruct(name)
 		fields := map[string]uint32{}
 		for {
 			child, err := reader.Next()
@@ -265,11 +276,18 @@ func detectGoTLSFromDWARF(exePath string) (string, GoTLSOffsets, error) {
 				continue
 			}
 			fieldName, _ := child.Val(dwarf.AttrName).(string)
-			if loc, ok := child.Val(dwarf.AttrDataMemberLoc).(int64); ok {
+			loc, ok := child.Val(dwarf.AttrDataMemberLoc).(int64)
+			if !ok {
+				continue
+			}
+			if target {
 				fields[fieldName] = uint32(loc)
 			}
+			wraps.member(name, child, uint32(loc))
 		}
-		structFields[name] = fields
+		if target {
+			structFields[name] = fields
+		}
 	}
 
 	// Extract the 3 combined offsets.
@@ -388,6 +406,11 @@ func detectGoTLSFromDWARF(exePath string) (string, GoTLSOffsets, error) {
 			result.TCPConnToNetFD = tcpConn + connFD
 			result.NetFDToSysfd = pfd + sysfd
 			result.TCPConnHash = h
+			for i, w := range wraps.wrappers(f, base, uint64(typeHash)) {
+				result.WrapHash[i] = w.hash
+				result.WrapOff[i] = w.off
+				result.WrapCount = uint32(i + 1)
+			}
 		}
 	}
 
