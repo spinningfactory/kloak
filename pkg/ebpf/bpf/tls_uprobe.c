@@ -4046,8 +4046,10 @@ static __always_inline void sock_dst_addr(struct sock *sk, __u8 *out) {
 //
 // Deliberately __noinline: its own stack frame, away from the bridge
 // kprobe's, which is close to the 512-byte limit.
-static __attribute__((noinline)) __u32 socket_filter_refs(__u64 sk_key,
-                                                         __u8 memory_bio) {
+// Global (no static): the verifier checks it once on its own, not again at
+// each call (bpf_kprobe_membio_publish calls it from a bpf_loop callback,
+// which the verifier walks more than once). Its arguments are scalars.
+__attribute__((noinline)) __u32 socket_filter_refs(__u64 sk_key, __u8 memory_bio) {
   __u32 zero = 0;
   __u32 *mode = bpf_map_lookup_elem(&sni_check_mode, &zero);
   __u8 audit = mode && *mode == SNI_CHECK_AUDIT;
@@ -4190,8 +4192,14 @@ static __always_inline void ledger_poison_apply(struct ledger_inbox *in,
 // checksums against a copy torn by an element recycled under it.
 //
 // Deliberately __noinline: its own stack frame (see socket_filter_refs).
-static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
-                                                     __u64 sk_key, __u32 tgid) {
+// Global (no static): the verifier checks it once on its own, not again at
+// each call (bpf_kprobe_membio_publish calls it from a bpf_loop callback,
+// which the verifier walks more than once). Its arguments are scalars.
+// Returns 1 when the write was published.
+__attribute__((noinline)) int ledger_publish(struct tc_dest_key *tdk, __u64 sk_key,
+                                             __u32 tgid) {
+  if (!tdk)
+    return 0;
   struct sock *sk = (struct sock *)sk_key;
   // tc checks the socket's cookie against the entry's (a new connection
   // behind the same key starts a new one). tc creates every socket's
@@ -4199,14 +4207,14 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
   __u64 cookie = BPF_CORE_READ(sk, __sk_common.skc_cookie.counter);
   if (!cookie) {
     dbg_inc(DBG_LEDGER_NO_COOKIE);
-    return;
+    return 0;
   }
 
   __u32 zero = 0;
   struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
   struct tls_conn_state *conn = bpf_map_lookup_elem(&conn_state_scratch, &zero);
   if (!st || !conn)
-    return;
+    return 0;
   // The connection's tc_dest_key plus the destination port (ledger_types.h, struct
   // ledger_key: two sockets of a container can share a source port).
   struct ledger_key *lk = &st->pk.conn;
@@ -4297,10 +4305,11 @@ static __attribute__((noinline)) void ledger_publish(struct tc_dest_key *tdk,
     // tc would never count it: not published.
     if (st->ref_count)
       bpf_map_delete_elem(&ledger_pending, &st->pk);
-    return;
+    return 0;
   }
   if (st->ref_count)
     dbg_inc(DBG_LEDGER_PUBLISH);
+  return st->ref_count != 0;
 }
 
 
@@ -4914,15 +4923,20 @@ static __always_inline void kprobe_store_h(__u32 tgid, __u64 ssl_ptr,
 // bpf_kprobe_membio_publish) and records the place in kprobe_stage: 1
 // placed; 0 never placed (counted: the write is dropped);
 // MEMBIO_PLACE_WAIT not yet (its count has no base yet: the send of its
-// connection's first counted record gives one). Out of line, so its locals are not on the tcp_sendmsg
-// kprobe's frame (6.1 / 6.6 add every frame of a call chain against the
-// 512-byte stack).
+// connection's first counted record gives one). Out of line, so its locals
+// are not on the kprobe's frame (6.1 / 6.6 add every frame of a call chain
+// against the 512-byte stack); global, so the verifier checks it once (see
+// socket_filter_refs).
 #define MEMBIO_PLACE_WAIT 2
-static __attribute__((noinline)) int membio_place(void *sk, struct msghdr *msg,
-                                                  struct xor_pending_key *pk,
-                                                  __u32 wseq, __u64 size) {
-  if (!sk || !pk)
+__attribute__((noinline)) int membio_place(__u64 sk_key, __u64 msg_key,
+                                           struct xor_pending_key *pk_arg, __u32 wseq,
+                                           __u64 size) {
+  void *sk = (void *)sk_key;
+  struct msghdr *msg = (struct msghdr *)msg_key;
+  if (!sk || !pk_arg)
     return 0;
+  struct xor_pending_key k = *pk_arg; // a map key on the stack
+  struct xor_pending_key *pk = &k;
   __u32 zero = 0;
   struct xor_pending_val *pending = bpf_map_lookup_elem(&xor_pending, pk);
   if (!pending)
@@ -5241,7 +5255,7 @@ static long membio_publish_step(__u64 i, void *data) {
     dbg_inc(DBG_XOR_PENDING_EXPIRED);
     goto drop;
   }
-  int placed = membio_place(lc->sk, lc->msg, &pk, lc->wseq, lc->size);
+  int placed = membio_place((__u64)lc->sk, (__u64)lc->msg, &pk, lc->wseq, lc->size);
   if (placed == MEMBIO_PLACE_WAIT)
     return 1;
   if (placed != 1)
