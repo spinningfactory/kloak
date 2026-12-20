@@ -84,6 +84,14 @@ type BoringSSLOffsets struct {
 	// (membio_count_base): 0 = unknown, and the build's TLS 1.3 memory-BIO
 	// writes are not rewritten.
 	AEADToFixedNonce uint32
+	// SSLToServerBit is SSL.server's place, in bits from the SSL pointer
+	// (byte * 8 + bit, the bit counted from the byte's least significant):
+	// a bool bitfield, set on the server half of a connection
+	// (SSL_set_accept_state). Only client connections' memory-BIO writes are
+	// rewritten, so a server SSL gets no record count (membio_count_entry),
+	// whose entries would evict the clients' on a busy Bun server. 0 =
+	// unknown: server SSLs are counted too.
+	SSLToServerBit uint32
 }
 
 // AESKeyRoundsOff is the offset of AES_KEY.rounds past rd_key (rd_key is
@@ -107,7 +115,7 @@ var boringsslOffsetTable = map[string]BoringSSLOffsets{
 	//   SSLAEADContext.ctx_(8) + EVP_AEAD_CTX.state(8) + key(0) + gcm128_key.aes(272) = 288,
 	//   ssl_st.wbio = 32, SSL3_STATE.version = 208 (every tracked tag).
 	// The LP64 struct layout is architecture-independent (same on x86_64).
-	"default": {SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40, S3ToClientRandom: 48, SSLToMaxSendFragment: 16, S3ToWriteSequence: 8, S3ToUnreportedBytes: 144, S3ToPendingWrite: 152, AEADToFixedNonce: 584}, // verified against 0.20261208.0
+	"default": {SSLToS3: 48, S3ToAEAD: 272, S3ToVersion: 208, AEADToAESKey: 288, SSLToWBIO: 32, BIOToNum: 40, S3ToClientRandom: 48, SSLToMaxSendFragment: 16, S3ToWriteSequence: 8, S3ToUnreportedBytes: 144, S3ToPendingWrite: 152, AEADToFixedNonce: 584, SSLToServerBit: 1312}, // verified against 0.20261208.0
 }
 
 // DetectBoringSSL reports whether the library/binary at libPath is BoringSSL

@@ -231,6 +231,9 @@ var debugEvents = []dataplaneEvent{
 	{"xor_gap_refs", eventUnrewritten},
 	{"xor_gap_dense", eventUnrewritten},
 	{"xor_gap_steps", eventUnrewritten},
+	// A BoringSSL (Bun) memory-BIO write on a server SSL: no record count,
+	// which only a client's sends use (membio_count_entry).
+	{"membio_count_server", eventInfo},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum
