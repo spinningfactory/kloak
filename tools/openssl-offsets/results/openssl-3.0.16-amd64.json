@@ -20,7 +20,13 @@
     "ssl_to_version": 0,
     "ssl_to_wbio": 24,
     "ssl_to_client_random": 352,
-    "bio_to_num_write": 104
+    "bio_to_num_write": 104,
+    "ssl_to_padding_cb": 7504,
+    "ssl_to_block_padding": 7520,
+    "ssl_to_hs_padding": 0,
+    "wrl_to_padding_cb": 0,
+    "wrl_to_block_padding": 0,
+    "wrl_to_hs_padding": 0
   },
   "sizes": {
     "SSL_CONNECTION": null,
@@ -40,6 +46,12 @@
     "AlgctxToVAESHKey1": 0,
     "EncCtxToEncrypt": 16,
     "SSLToClientRandom": 352,
-    "BIOToNumWrite": 104
+    "BIOToNumWrite": 104,
+    "SSLToPaddingCb": 7504,
+    "SSLToBlockPadding": 7520,
+    "SSLToHSPadding": 0,
+    "WRLToPaddingCb": 0,
+    "WRLToBlockPadding": 0,
+    "WRLToHSPadding": 0
   }
 }

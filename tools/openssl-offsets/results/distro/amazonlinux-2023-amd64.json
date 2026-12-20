@@ -3,18 +3,26 @@
   "arch": "amd64",
   "openssl_version": "OpenSSL 3.5.8 25 Aug 2026",
   "packages": [
-    "openssl-debuginfo-3.5.8-1.amzn2023.0.4.x86_64.rpm",
-    "openssl-libs-3.5.8-1.amzn2023.0.4.x86_64.rpm",
-    "openssl-libs-debuginfo-3.5.8-1.amzn2023.0.4.x86_64.rpm"
+    "openssl-debuginfo-3.5.8-1.amzn2023.0.5.x86_64.rpm",
+    "openssl-libs-3.5.8-1.amzn2023.0.5.x86_64.rpm",
+    "openssl-libs-debuginfo-3.5.8-1.amzn2023.0.5.x86_64.rpm"
   ],
   "build_ids": {
-    "libcrypto.so.3": "ac00db11252fa7ac14d52c955034befe07bf00a6",
-    "libssl.so.3": "cabe51287c96e21b949c43d8621f473ccfec0499"
+    "libcrypto.so.3": "29d4ef11b81ad1a93ca986c80b94ca61832a040b",
+    "libssl.so.3": "21dccac265ade74c66de537202297e722d8a5be9"
+  },
+  "debug_matches": {
+    "libcrypto.so.3": true,
+    "libssl.so.3": true
   },
   "chain": "4-hop",
   "vaes_hkey1_status": "ok",
   "sizes": {
     "PROV_GCM_CTX": 704
+  },
+  "padding_getter": {
+    "code": "f30f1efa4885ff742f8b0785c0741aa88074253d80000000751e488b7f784885ff74158b0785c0750f488b87f00c0000c30f1f800000000031c0c3",
+    "record_padding_arg": 3312
   },
   "kloak_config": {
     "SSLToWRL": 3208,
@@ -26,6 +34,12 @@
     "AlgctxToGCMKey": 640,
     "AlgctxToKeySched": 704,
     "AlgctxToVAESHKey1": 584,
-    "EncCtxToEncrypt": 16
+    "EncCtxToEncrypt": 16,
+    "SSLToPaddingCb": 3304,
+    "SSLToBlockPadding": 3320,
+    "SSLToHSPadding": 3328,
+    "WRLToPaddingCb": 4400,
+    "WRLToBlockPadding": 4192,
+    "WRLToHSPadding": 4200
   }
 }
