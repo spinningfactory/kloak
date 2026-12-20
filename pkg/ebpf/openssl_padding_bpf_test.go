@@ -188,9 +188,11 @@ func runOpenSSLPadCase(t *testing.T, py string, c opensslPadCase) {
 		t.Fatal("no padding offsets for the system libssl")
 	}
 	want := c.refusedBy
-	if c.mode == "wrl-only" && offsets.WRLToEncCtx == 0 {
+	if c.mode == "wrl-only" && (offsets.WRLToEncCtx == 0 || offsets.WRLToBlockPadding == 0) {
 		// 3.0/3.1 pad with the SSL's settings as they seal each record:
-		// SSL_set_block_padding(1) turned padding off.
+		// SSL_set_block_padding(1) turned padding off. A release without
+		// its own row is not checked at the write record layer
+		// (lookupOpenSSLOffsets): only the SSL's settings, cleared here.
 		want = ""
 	}
 
