@@ -386,6 +386,7 @@ enum {
   DBG_XOR_GAP_STEPS,         // a write's placeholders take more than FRAME_WRITE_STEPS pieces and gaps: as written
   DBG_XOR_PENDING_FULL,      // xor_pending full (--ledger-pending-writes): the write was not staged, as written
   DBG_XOR_PENDING_FAIL,      // staging the write in xor_pending failed otherwise: as written
+  DBG_MEMBIO_QUEUE_DROPPED,  // a queued memory-BIO write dropped when its connection's queue overflowed: as written
   DBG_MAX,
 };
 
@@ -401,6 +402,12 @@ static __always_inline void dbg_inc(__u32 idx) {
   __u64 *val = bpf_map_lookup_elem(&debug_counters, &idx);
   if (val)
     __sync_fetch_and_add(val, 1);
+}
+
+static __always_inline void dbg_add(__u32 idx, __u64 n) {
+  __u64 *val = bpf_map_lookup_elem(&debug_counters, &idx);
+  if (val && n)
+    __sync_fetch_and_add(val, n);
 }
 
 // secret_binding_allows reports whether the current process may redeem the
@@ -927,6 +934,7 @@ struct {
   __type(key, struct membio_queue_key);
   __type(value, struct membio_queue_val);
 } membio_queue SEC(".maps");
+
 
 #ifndef E2BIG
 #define E2BIG 7 // a full hash map's update (uapi errno; vmlinux.h has no macros)
@@ -3378,6 +3386,52 @@ int bpf_h_extract(void *ctx) {
   return 0;
 }
 
+// membio_queue_drop_step deletes the queued write head + i (bpf_loop).
+struct membio_queue_drop {
+  struct xor_pending_key pk; // tgid, conn; idx set per write
+  __u32 head;
+  __u32 n;
+  __u32 dropped;
+};
+
+static long membio_queue_drop_step(__u64 i, void *data) {
+  struct membio_queue_drop *d = data;
+  if (i >= d->n)
+    return 1;
+  d->pk.idx = d->head + (__u32)i;
+  if (bpf_map_delete_elem(&xor_pending, &d->pk) == 0)
+    d->dropped++;
+  return 0;
+}
+
+// membio_queue_overflow refuses a memory-BIO write that finds its
+// connection's queue full (MEMBIO_QUEUE_MAX writes no send took), and fails
+// closed: a placeholder may run across the queued writes and this one (a
+// 1 MiB one is 64 writes of 16 KiB), so every queued write of the
+// connection is dropped too and its continuation (xor_continuation) ended.
+// They all go out as the application wrote them, never part real, part
+// placeholder. Counted: membio_queue_full for the write, membio_queue_dropped
+// for each queued one.
+static __always_inline void membio_queue_overflow(struct membio_queue_val *q,
+                                                  const struct membio_queue_key *qk,
+                                                  __u64 ssl_ptr) {
+  dbg_inc(DBG_MEMBIO_QUEUE_FULL);
+  struct membio_queue_drop d = {};
+  d.pk.tgid = qk->tgid;
+  d.pk.conn = qk->conn;
+  d.head = q->head;
+  d.n = q->tail - q->head;
+  bpf_loop(MEMBIO_QUEUE_MAX, membio_queue_drop_step, &d, 0);
+  q = bpf_map_lookup_elem(&membio_queue, qk);
+  if (q)
+    q->head = q->tail; // empty: the next write starts a queue
+  dbg_add(DBG_MEMBIO_QUEUE_DROPPED, d.dropped);
+  struct tls_conn_key ck = {};
+  ck.tgid = qk->tgid;
+  ck.ssl_ptr = ssl_ptr;
+  bpf_map_delete_elem(&xor_continuation, &ck);
+}
+
 SEC("uprobe/xor_path")
 int bpf_xor_path(void *ctx) {
   struct uprobe_chain *ch = uprobe_chain_get(0);
@@ -3523,7 +3577,7 @@ next:
     }
     __u32 tail = q->tail;
     if (tail - q->head >= MEMBIO_QUEUE_MAX) {
-      dbg_inc(DBG_MEMBIO_QUEUE_FULL);
+      membio_queue_overflow(q, &qk, ch->ssl_ptr);
       return 0;
     }
     pk.idx = tail;

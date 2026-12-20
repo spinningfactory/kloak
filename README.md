@@ -180,7 +180,7 @@ A placeholder of any length is rewritten across TLS records, TCP segments (retra
 Not rewritten (sent as written):
 
 - a memory-BIO write (Node.js, Bun) that the TLS library cuts into more than one record (a write over 16 KiB);
-- a memory-BIO connection's (Node.js, Bun, Python's `SSLObject`) write beyond 128 that the application encrypts before it sends any of them (`membio_queue_full`);
+- the writes of a memory-BIO connection (Node.js, Bun, Python's `SSLObject`) whose application encrypts more than 128 placeholder-carrying writes before it sends any of them: the 129th and the 128 waiting all go out as written, so a placeholder spread over them never arrives part real (`membio_queue_full`, `membio_queue_dropped`; a 1 MiB secret in Bun's 16 KiB writes is 64);
 - a TLS 1.3 connection whose library pads its records (none of the supported ones does by default);
 - a placeholder whose first 8 bytes (its lookup key) are cut across two writes: the first write's bytes can't be told from text, and leave before the next write shows the rest;
 - an HTTP/2 header value cut by a frame boundary (a header block over 16 KiB, sent as HEADERS + CONTINUATION), or an HTTP/1.1 body value cut by chunked encoding.

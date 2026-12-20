@@ -234,6 +234,9 @@ var debugEvents = []dataplaneEvent{
 	// write was not staged, its placeholders go out as written.
 	{"xor_pending_full", eventUnrewritten},
 	{"xor_pending_fail", eventUnrewritten},
+	// A queued memory-BIO write dropped when its connection's queue
+	// overflowed (membio_queue_full): its placeholders go out as written.
+	{"membio_queue_dropped", eventUnrewritten},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum

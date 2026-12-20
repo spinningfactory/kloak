@@ -570,3 +570,46 @@ func TestMemoryBIOBurst(t *testing.T) {
 		}
 	}
 }
+
+// TestMemoryBIOQueueOverflow: a placeholder written over more writes than a
+// connection's queue holds before a send (MEMBIO_QUEUE_MAX) fails closed:
+// the write that finds the queue full is refused (membio_queue_full), every
+// queued write is dropped with it (membio_queue_dropped) and the
+// continuation ended, so the placeholder goes out whole as written, none of
+// it real. The queue starts again: a placeholder written after it, in the
+// same flush, is published.
+func TestMemoryBIOQueueOverflow(t *testing.T) {
+	const queueMax, piece = 128, 100
+	f := newInboxFixture(t, shadowSnapshot(t, realOfLen(64), realOfLen((queueMax+2)*piece)))
+	short, long := []byte(f.secrets[0].Shadow), []byte(f.secrets[1].Shadow)
+	stream := bytes.Join([][]byte{bytes.Repeat([]byte{'-'}, 10), long, bytes.Repeat([]byte{'-'}, 10)}, nil)
+	args := []string{"1"}
+	writes := 0
+	for off := 0; off < len(stream); off += piece {
+		args = append(args, hex.EncodeToString(stream[off:min(off+piece, len(stream))]))
+		writes++
+	}
+	if writes <= queueMax {
+		t.Fatalf("%d writes do not overflow the queue", writes)
+	}
+	last := append(bytes.Repeat([]byte{'-'}, 7), short...)
+	args = append(args, hex.EncodeToString(last))
+	py := startMembioPy(t, f, membioBurstPy, 1, args...)
+	names := []string{"ledger_publish", "membio_queue_full", "membio_queue_dropped", "xor_pending_replaced"}
+	before := f.counters(t, names...)
+	if _, err := io.WriteString(py.stdin, "go\n"); err != nil {
+		t.Fatal(err)
+	}
+	if l := py.readLine(); l != "done" {
+		t.Fatalf("python: %q", l)
+	}
+	f.checkDeltas(t, before, map[string]uint64{"ledger_publish": 1, "membio_queue_full": 1,
+		"membio_queue_dropped": queueMax, "xor_pending_replaced": 0})
+	in, ok := readPending(t, f.objs, py.keys[0])
+	if !ok || in.NextSeq != 2 {
+		t.Fatalf("entry %v, %d writes published, want the last one only", ok, in.NextSeq-1)
+	}
+	if refs := slotRefs(&in, 1); len(refs) != 1 || refs[0] != f.wantRef(t, short, 7) {
+		t.Errorf("published refs %v, want %v", refs, f.wantRef(t, short, 7))
+	}
+}
