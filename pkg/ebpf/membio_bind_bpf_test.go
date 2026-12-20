@@ -526,7 +526,8 @@ func TestMemoryBIOBurst(t *testing.T) {
 	py := startMembioPy(t, f, membioBurstPy, 1, args...)
 	names := []string{"ledger_publish", "xor_pending_replaced", "xor_pending_expired",
 		"membio_other_conn", "membio_unplaced", "membio_queue_full", "membio_anchor_sent"}
-	before := f.counters(t, names...)
+	before := f.counters(t, append([]string{"membio_queue_depth_1", "membio_queue_depth_2_8",
+		"membio_queue_depth_9_32"}, names...)...)
 	if _, err := io.WriteString(py.stdin, "go\n"); err != nil {
 		t.Fatal(err)
 	}
@@ -534,6 +535,14 @@ func TestMemoryBIOBurst(t *testing.T) {
 		t.Fatalf("python: %q", l)
 	}
 	want := map[string]uint64{"ledger_publish": uint64(rounds * len(wants))}
+	// Each flush queues 4 writes (the one with no placeholder is not
+	// staged): depths 1, then 2 to 4.
+	for n, w := range map[string]uint64{"membio_queue_depth_1": rounds, "membio_queue_depth_2_8": 3 * rounds,
+		"membio_queue_depth_9_32": 0} {
+		if d := debugCounter(t, f.objs, n) - before[n]; d != w {
+			t.Errorf("%s +%d, want +%d", n, d, w)
+		}
+	}
 	for _, n := range names {
 		if d := debugCounter(t, f.objs, n) - before[n]; d != want[n] {
 			t.Errorf("%s +%d, want +%d", n, d, want[n])

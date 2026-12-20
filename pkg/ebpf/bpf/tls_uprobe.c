@@ -387,6 +387,11 @@ enum {
   DBG_XOR_PENDING_FULL,      // xor_pending full (--ledger-pending-writes): the write was not staged, as written
   DBG_XOR_PENDING_FAIL,      // staging the write in xor_pending failed otherwise: as written
   DBG_MEMBIO_QUEUE_DROPPED,  // a queued memory-BIO write dropped when its connection's queue overflowed: as written
+  DBG_MEMBIO_QUEUE_DEPTH_1,      // a memory-BIO write queued alone (its connection's queue, it included)
+  DBG_MEMBIO_QUEUE_DEPTH_2_8,    // ... queued 2nd to 8th
+  DBG_MEMBIO_QUEUE_DEPTH_9_32,   // ... 9th to 32nd
+  DBG_MEMBIO_QUEUE_DEPTH_33_64,  // ... 33rd to 64th
+  DBG_MEMBIO_QUEUE_DEPTH_65_128, // ... 65th to MEMBIO_QUEUE_MAX
   DBG_MAX,
 };
 
@@ -3600,8 +3605,16 @@ next:
     dbg_inc((int)err == -E2BIG ? DBG_XOR_PENDING_FULL : DBG_XOR_PENDING_FAIL);
     return 0;
   }
-  if (q)
+  if (q) {
     q->tail = pk.idx + 1;
+    // How deep the connection's queue got (the writes no send took yet,
+    // this one included): how close applications come to MEMBIO_QUEUE_MAX.
+    __u32 depth = pk.idx + 1 - q->head;
+    dbg_inc(depth <= 1 ? DBG_MEMBIO_QUEUE_DEPTH_1 :
+            depth <= 8 ? DBG_MEMBIO_QUEUE_DEPTH_2_8 :
+            depth <= 32 ? DBG_MEMBIO_QUEUE_DEPTH_9_32 :
+            depth <= 64 ? DBG_MEMBIO_QUEUE_DEPTH_33_64 : DBG_MEMBIO_QUEUE_DEPTH_65_128);
+  }
 
   dbg_inc(DBG_XOR_DELTA_DONE);
   return 0;

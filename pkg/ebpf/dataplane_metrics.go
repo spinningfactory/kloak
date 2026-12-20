@@ -237,6 +237,14 @@ var debugEvents = []dataplaneEvent{
 	// A queued memory-BIO write dropped when its connection's queue
 	// overflowed (membio_queue_full): its placeholders go out as written.
 	{"membio_queue_dropped", eventUnrewritten},
+	// Memory-BIO writes queued, by how deep their connection's queue was
+	// with them (the writes no send took yet): how close applications come
+	// to MEMBIO_QUEUE_MAX (128).
+	{"membio_queue_depth_1", eventInfo},
+	{"membio_queue_depth_2_8", eventInfo},
+	{"membio_queue_depth_9_32", eventInfo},
+	{"membio_queue_depth_33_64", eventInfo},
+	{"membio_queue_depth_65_128", eventInfo},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum
