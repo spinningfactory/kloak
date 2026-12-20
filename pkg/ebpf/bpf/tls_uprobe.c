@@ -384,6 +384,8 @@ enum {
   DBG_XOR_GAP_REFS,          // a framed placeholder needs more references than the write has left: as written
   DBG_XOR_GAP_DENSE,         // a framed placeholder's pieces could put more than 4 in a TLS record: as written
   DBG_XOR_GAP_STEPS,         // a write's placeholders take more than FRAME_WRITE_STEPS pieces and gaps: as written
+  DBG_XOR_PENDING_FULL,      // xor_pending full (--ledger-pending-writes): the write was not staged, as written
+  DBG_XOR_PENDING_FAIL,      // staging the write in xor_pending failed otherwise: as written
   DBG_MAX,
 };
 
@@ -890,6 +892,14 @@ struct xor_pending_key {
   __u64 g;  // a Go write's goroutine (runtime.g *); 0: not a Go write
 };
 
+#ifndef E2BIG
+#define E2BIG 7 // a full hash map's update (uapi errno; vmlinux.h has no macros)
+#endif
+
+// Sized at load like ledger_pending (--ledger-pending-writes): every write
+// staged here waits for its send, and then for tc in ledger_pending. A write
+// that finds it full is not staged (counted, xor_pending_full): its
+// placeholders go out as written.
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(max_entries, 4096);
@@ -3557,7 +3567,12 @@ next:
   }
   ch->pending.sk_cookie = cookie;
   // ssl_ptr, tgid, active already set during mi=0 initialization.
-  bpf_map_update_elem(&xor_pending, &pk, &ch->pending, BPF_ANY);
+  // Full (-E2BIG; compared as 32 bits, see ledger_publish): not staged.
+  long err = bpf_map_update_elem(&xor_pending, &pk, &ch->pending, BPF_ANY);
+  if (err) {
+    dbg_inc((int)err == -E2BIG ? DBG_XOR_PENDING_FULL : DBG_XOR_PENDING_FAIL);
+    return 0;
+  }
 
   dbg_inc(DBG_XOR_DELTA_DONE);
   return 0;
@@ -4151,10 +4166,6 @@ static __attribute__((noinline)) __u32 socket_filter_refs(__u64 sk_key,
   st->ref_count = kept;
   return kept;
 }
-
-#ifndef E2BIG
-#define E2BIG 7 // a full hash map's update (uapi errno; vmlinux.h has no macros)
-#endif
 
 // ledger_poison_set remembers, in the inbox, the placeholder the write's
 // last reference cuts at the write's end (its rest would come in the next
