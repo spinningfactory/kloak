@@ -622,3 +622,196 @@ func TestMemoryBIOQueueOverflow(t *testing.T) {
 		t.Errorf("published refs %v, want %v", refs, f.wantRef(t, short, 7))
 	}
 }
+
+// membioStepPy: one connection running argv in order: a hex payload is
+// encrypted (one SSL_write), "send" sends what is encrypted so far, "pause"
+// prints "paused" and waits for a line on stdin.
+const membioStepPy = `
+import socket, ssl, sys
+host, port = sys.argv[1].rsplit(":", 1)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+print("ready", flush=True)
+sys.stdin.readline()
+s = socket.create_connection((host, int(port)))
+s.getsockopt(socket.SOL_SOCKET, 57, 8)  # SO_COOKIE, as tc makes it
+i, o = ssl.MemoryBIO(), ssl.MemoryBIO()
+obj = ctx.wrap_bio(i, o, server_hostname="api.example.com")
+while True:
+    try:
+        obj.do_handshake()
+        break
+    except ssl.SSLWantReadError:
+        d = o.read()
+        if d: s.sendall(d)
+        d = s.recv(65536)
+        if not d: raise EOFError
+        i.write(d)
+d = o.read()
+if d: s.sendall(d)
+print(s.getsockname()[1], flush=True)
+sys.stdin.readline()
+for a in sys.argv[2:]:
+    if a == "send":
+        s.sendall(o.read())
+    elif a == "pause":
+        print("paused", flush=True)
+        sys.stdin.readline()
+    else:
+        obj.write(bytes.fromhex(a))
+print("done", flush=True)
+sys.stdin.readline()
+`
+
+// TestMemoryBIOQueueEvicted: membio_queue is an LRU (kloak#383). A
+// connection's queue evicted (here deleted) while the write that cut a
+// placeholder waits in it leaves that write unpublished, and the next
+// write, with the placeholder's rest, starts a new queue: it is refused too
+// (membio_cont_evicted), and the queued write dropped, so neither part is
+// patched (never the rest alone, part real, part placeholder). A later
+// write of the connection is published as before. When a send had already
+// published the first part, the rest is published.
+func TestMemoryBIOQueueEvicted(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sent bool // the write with the first part is sent before the eviction
+	}{{"queued", false}, {"sent", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newInboxFixture(t, shadowSnapshot(t, realOfLen(40), realOfLen(300)))
+			s0, s1 := []byte(f.secrets[0].Shadow), []byte(f.secrets[1].Shadow)
+			const cut = 100
+			dash := func(n int) []byte { return bytes.Repeat([]byte{'-'}, n) }
+			first := append(dash(500), s1[:cut]...)
+			rest := append(append([]byte{}, s1[cut:]...), dash(30)...)
+			after := append(dash(7), s0...)
+			args := []string{hex.EncodeToString(first)}
+			if tc.sent {
+				args = append(args, "send")
+			}
+			args = append(args, "pause", hex.EncodeToString(rest), hex.EncodeToString(after), "send")
+			py := startMembioPy(t, f, membioStepPy, 1, args...)
+			names := []string{"ledger_publish", "membio_cont_evicted", "xor_cont_match", "membio_queue_full"}
+			before := f.counters(t, names...)
+			if _, err := io.WriteString(py.stdin, "go\n"); err != nil {
+				t.Fatal(err)
+			}
+			if l := py.readLine(); l != "paused" {
+				t.Fatalf("python: %q", l)
+			}
+			var (
+				qk      tlsuprobeMembioQueueKey
+				qv      tlsuprobeMembioQueueVal
+				evicted []tlsuprobeMembioQueueKey
+			)
+			for it := f.objs.MembioQueue.Iterate(); it.Next(&qk, &qv); {
+				evicted = append(evicted, qk)
+			}
+			if len(evicted) != 1 {
+				t.Fatalf("%d memory-BIO queues, want the connection's", len(evicted))
+			}
+			if err := f.objs.MembioQueue.Delete(&evicted[0]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(py.stdin, "\n"); err != nil {
+				t.Fatal(err)
+			}
+			if l := py.readLine(); l != "done" {
+				t.Fatalf("python: %q", l)
+			}
+
+			headRef, restRef := f.wantRef(t, s1, 500), f.wantRef(t, s1, 500)
+			headRef.len, headRef.first = uint32(cut), uint32(cut)
+			restRef.writeOff, restRef.deltaOff = 0, uint32(cut)
+			restRef.len, restRef.first = uint32(len(s1)-cut), uint32(len(s1)-cut)
+			wantRefs := []ref{f.wantRef(t, s0, 7)}
+			want := map[string]uint64{"ledger_publish": 1, "membio_cont_evicted": 1, "xor_cont_match": 1,
+				"membio_queue_full": 0}
+			if tc.sent {
+				wantRefs = []ref{headRef, restRef, f.wantRef(t, s0, 7)}
+				want = map[string]uint64{"ledger_publish": 3, "membio_cont_evicted": 0, "xor_cont_match": 1,
+					"membio_queue_full": 0}
+			}
+			f.checkDeltas(t, before, want)
+			in, ok := readPending(t, f.objs, py.keys[0])
+			if !ok || int(in.NextSeq-1) != len(wantRefs) {
+				t.Fatalf("entry %v, %d writes published, want %d", ok, in.NextSeq-1, len(wantRefs))
+			}
+			for s, w := range wantRefs {
+				if refs := slotRefs(&in, s+1); len(refs) != 1 || refs[0] != w {
+					t.Errorf("publish %d: refs %v, want %v", s+1, refs, w)
+				}
+			}
+			// Nothing left staged: the evicted queue's write was dropped.
+			var (
+				pk tlsuprobeXorPendingKey
+				pv tlsuprobeXorPendingVal
+			)
+			for it := f.objs.XorPending.Iterate(); it.Next(&pk, &pv); {
+				if pk.Tgid == evicted[0].Tgid {
+					t.Errorf("xor_pending still holds write %d of the connection", pk.Idx)
+				}
+			}
+		})
+	}
+}
+
+// TestMemoryBIOContNotStaged: a write that cuts a placeholder and is not
+// staged (xor_pending full) ends its continuation (xor_cont_end): the next
+// write, with the placeholder's rest, is scanned from its first byte and
+// gets no reference, so the rest is not patched alone.
+func TestMemoryBIOContNotStaged(t *testing.T) {
+	f := newInboxFixture(t, shadowSnapshot(t, realOfLen(40), realOfLen(300)))
+	s0, s1 := []byte(f.secrets[0].Shadow), []byte(f.secrets[1].Shadow)
+	const cut = 100
+	dash := func(n int) []byte { return bytes.Repeat([]byte{'-'}, n) }
+	first := append(dash(500), s1[:cut]...)
+	rest := append(append([]byte{}, s1[cut:]...), dash(30)...)
+	after := append(dash(7), s0...)
+	py := startMembioPy(t, f, membioStepPy, 1, hex.EncodeToString(first), "pause",
+		hex.EncodeToString(rest), hex.EncodeToString(after), "send")
+
+	// Fill it with the writes of a process that does not exist.
+	var filler []tlsuprobeXorPendingKey
+	for i := uint64(1); ; i++ {
+		k := tlsuprobeXorPendingKey{Tgid: 0x383, Sk: i}
+		if err := f.objs.XorPending.Update(&k, &tlsuprobeXorPendingVal{}, ciliumebpf.UpdateNoExist); err != nil {
+			if i <= uint64(f.objs.XorPending.MaxEntries()) {
+				t.Fatalf("xor_pending full after %d entries: %v", i-1, err)
+			}
+			break
+		}
+		filler = append(filler, k)
+	}
+	empty := func() {
+		for i := range filler {
+			_ = f.objs.XorPending.Delete(&filler[i])
+		}
+	}
+	t.Cleanup(empty)
+
+	names := []string{"ledger_publish", "xor_pending_full", "xor_cont_match"}
+	before := f.counters(t, names...)
+	if _, err := io.WriteString(py.stdin, "go\n"); err != nil {
+		t.Fatal(err)
+	}
+	if l := py.readLine(); l != "paused" {
+		t.Fatalf("python: %q", l)
+	}
+	empty()
+	if _, err := io.WriteString(py.stdin, "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if l := py.readLine(); l != "done" {
+		t.Fatalf("python: %q", l)
+	}
+	f.checkDeltas(t, before, map[string]uint64{"xor_pending_full": 1, "xor_cont_match": 0, "ledger_publish": 1})
+	in, ok := readPending(t, f.objs, py.keys[0])
+	if !ok || in.NextSeq != 2 {
+		t.Fatalf("entry %v, %d writes published, want the last one only", ok, in.NextSeq-1)
+	}
+	if refs := slotRefs(&in, 1); len(refs) != 1 || refs[0] != f.wantRef(t, s0, 7) {
+		t.Errorf("published refs %v, want %v", refs, f.wantRef(t, s0, 7))
+	}
+}

@@ -392,6 +392,7 @@ enum {
   DBG_MEMBIO_QUEUE_DEPTH_9_32,   // ... 9th to 32nd
   DBG_MEMBIO_QUEUE_DEPTH_33_64,  // ... 33rd to 64th
   DBG_MEMBIO_QUEUE_DEPTH_65_128, // ... 65th to MEMBIO_QUEUE_MAX
+  DBG_MEMBIO_CONT_EVICTED,   // a memory-BIO write continuing a placeholder whose earlier write was in an evicted queue: both as written
   DBG_MAX,
 };
 
@@ -919,7 +920,9 @@ static __always_inline __u64 membio_conn_id(const __u8 *random) {
 // its own field. A connection holds at most MEMBIO_QUEUE_MAX writes no send
 // took (a 1 MiB request Bun cuts into 16 KiB writes is 64); one more is not
 // staged (counted, membio_queue_full). An LRU: a queue evicted (4096
-// connections staging at once) leaves its writes to their TTL, unpublished.
+// connections staging at once) leaves its writes to their TTL, unpublished,
+// and the rest of a placeholder they cut is refused with them
+// (membio_cont_held).
 #define MEMBIO_QUEUE_MAX 128
 
 struct membio_queue_key {
@@ -1082,7 +1085,8 @@ struct uprobe_chain {
   __u8  scan_pending;   // 1: the next step verifies scan_cand
   __u8  _scan_pad[3];
   struct secret_key scan_key; // scan_cand's key
-  __u32 _pad2;
+  __u32 cont_membio_idx; // prescan_continue: the continuation's membio_idx and membio_at
+  __u64 cont_membio_at;
   // membio_count_entry: the write's place in its connection's TLS stream (a
   // BoringSSL memory BIO's), when the connection's count placed it.
   __u64 membio_pos;
@@ -1123,8 +1127,9 @@ struct xor_cont_val {
   __u32 piece_left;      // frame_walk.piece_left at the write's end
   __u32 frame_len;       // frame_walk.frame_len
   __u32 run_sid;         // frame_walk.run_sid
-  __u32 _pad2;
+  __u32 membio_idx;      // memory BIO: the staged write with the placeholder's bytes before (xor_pending_key.idx)
   struct frame_gap gs;   // in_gap: the gap so far
+  __u64 membio_at;       // memory BIO: that write's created_at; 0: none staged (membio_cont_held)
 };
 
 struct {
@@ -2645,6 +2650,12 @@ KLOAK_GLOBAL_FN int walk_commit(int cut) {
   cv.run_kind = w->run_kind;
   cv.run_sid = w->run_sid;
   cv.pad_after = w->pad_after;
+  // A carried continuation keeps naming the write with its earlier bytes;
+  // bpf_xor_path names this one once it stages it.
+  if (w->cont) {
+    cv.membio_idx = ch->cont_membio_idx;
+    cv.membio_at = ch->cont_membio_at;
+  }
   if (w->in_gap) {
     cv.in_gap = 1;
     cv.gs = w->gs;
@@ -3065,6 +3076,7 @@ volatile const __u64 xor_cont_ttl_ns = XOR_CONT_TTL_NS;
 // Deliberately __noinline: its own stack frame, away from the entry
 // uprobes'.
 static __attribute__((noinline)) void prescan_continue(struct uprobe_chain *ch) {
+  ch->cont_membio_at = 0;
   __u32 total = ch->total_data_len;
   if (total == 0)
     return; // nothing written: the next write continues
@@ -3087,6 +3099,8 @@ static __attribute__((noinline)) void prescan_continue(struct uprobe_chain *ch) 
     dbg_inc(DBG_XOR_CONT_MISMATCH); // the entry changed since
     return;
   }
+  ch->cont_membio_idx = cv.membio_idx;
+  ch->cont_membio_at = cv.membio_at;
   struct frame_walk *w = &ch->walk;
   __builtin_memcpy(&w->key, &cv.key, sizeof(cv.key));
   w->gen = cv.gen;
@@ -3409,6 +3423,45 @@ static long membio_queue_drop_step(__u64 i, void *data) {
   return 0;
 }
 
+// xor_cont_end ends the connection's continuation (xor_continuation) when
+// the write that cut a placeholder is not staged: the rest of it in the
+// next write would be patched alone, part real, part placeholder.
+static __always_inline void xor_cont_end(__u32 tgid, __u64 ssl_ptr) {
+  struct tls_conn_key ck = {};
+  ck.tgid = tgid;
+  ck.ssl_ptr = ssl_ptr;
+  bpf_map_delete_elem(&xor_continuation, &ck);
+}
+
+// membio_cont_held: a memory-BIO write whose first reference continues a
+// placeholder (delta_off > 0) is staged only if the write with the
+// placeholder's earlier bytes (the continuation's membio_idx, membio_at)
+// was taken by a send (no longer in xor_pending) or is still in the
+// connection's queue. One staged in a queue since evicted (membio_queue is
+// an LRU; this write started a new one, fresh, at idx 0) is never
+// published: it is dropped, and 0 returned, so neither part is patched. 0
+// too when no write was staged with the earlier bytes.
+// TODO(kloak#383): a send that takes the earlier write but drops it before
+// ledger_publish (expired, no H, no exact place) leaves no poison
+// (ledger_poison_set covers only a full ledger_pending): the rest is
+// published alone.
+static __always_inline int membio_cont_held(const struct uprobe_chain *ch,
+                                            const struct xor_pending_key *pk,
+                                            const struct membio_queue_val *q, int fresh) {
+  __u64 at = ch->cont_membio_at;
+  if (!at)
+    return 0;
+  struct xor_pending_key ek = *pk;
+  ek.idx = ch->cont_membio_idx;
+  struct xor_pending_val *e = bpf_map_lookup_elem(&xor_pending, &ek);
+  if (!e || e->created_at != at)
+    return 1; // taken by a send (a later write of a later queue may hold its slot)
+  if (!fresh && ek.idx - q->head < q->tail - q->head)
+    return 1; // queued: a send publishes both, in order
+  bpf_map_delete_elem(&xor_pending, &ek);
+  return 0;
+}
+
 // membio_queue_overflow refuses a memory-BIO write that finds its
 // connection's queue full (MEMBIO_QUEUE_MAX writes no send took), and fails
 // closed: a placeholder may run across the queued writes and this one (a
@@ -3431,10 +3484,7 @@ static __always_inline void membio_queue_overflow(struct membio_queue_val *q,
   if (q)
     q->head = q->tail; // empty: the next write starts a queue
   dbg_add(DBG_MEMBIO_QUEUE_DROPPED, d.dropped);
-  struct tls_conn_key ck = {};
-  ck.tgid = qk->tgid;
-  ck.ssl_ptr = ssl_ptr;
-  bpf_map_delete_elem(&xor_continuation, &ck);
+  xor_cont_end(qk->tgid, ssl_ptr);
 }
 
 SEC("uprobe/xor_path")
@@ -3534,11 +3584,16 @@ next:
   // A BIO_s_mem write whose SSL gave no ClientHello random (an OpenSSL
   // release without offsets) could be a server's: not staged, as before
   // memory BIOs of this kind were taken.
-  if (ch->memory_bio && ch->bio_fd == BIO_NUM_MEM &&
-      !(ch->pending.membio_bind & MEMBIO_BIND_RANDOM))
-    return 0;
   struct xor_pending_key pk = {};
   pk.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+  // Not staged from here on: the continuation the write leaves ends too
+  // (xor_cont_end).
+  __u64 ssl_ptr = ch->ssl_ptr;
+  if (ch->memory_bio && ch->bio_fd == BIO_NUM_MEM &&
+      !(ch->pending.membio_bind & MEMBIO_BIND_RANDOM)) {
+    xor_cont_end(pk.tgid, ssl_ptr);
+    return 0;
+  }
   __u8 membio = ch->memory_bio;
   if (ch->chain_type == CHAIN_GO_TLS) {
     pk.g = ch->go_g;
@@ -3552,6 +3607,7 @@ next:
       pk.conn = membio_conn_id(ch->pending.client_random);
     if (!pk.conn) {
       dbg_inc(DBG_MEMBIO_UNPLACED);
+      xor_cont_end(pk.tgid, ssl_ptr);
       return 0;
     }
   }
@@ -3573,19 +3629,32 @@ next:
     qk.tgid = pk.tgid;
     qk.conn = pk.conn;
     q = bpf_map_lookup_elem(&membio_queue, &qk);
+    int fresh = !q;
     if (!q) {
       struct membio_queue_val q0 = {};
       bpf_map_update_elem(&membio_queue, &qk, &q0, BPF_NOEXIST);
       q = bpf_map_lookup_elem(&membio_queue, &qk);
-      if (!q)
+      if (!q) {
+        xor_cont_end(pk.tgid, ssl_ptr);
         return 0;
+      }
     }
     __u32 tail = q->tail;
     if (tail - q->head >= MEMBIO_QUEUE_MAX) {
-      membio_queue_overflow(q, &qk, ch->ssl_ptr);
+      membio_queue_overflow(q, &qk, ssl_ptr);
       return 0;
     }
     pk.idx = tail;
+    // The rest of a placeholder whose earlier bytes are in a write of an
+    // evicted queue: this whole write is refused (membio_cont_evicted).
+    ch = uprobe_chain_get(0);
+    if (!ch)
+      return 0;
+    if (ch->pending.refs[0].delta_off && !membio_cont_held(ch, &pk, q, fresh)) {
+      dbg_inc(DBG_MEMBIO_CONT_EVICTED);
+      xor_cont_end(pk.tgid, ssl_ptr);
+      return 0;
+    }
   }
 
   // References no send published yet are lost when replaced: a write whose
@@ -3603,9 +3672,20 @@ next:
   long err = bpf_map_update_elem(&xor_pending, &pk, &ch->pending, BPF_ANY);
   if (err) {
     dbg_inc((int)err == -E2BIG ? DBG_XOR_PENDING_FULL : DBG_XOR_PENDING_FAIL);
+    xor_cont_end(pk.tgid, ssl_ptr);
     return 0;
   }
   if (q) {
+    // The continuation this write leaves (a placeholder it cuts) names it,
+    // for the next write's membio_cont_held.
+    struct tls_conn_key ck = {};
+    ck.tgid = pk.tgid;
+    ck.ssl_ptr = ssl_ptr;
+    struct xor_cont_val *cv = bpf_map_lookup_elem(&xor_continuation, &ck);
+    if (cv) {
+      cv->membio_idx = pk.idx;
+      cv->membio_at = ch->pending.created_at;
+    }
     q->tail = pk.idx + 1;
     // How deep the connection's queue got (the writes no send took yet,
     // this one included): how close applications come to MEMBIO_QUEUE_MAX.
