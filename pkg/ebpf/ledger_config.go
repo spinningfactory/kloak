@@ -44,10 +44,13 @@ const (
 	MaxLedgerPendingWrites     = 1 << 20
 )
 
-// LedgerPendingEntryBytes is about what one ledger_pending entry takes in
-// the kernel, reserved at load (the map is preallocated): the 48-byte
-// element header, the 48-byte key and the 208-byte struct ledger_slot.
-const LedgerPendingEntryBytes = 304
+// LedgerPendingEntryBytes is about what one pending write takes in the
+// kernel, reserved at load (the maps are preallocated): its ledger_pending
+// entry (the 48-byte element header, the 48-byte key and the 208-byte
+// struct ledger_slot), and its xor_pending entry, sized by the same budget
+// (the 48-byte header, the 32-byte struct xor_pending_key and the 264-byte
+// struct xor_pending_val).
+const LedgerPendingEntryBytes = 304 + 344
 
 // LedgerConfig sizes the tc ledger. The zero value is the defaults.
 type LedgerConfig struct {
@@ -57,7 +60,8 @@ type LedgerConfig struct {
 	// (the pinned map is not adopted).
 	Bytes int64
 	// PendingWrites is how many published writes the node keeps for tc
-	// (see DefaultLedgerPendingWrites); 0: the default. Like Bytes, a
+	// (see DefaultLedgerPendingWrites), and how many staged writes it keeps
+	// for their sends (xor_pending); 0: the default. Like Bytes, a
 	// change loads the data plane again.
 	PendingWrites uint32
 }

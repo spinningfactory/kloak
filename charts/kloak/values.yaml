@@ -128,9 +128,11 @@ controller:
     # (Go's HTTP/1.1 client writes 4 KiB at a time) on a new or busy
     # connection. A write that finds them full is not patched, nor the rest
     # of a placeholder it cut (they go out unchanged, counted in the
-    # ledger_pending_full event). About 304 bytes each, reserved up front and
-    # charged to the controller: 4.75 MiB at the default. Changing it loads the
-    # node's data plane again when the controller restarts.
+    # ledger_pending_full event). It also sizes the writes staged for their
+    # send (xor_pending; a write that finds it full goes out unchanged,
+    # xor_pending_full). About 650 bytes each, reserved up front and charged
+    # to the controller: 10 MiB at the default. Changing it loads the node's
+    # data plane again when the controller restarts.
     ledgerPendingWrites: 16384
   # Prometheus metrics on each controller pod, at /metrics on the "metrics"
   # port: the node's data-plane events (kloak_dataplane_events_total, with
