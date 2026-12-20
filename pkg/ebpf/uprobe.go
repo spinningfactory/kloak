@@ -87,6 +87,9 @@ type watchedHostKey struct {
 // TLSUprobeManager manages the loading and attaching of eBPF uprobes for TLS interception.
 type TLSUprobeManager struct {
 	objs *tlsuprobeObjects
+	// goWrapsDroppedLogged holds the exe inodes whose Go net.Conn wrappers
+	// past goConnWraps were logged (pushGoTLSOffsets): once each.
+	goWrapsDroppedLogged sync.Map
 	// dispatch holds the uprobe trampolines (dispatch_v1.c): every uprobe
 	// runs one, which tail-calls the pipeline's entry program in its slot.
 	dispatch   *dispatchObjects
@@ -2256,10 +2259,17 @@ func (m *TLSUprobeManager) pushGoTLSOffsets(p *tlsProcess, cgroupID uint64) bool
 	pid, exeInode := p.pid, p.exeFile.ino
 
 	// DetectGoTLSOffsets tries DWARF first, then falls back to version-based lookup.
-	version, offsets, err := DetectGoTLSOffsets(p.exePath)
+	version, offsets, droppedWraps, err := detectGoTLSOffsets(p.exePath)
 	if err != nil {
 		m.log.Errorw("Go TLS offset detection failed — Go secrets will NOT be rewritten", "error", err, "pid", pid)
 		return false
+	}
+	// Once per executable: its processes find the same wrappers.
+	if len(droppedWraps) > 0 {
+		if _, logged := m.goWrapsDroppedLogged.LoadOrStore(exeInode, struct{}{}); !logged {
+			m.log.Warnw("Go binary has more net.Conn wrappers than kloak follows: writes through these stay unbound (xor_conn_unbound) and are bound only by their goroutine",
+				"exe", p.exePath, "exeInode", exeInode, "pid", pid, "followed", goConnWraps, "dropped", droppedWraps)
+		}
 	}
 
 	m.log.Debugw("Detected Go TLS offsets",

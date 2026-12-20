@@ -144,10 +144,11 @@ func (s *goConnWrapScan) generated(entry *dwarf.Entry) bool {
 
 // wrappers returns the binary's net.Conn wrappers, by name, at most
 // goConnWraps: types is the address of runtime.types, hashOff the offset
-// of the hash in a runtime type descriptor.
-func (s *goConnWrapScan) wrappers(f *elf.File, types, hashOff uint64) []goConnWrapper {
+// of the hash in a runtime type descriptor. dropped names the ones past
+// goConnWraps: their writes stay unbound (xor_conn_unbound).
+func (s *goConnWrapScan) wrappers(f *elf.File, types, hashOff uint64) (kept []goConnWrapper, dropped []string) {
 	if s.netConn == 0 {
-		return nil
+		return nil, nil
 	}
 	var found []goConnWrapper
 	for name, embeds := range s.embeds {
@@ -183,7 +184,7 @@ func (s *goConnWrapScan) wrappers(f *elf.File, types, hashOff uint64) []goConnWr
 		found = append(found, goConnWrapper{name: name, hash: h, off: conns[0].off})
 	}
 	if len(found) == 0 {
-		return nil
+		return nil, nil
 	}
 	// A hash another type of the binary has too does not tell the wrapper.
 	count := map[uint32]int{}
@@ -200,9 +201,12 @@ func (s *goConnWrapScan) wrappers(f *elf.File, types, hashOff uint64) []goConnWr
 	}
 	sort.Slice(unique, func(i, j int) bool { return unique[i].name < unique[j].name })
 	if len(unique) > goConnWraps {
+		for _, w := range unique[goConnWraps:] {
+			dropped = append(dropped, w.name)
+		}
 		unique = unique[:goConnWraps]
 	}
-	return unique
+	return unique, dropped
 }
 
 // readELFU32s calls fn with the uint32 at each address of addrs in f's

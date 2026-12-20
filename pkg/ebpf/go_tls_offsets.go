@@ -141,14 +141,22 @@ func goTLSOffsetsForArch(entry goTLSOffsetEntry, goarch string) GoTLSOffsets {
 // DetectGoTLSOffsets reads a Go binary and returns the struct offsets needed
 // for H extraction. Tries DWARF first, then falls back to version-based lookup.
 func DetectGoTLSOffsets(exePath string) (version string, offsets GoTLSOffsets, err error) {
+	version, offsets, _, err = detectGoTLSOffsets(exePath)
+	return version, offsets, err
+}
+
+// detectGoTLSOffsets is DetectGoTLSOffsets, with the names of the net.Conn
+// wrappers it found past goConnWraps (not followed: see wrappers).
+func detectGoTLSOffsets(exePath string) (version string, offsets GoTLSOffsets, droppedWraps []string, err error) {
 	// Try DWARF-based detection first.
-	version, offsets, err = detectGoTLSFromDWARF(exePath)
+	version, offsets, droppedWraps, err = detectGoTLSFromDWARF(exePath)
 	if err == nil {
-		return version, offsets, nil
+		return version, offsets, droppedWraps, nil
 	}
 
 	// Fall back to buildinfo version lookup.
-	return detectGoTLSByVersion(exePath)
+	version, offsets, err = detectGoTLSByVersion(exePath)
+	return version, offsets, nil, err
 }
 
 // attrGoRuntimeType is DW_AT_go_runtime_type, on a type's DWARF entry:
@@ -222,16 +230,18 @@ func elfGoArch(path string) (string, error) {
 	}
 }
 
-func detectGoTLSFromDWARF(exePath string) (string, GoTLSOffsets, error) {
+// detectGoTLSFromDWARF reads the offsets from exePath's DWARF, and names
+// the net.Conn wrappers it found past goConnWraps (see wrappers).
+func detectGoTLSFromDWARF(exePath string) (version string, offsets GoTLSOffsets, droppedWraps []string, err error) {
 	f, err := elf.Open(exePath)
 	if err != nil {
-		return "", GoTLSOffsets{}, fmt.Errorf("opening ELF %s: %w", exePath, err)
+		return "", GoTLSOffsets{}, nil, fmt.Errorf("opening ELF %s: %w", exePath, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	dw, err := f.DWARF()
 	if err != nil {
-		return "", GoTLSOffsets{}, fmt.Errorf("reading DWARF from %s: %w", exePath, err)
+		return "", GoTLSOffsets{}, nil, fmt.Errorf("reading DWARF from %s: %w", exePath, err)
 	}
 
 	// Get Go version from buildinfo.
@@ -245,6 +255,7 @@ func detectGoTLSFromDWARF(exePath string) (string, GoTLSOffsets, error) {
 	structFields := map[string]map[string]uint32{}
 	var tcpConnType uint64 // *net.TCPConn's runtime type descriptor
 	wraps := newGoConnWrapScan(dw)
+	var dropped []string
 	reader := dw.Reader()
 	for {
 		entry, err := reader.Next()
@@ -406,7 +417,9 @@ func detectGoTLSFromDWARF(exePath string) (string, GoTLSOffsets, error) {
 			result.TCPConnToNetFD = tcpConn + connFD
 			result.NetFDToSysfd = pfd + sysfd
 			result.TCPConnHash = h
-			for i, w := range wraps.wrappers(f, base, uint64(typeHash)) {
+			var kept []goConnWrapper
+			kept, dropped = wraps.wrappers(f, base, uint64(typeHash))
+			for i, w := range kept {
 				result.WrapHash[i] = w.hash
 				result.WrapOff[i] = w.off
 				result.WrapCount = uint32(i + 1)
@@ -415,10 +428,10 @@ func detectGoTLSFromDWARF(exePath string) (string, GoTLSOffsets, error) {
 	}
 
 	if len(missing) > 0 {
-		return goVersion, result, fmt.Errorf("missing DWARF offsets: %s", strings.Join(missing, ", "))
+		return goVersion, result, dropped, fmt.Errorf("missing DWARF offsets: %s", strings.Join(missing, ", "))
 	}
 
-	return goVersion, result, nil
+	return goVersion, result, dropped, nil
 }
 
 func getField(structFields map[string]map[string]uint32, structName, fieldName string) (uint32, bool) {

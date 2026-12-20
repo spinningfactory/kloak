@@ -7,12 +7,14 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -33,6 +35,13 @@ import (
 // tests, has no go on it).
 func buildGoWrap(t *testing.T) string {
 	t.Helper()
+	return buildGoProgram(t, "./testdata/gowrap", "")
+}
+
+// buildGoProgram builds the Go main package pkg (run in dir, "" for the
+// package's own) with the toolchain the test runs on, statically.
+func buildGoProgram(t *testing.T, pkg, dir string) string {
+	t.Helper()
 	gobin, err := exec.LookPath("go")
 	if err != nil {
 		root := os.Getenv("GOROOT")
@@ -44,11 +53,16 @@ func buildGoWrap(t *testing.T) string {
 	if _, err := os.Stat(gobin); err != nil {
 		t.Skipf("no go toolchain at %s: %v", gobin, err)
 	}
-	out := filepath.Join(t.TempDir(), "gowrap")
-	cmd := exec.Command(gobin, "build", "-o", out, "./testdata/gowrap")
+	name := filepath.Base(pkg)
+	if pkg == "." {
+		name = filepath.Base(dir)
+	}
+	out := filepath.Join(t.TempDir(), name)
+	cmd := exec.Command(gobin, "build", "-o", out, pkg)
+	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "CGO_ENABLED=0")
 	if b, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("building testdata/gowrap: %v\n%s", err, b)
+		t.Fatalf("building %s: %v\n%s", pkg, err, b)
 	}
 	return out
 }
@@ -151,6 +165,44 @@ func startNestedTLSServer(t *testing.T) string {
 // binary's DWARF are the structs that embed a net.Conn and whose Write is
 // the compiler's, with the embedded net.Conn's offset: gowrap's *fwdConn
 // (after an 8-byte field), not its *ownConn (Write its own).
+// TestGoConnWrappersDropped: a binary with more net.Conn wrappers than
+// GO_CONN_WRAPS keeps the first by name and names the rest, which the
+// controller logs once per executable (their writes stay unbound).
+func TestGoConnWrappersDropped(t *testing.T) {
+	const n = goConnWraps + 2
+	var src strings.Builder
+	src.WriteString("package main\n\nimport (\n\t\"crypto/tls\"\n\t\"net\"\n\t\"os\"\n)\n\n")
+	for i := range n {
+		fmt.Fprintf(&src, "type w%02d struct {\n\tid int\n\tnet.Conn\n}\n\n", i)
+	}
+	src.WriteString("func main() {\n\tvar cs []net.Conn\n")
+	for i := range n {
+		fmt.Fprintf(&src, "\tcs = append(cs, &w%02d{})\n", i)
+	}
+	// Never run: it keeps crypto/tls and *net.TCPConn in the binary.
+	src.WriteString("\tif len(os.Args) > 5 {\n\t\tc, _ := net.Dial(\"tcp\", os.Args[1])\n" +
+		"\t\t_, _ = tls.Client(c, &tls.Config{}).Write(nil)\n\t\tfor _, c := range cs {\n\t\t\t_, _ = c.Write(nil)\n\t\t}\n\t}\n}\n")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module manywraps\n\ngo 1.21\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := buildGoProgram(t, ".", dir)
+	_, off, dropped, err := detectGoTLSOffsets(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off.WrapCount != goConnWraps {
+		t.Errorf("%d wrappers followed, want %d", off.WrapCount, goConnWraps)
+	}
+	want := []string{fmt.Sprintf("main.w%02d", n-2), fmt.Sprintf("main.w%02d", n-1)}
+	if !slices.Equal(dropped, want) {
+		t.Errorf("dropped %v, want %v", dropped, want)
+	}
+}
+
 func TestGoConnWrappersFromDWARF(t *testing.T) {
 	bin := buildGoWrap(t)
 	addr := startQuietTLSServer(t)
