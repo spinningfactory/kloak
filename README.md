@@ -180,7 +180,7 @@ A placeholder of any length is rewritten across TLS records, TCP segments (retra
 Not rewritten (sent as written):
 
 - a memory-BIO write (Node.js, Bun) that the TLS library cuts into more than one record (a write over 16 KiB);
-- a TLS 1.3 connection whose library pads its records (none of the supported ones does by default);
+- a write on a TLS 1.3 connection whose OpenSSL pads its records (`SSL_CTX_set_block_padding`, a record padding callback, or handshake padding; none is set by default; counted as `ossl_pad_block`, `ossl_pad_callback`, `ossl_pad_hs`, and `ossl_pad_unread` when the settings could not be read). Go's `crypto/tls` and BoringSSL never pad. An OpenSSL build whose padding settings kloak cannot find is rewritten without this check (`kloak_openssl_padding_unchecked_total`);
 - a placeholder whose first 8 bytes (its lookup key) are cut across two writes: the first write's bytes can't be told from text, and leave before the next write shows the rest;
 - an HTTP/2 header value cut by a frame boundary (a header block over 16 KiB, sent as HEADERS + CONTINUATION), or an HTTP/1.1 body value cut by chunked encoding.
 
@@ -293,6 +293,7 @@ Each controller pod serves Prometheus metrics for its node at `/metrics` on its 
 | `kloak_secret_store_used_chunks` | gauge | Chunks in use, the previous values of changed secrets included for 30 s. |
 | `kloak_secret_store_refused_entries{reason}` | gauge | Secret entries the last sync left out of the data plane: `full` (no room), `too_long` (longer than `secrets.maxLength`). Their placeholders go out unchanged. |
 | `kloak_go_write_uprobe_entry_fallbacks_total{reason}` | counter | Go `crypto/tls.(*Conn).Write` uprobes attached at the function's entry instead of past its stack-split check: `stack_check_unrecognized` (a Go release or build mode whose check kloak does not decode), `function_unreadable` (the function's code could not be read). There, a Write that grows its goroutine's stack runs the uprobe twice, and a placeholder cut across two Writes may go out partly unpatched. kloak's tests decode Write as every supported Go release compiles it, so a fallback is a Go version or build mode they have not seen: please report it. |
+| `kloak_openssl_padding_unchecked_total{reason}` | counter | OpenSSL offset pushes without the TLS 1.3 record padding check: kloak reads where a build keeps its padding settings from the build's own `SSL_get_record_padding_callback_arg` (a distro may move them: Ubuntu's and Debian's 3.0 do), and could not here: `getter_missing` (no such function), `getter_unrecognized` (code kloak does not decode), `getter_unreadable`, `getter_mismatch` (it reads a field too far from the offset table's). That build's writes on a connection that pads are not refused. kloak's tests decode it as every committed distro build compiles it, on both arches: please report a build that falls back. |
 
 The data plane's counters live in a pinned BPF map: they carry on across controller restarts that keep the data plane, and start again at 0 when it is loaded again (an upgrade that changes the eBPF programs), which `rate()` and `increase()` take as a counter reset.
 
@@ -300,7 +301,7 @@ Each event has a `class`. Alert on the first three:
 
 | Class | Meaning | Events |
 |---|---|---|
-| `unrewritten` | A placeholder went out without its real value because of a failure or a limit: kloak fails closed, and the request carrying it fails upstream. | `kprobe_bridge_h_fail` (no GCM key for the connection: the write's placeholders go out as they are), `vip_dns_unchanged` (a DNS answer for a watched host kept its real addresses: the pod's connections to it get no host-restricted secret), `xor_shadow_read_fail` (a placeholder whose bytes could not be read), `xor_cont_mismatch` / `xor_cont_expired` (a placeholder cut across two writes whose next write did not continue it, or not in time: its first part went out rewritten, the rest as written), `ledger_lost_misfit` / `ledger_refused_*` (tc could not fit a write's placeholders into its TLS records, or follow the connection's records, and left them as written), `ledger_chunk_missing` (the secret changed more than 30 s before its record left) |
+| `unrewritten` | A placeholder went out without its real value because of a failure or a limit: kloak fails closed, and the request carrying it fails upstream. | `kprobe_bridge_h_fail` (no GCM key for the connection: the write's placeholders go out as they are), `vip_dns_unchanged` (a DNS answer for a watched host kept its real addresses: the pod's connections to it get no host-restricted secret), `xor_shadow_read_fail` (a placeholder whose bytes could not be read), `xor_cont_mismatch` / `xor_cont_expired` (a placeholder cut across two writes whose next write did not continue it, or not in time: its first part went out rewritten, the rest as written), `ledger_lost_misfit` / `ledger_refused_*` (tc could not fit a write's placeholders into its TLS records, or follow the connection's records, and left them as written), `ledger_chunk_missing` (the secret changed more than 30 s before its record left), `ossl_pad_*` (a write on a TLS 1.3 connection whose OpenSSL pads its records, or whose padding settings could not be read: see [Supported Runtimes](#supported-runtimes)) |
 | `dropped` | A packet the data plane dropped: TCP sends it again, so a few are harmless; a steady rate slows the pod's connections. | `ledger_busy_drop`, `ledger_chain_busy`, `ledger_chain_lost`, `ledger_hdr_wait_drop`, `ledger_budget_drop`, `ledger_apply_budget_drop` (tc could not patch the segment yet: another CPU held the connection, another chain held this CPU's scratch (PREEMPT_RT), a record header it carries bytes of has not passed, or the packet needs more work than one pass allows), `ledger_tailcall_fail`, `ledger_resume_lost`, `ledger_pull_fail`, `ledger_skb_fail` |
 | `refused` | The policy refused a rewrite, or a connect to a virtual IP: expected for a workload that uses a secret it should not, or sends it elsewhere. | `secret_binding_deny` (a pod redeemed a placeholder of a secret it does not reference; the controller logs which), `sni_deny` (the connection's SNI is not the secret's host), `vip_sock_host_deny` / `vip_sock_addr_deny` (the connection did not go to the secret's host, IP or port), `vip_connect_refused` (a connect to a virtual IP with no address known yet) |
 | `audit` | What `--secret-binding=audit` or `--sni-check=audit` let through, and enforcing would refuse. | `secret_binding_audit`, `sni_audit` |
@@ -332,6 +333,11 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "kloak on {{ $labels.pod }}: a Go program's TLS Write uprobe is at its entry ({{ $labels.reason }}; the controller's log names the executable)"
+      - alert: KloakOpenSSLPaddingUnchecked
+        expr: sum by (pod, reason) (increase(kloak_openssl_padding_unchecked_total[1h])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "kloak on {{ $labels.pod }}: an OpenSSL build's TLS 1.3 padding is not checked ({{ $labels.reason }}; the controller's log names the library)"
 ```
 
 With the Prometheus Operator, a `PodMonitor` selecting the controller pods (`app.kubernetes.io/component: controller`) on the `metrics` port scrapes them.

@@ -91,6 +91,59 @@ SSL_TO_CLIENT_RANDOM=$(get_offset "$SSL_OBJ" "$SSL_STRUCT" "client_random")
 BIO_OBJ=$(find . -name '*bio_lib.o' | head -1)
 BIO_TO_NUM_WRITE=$(get_offset "$BIO_OBJ" "bio_st" "num_write")
 
+# TLS 1.3 record padding (SSL_CTX_set_block_padding[_ex],
+# SSL_CTX_set_record_padding_callback): a padded record's plaintext is shorter
+# than its length, which the tc ledger cannot place, so the data plane refuses
+# the writes of a TLS 1.3 connection that pads (ossl_write_pads). Where the
+# settings live:
+# - 3.0/3.1: ssl_st.record_padding_cb / block_padding, read by do_ssl3_write
+#   as it seals each record.
+# - 3.2+: SSL_CONNECTION.rlayer (record_layer_st) .record_padding_cb /
+#   block_padding / hs_padding (3.4+), copied into each write record layer
+#   (OSSL_RECORD_LAYER.padding: the callback's wrapper, set only when the SSL
+#   had a callback; .block_padding / .hs_padding) when it is created: at
+#   SSL_new and each new epoch (the handshake keys, the application keys, a
+#   KeyUpdate). The record layer pads; the SSL's copy is what its next record
+#   layer will. The data plane reads both.
+# A function pointer prints as `size_t (*record_padding_cb)(...)` in pahole.
+get_offset_fnptr() {
+    local obj="$1" struct="$2" field="$3"
+    pahole -C "$struct" "$obj" 2>/dev/null | \
+        grep -E "\(\*${field}\)\(" | head -1 | \
+        sed -n 's|.*/\*[[:space:]]*\([0-9]*\)[[:space:]].*\*/|\1|p' | tr -d ' '
+}
+# hs_padding (handshake and alert records, SSL_CTX_set_block_padding_ex) is
+# new in 3.4: 0 (none) before, and a release from 3.4 on without it is a
+# layout change (null).
+HS_PADDING_SINCE_34=0
+case "$OPENSSL_VERSION" in
+    "OpenSSL 3."[0-3]"."*) ;;
+    *) HS_PADDING_SINCE_34=1 ;;
+esac
+hs_or_none() { # hs_or_none <offset>: the offset, or 0 / empty (see above)
+    if [ -n "$1" ]; then echo "$1"; elif [ "$HS_PADDING_SINCE_34" = 0 ]; then echo 0; fi
+}
+SSL_TO_PAD_CB="" SSL_TO_BLOCK_PAD="" SSL_TO_HS_PAD=""
+WRL_TO_PAD_CB="" WRL_TO_BLOCK_PAD="" WRL_TO_HS_PAD=""
+if [ "$SSL_STRUCT" = "ssl_st" ]; then
+    SSL_TO_PAD_CB=$(get_offset_fnptr "$SSL_OBJ" ssl_st record_padding_cb)
+    SSL_TO_BLOCK_PAD=$(get_offset "$SSL_OBJ" ssl_st block_padding)
+    SSL_TO_HS_PAD=0
+    WRL_TO_PAD_CB=0 WRL_TO_BLOCK_PAD=0 WRL_TO_HS_PAD=0
+elif [ -n "$RLAYER_OFFSET" ]; then
+    rl_cb=$(get_offset_fnptr "$SSL_OBJ" record_layer_st record_padding_cb)
+    rl_block=$(get_offset "$SSL_OBJ" record_layer_st block_padding)
+    rl_hs=$(get_offset "$SSL_OBJ" record_layer_st hs_padding)
+    [ -n "$rl_cb" ] && SSL_TO_PAD_CB=$((RLAYER_OFFSET + rl_cb))
+    [ -n "$rl_block" ] && SSL_TO_BLOCK_PAD=$((RLAYER_OFFSET + rl_block))
+    if [ -n "$rl_hs" ]; then SSL_TO_HS_PAD=$((RLAYER_OFFSET + rl_hs)); else SSL_TO_HS_PAD=$(hs_or_none ""); fi
+    if [ -n "$REC_OBJ" ]; then
+        WRL_TO_PAD_CB=$(get_offset "$REC_OBJ" ossl_record_layer_st padding)
+        WRL_TO_BLOCK_PAD=$(get_offset "$REC_OBJ" ossl_record_layer_st block_padding)
+        WRL_TO_HS_PAD=$(hs_or_none "$(get_offset "$REC_OBJ" ossl_record_layer_st hs_padding)")
+    fi
+fi
+
 # GCM128_CONTEXT.H
 GCM128_H_OFFSET=$(get_offset "$MODES_OBJ" "gcm128_context" "H")
 
@@ -326,7 +379,13 @@ cat <<EOF
     "ssl_to_version": ${SSL_TO_VERSION:-null},
     "ssl_to_wbio": ${SSL_TO_WBIO:-null},
     "ssl_to_client_random": ${SSL_TO_CLIENT_RANDOM:-null},
-    "bio_to_num_write": ${BIO_TO_NUM_WRITE:-null}
+    "bio_to_num_write": ${BIO_TO_NUM_WRITE:-null},
+    "ssl_to_padding_cb": ${SSL_TO_PAD_CB:-null},
+    "ssl_to_block_padding": ${SSL_TO_BLOCK_PAD:-null},
+    "ssl_to_hs_padding": ${SSL_TO_HS_PAD:-null},
+    "wrl_to_padding_cb": ${WRL_TO_PAD_CB:-null},
+    "wrl_to_block_padding": ${WRL_TO_BLOCK_PAD:-null},
+    "wrl_to_hs_padding": ${WRL_TO_HS_PAD:-null}
   },
   "sizes": {
     "SSL_CONNECTION": ${SIZEOF_SSL_CONNECTION:-null},
@@ -351,7 +410,13 @@ fi)
     "AlgctxToVAESHKey1": ${ALGCTX_TO_VAES_HKEY1},
     "EncCtxToEncrypt": ${ENC_CTX_TO_ENCRYPT:-null},
     "SSLToClientRandom": ${SSL_TO_CLIENT_RANDOM:-null},
-    "BIOToNumWrite": ${BIO_TO_NUM_WRITE:-null}
+    "BIOToNumWrite": ${BIO_TO_NUM_WRITE:-null},
+    "SSLToPaddingCb": ${SSL_TO_PAD_CB:-null},
+    "SSLToBlockPadding": ${SSL_TO_BLOCK_PAD:-null},
+    "SSLToHSPadding": ${SSL_TO_HS_PAD:-null},
+    "WRLToPaddingCb": ${WRL_TO_PAD_CB:-null},
+    "WRLToBlockPadding": ${WRL_TO_BLOCK_PAD:-null},
+    "WRLToHSPadding": ${WRL_TO_HS_PAD:-null}
   }
 }
 EOF

@@ -200,12 +200,14 @@ struct ledger_rec_layout {
 // Assumptions, which the ledger cannot check without the keys:
 // - TLS 1.3 records carry no padding. With padding, the record's
 //   application plaintext is shorter than pt_len, and a write's later bytes
-//   would be mapped to the wrong record. Go, OpenSSL and BoringSSL pad
-//   nothing unless configured to (OpenSSL: SSL_CTX_set_record_padding_callback
-//   / SSL_CTX_set_block_padding).
-//   TODO(kloak#383): read the TLS library's padding configuration (OpenSSL
-//   SSL_CONNECTION.rlayer block_padding / record_padding_cb) at the uprobe
-//   and refuse writes on connections that pad.
+//   would be mapped to the wrong record. Go's crypto/tls and BoringSSL
+//   cannot pad (their sealers add only the content type: (*halfConn).encrypt,
+//   do_seal_record). OpenSSL pads when configured to
+//   (SSL_CTX_set_block_padding, SSL_CTX_set_record_padding_callback, and
+//   from 3.4 SSL_CTX_set_block_padding_ex for handshake records), and the
+//   uprobe refuses the writes of a TLS 1.3 connection that does
+//   (ossl_write_pads, at the offsets the controller reads from the build:
+//   opensslPaddingOffsets).
 // - In TLS 1.3 every record after the handshake is application_data on the
 //   wire: a post-handshake message (KeyUpdate, the client's post-handshake
 //   authentication) looks like one, and would be taken for the write's

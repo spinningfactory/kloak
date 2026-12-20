@@ -70,10 +70,19 @@ for v in "${NEW_VERSIONS[@]}"; do
     # Memory-BIO binding and anchor: s3.client_random, BIO.num_write.
     ssl_to_client_random=$(jq -r '.kloak_config.SSLToClientRandom' "$json")
     bio_to_num_write=$(jq -r '.kloak_config.BIOToNumWrite' "$json")
+    # TLS 1.3 record padding (ossl_write_pads): the SSL's and the write
+    # record layer's settings (0 = a field the release does not have).
+    ssl_to_pad_cb=$(jq -r '.kloak_config.SSLToPaddingCb' "$json")
+    ssl_to_block_pad=$(jq -r '.kloak_config.SSLToBlockPadding' "$json")
+    ssl_to_hs_pad=$(jq -r '.kloak_config.SSLToHSPadding' "$json")
+    wrl_to_pad_cb=$(jq -r '.kloak_config.WRLToPaddingCb' "$json")
+    wrl_to_block_pad=$(jq -r '.kloak_config.WRLToBlockPadding' "$json")
+    wrl_to_hs_pad=$(jq -r '.kloak_config.WRLToHSPadding' "$json")
 
     for field in ssl_to_wrl wrl_to_enc enc_to_algctx algctx_to_h ssl_to_ver ssl_to_wbio \
                  algctx_to_gcm_key algctx_to_ks algctx_to_vaes_hkey1 enc_ctx_to_encrypt \
-                 ssl_to_client_random bio_to_num_write; do
+                 ssl_to_client_random bio_to_num_write ssl_to_pad_cb ssl_to_block_pad ssl_to_hs_pad \
+                 wrl_to_pad_cb wrl_to_block_pad wrl_to_hs_pad; do
       val="${!field}"
       if [ -z "$val" ] || [ "$val" = "null" ]; then
         echo "ERROR: $json is missing field $field — re-run offset discovery" >&2
@@ -84,10 +93,11 @@ for v in "${NEW_VERSIONS[@]}"; do
       echo "WARNING: $json: AVX-512 GCM layout unrecognized — HashKey_1 recovery disabled for $v until reviewed" >&2
     fi
 
-    entry=$(printf '\t"%s": {SSLToWRL: %s, WRLToEncCtx: %s, EncCtxToAlgctx: %s, AlgctxToH: %s, SSLToVersion: %s, SSLToWBIO: %s, AlgctxToGCMKey: %s, AlgctxToKeySched: %s, AlgctxToVAESHKey1: %s, EncCtxToEncrypt: %s, SSLToClientRandom: %s, BIOToNumWrite: %s},' \
+    entry=$(printf '\t"%s": {SSLToWRL: %s, WRLToEncCtx: %s, EncCtxToAlgctx: %s, AlgctxToH: %s, SSLToVersion: %s, SSLToWBIO: %s, AlgctxToGCMKey: %s, AlgctxToKeySched: %s, AlgctxToVAESHKey1: %s, EncCtxToEncrypt: %s, SSLToClientRandom: %s, BIOToNumWrite: %s, SSLToPaddingCb: %s, SSLToBlockPadding: %s, SSLToHSPadding: %s, WRLToPaddingCb: %s, WRLToBlockPadding: %s, WRLToHSPadding: %s},' \
       "$v" "$ssl_to_wrl" "$wrl_to_enc" "$enc_to_algctx" "$algctx_to_h" "$ssl_to_ver" "$ssl_to_wbio" \
       "$algctx_to_gcm_key" "$algctx_to_ks" "$algctx_to_vaes_hkey1" "$enc_ctx_to_encrypt" \
-      "$ssl_to_client_random" "$bio_to_num_write")
+      "$ssl_to_client_random" "$bio_to_num_write" "$ssl_to_pad_cb" "$ssl_to_block_pad" "$ssl_to_hs_pad" \
+      "$wrl_to_pad_cb" "$wrl_to_block_pad" "$wrl_to_hs_pad")
 
     # Insert before the first existing row of a lower version, keeping the
     # table in descending version order (a patch release of an older minor

@@ -12,6 +12,7 @@ require (
 	github.com/vishvananda/netlink v1.3.1
 	github.com/vishvananda/netns v0.0.5
 	go.uber.org/zap v1.28.0
+	golang.org/x/arch v0.34.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	k8s.io/api v0.37.4
