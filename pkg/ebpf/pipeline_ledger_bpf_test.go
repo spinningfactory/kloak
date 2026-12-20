@@ -226,11 +226,25 @@ func (f *inboxFixture) realStream(payloads ...[]byte) []byte {
 	return want
 }
 
-// checkPipeline runs the bytes c sent (captured), from its first published
-// write's first header on, through tc, and checks that they decrypt to want,
-// every record's tag valid. writes is the number of writes c published
-// (tc adopts them only now).
+// checkPipeline checks that the bytes c sent decrypt to want, every
+// record's tag valid (pipelineReceived).
 func (f *inboxFixture) checkPipeline(t *testing.T, c *inboxConn, capture *loCapture, writes int, want []byte) {
+	t.Helper()
+	got := f.pipelineReceived(t, c, capture, writes)
+	if !bytes.Equal(got, want) {
+		i := 0
+		for i < len(got) && i < len(want) && got[i] == want[i] {
+			i++
+		}
+		t.Fatalf("receiver got %d bytes, want %d; first difference at %d", len(got), len(want), i)
+	}
+}
+
+// pipelineReceived runs the bytes c sent (captured), from its first
+// published write's first header on, through tc, and returns what the
+// receiver decrypts, failing if a record's tag is not valid. writes is the
+// number of writes c published (tc adopts them only now).
+func (f *inboxFixture) pipelineReceived(t *testing.T, c *inboxConn, capture *loCapture, writes int) []byte {
 	t.Helper()
 	time.Sleep(100 * time.Millisecond) // the last segments reach the capture
 	capture.close()
@@ -296,13 +310,7 @@ func (f *inboxFixture) checkPipeline(t *testing.T, c *inboxConn, capture *loCapt
 		got = append(got, pt[:len(pt)-1]...)
 		off += 5 + n
 	}
-	if !bytes.Equal(got, want) {
-		i := 0
-		for i < len(got) && i < len(want) && got[i] == want[i] {
-			i++
-		}
-		t.Fatalf("receiver got %d bytes, want %d; first difference at %d", len(got), len(want), i)
-	}
+	return got
 }
 
 // TestPipelineGoTLSToLedger: three writes on one connection, after the
