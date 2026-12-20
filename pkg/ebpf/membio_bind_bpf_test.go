@@ -448,3 +448,125 @@ func TestMemoryBIOThreads(t *testing.T) {
 		}
 	}
 }
+
+// membioBurstPy: one connection that encrypts every payload of argv, then
+// sends them in one flush, rounds times (Node's cork, Bun's 16 KiB writes
+// of one request).
+const membioBurstPy = `
+import socket, ssl, sys
+host, port = sys.argv[1].rsplit(":", 1)
+rounds = int(sys.argv[2])
+payloads = [bytes.fromhex(h) for h in sys.argv[3:]]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+print("ready", flush=True)
+sys.stdin.readline()
+s = socket.create_connection((host, int(port)))
+s.getsockopt(socket.SOL_SOCKET, 57, 8)  # SO_COOKIE, as tc makes it
+i, o = ssl.MemoryBIO(), ssl.MemoryBIO()
+obj = ctx.wrap_bio(i, o, server_hostname="api.example.com")
+while True:
+    try:
+        obj.do_handshake()
+        break
+    except ssl.SSLWantReadError:
+        d = o.read()
+        if d: s.sendall(d)
+        d = s.recv(65536)
+        if not d: raise EOFError
+        i.write(d)
+d = o.read()
+if d: s.sendall(d)
+print(s.getsockname()[1], flush=True)
+sys.stdin.readline()
+for _ in range(rounds):
+    for p in payloads:
+        obj.write(p)
+    s.sendall(o.read())
+print("done", flush=True)
+sys.stdin.readline()
+`
+
+// TestMemoryBIOBurst: a connection that encrypts several writes before one
+// send, one placeholder cut across two of them (kloak#383). Each write is
+// published in its own slot, anchored at its own first record (its
+// ciphertext follows the previous write's), with its own references: the
+// cut placeholder's first part in the first write, its rest (prescan_continue)
+// in the second. Nothing is replaced or joined.
+func TestMemoryBIOBurst(t *testing.T) {
+	f := newInboxFixture(t, shadowSnapshot(t, realOfLen(40), realOfLen(300)))
+	const rounds = 10
+	s0, s1 := []byte(f.secrets[0].Shadow), []byte(f.secrets[1].Shadow)
+	cut := 100
+	dash := func(n int) []byte { return bytes.Repeat([]byte{'-'}, n) }
+	payloads := [][]byte{
+		bytes.Join([][]byte{dash(10), s0, dash(20)}, nil),
+		bytes.Join([][]byte{dash(500), s1[:cut]}, nil),
+		bytes.Join([][]byte{s1[cut:], dash(30)}, nil),
+		dash(64), // no placeholder: not published
+		bytes.Join([][]byte{dash(7), s0}, nil),
+	}
+	r1 := f.wantRef(t, s1, 500)
+	head, rest := r1, r1
+	head.len, head.first = uint32(cut), uint32(cut)
+	rest.writeOff, rest.deltaOff = 0, uint32(cut)
+	rest.len, rest.first = uint32(len(s1)-cut), uint32(len(s1)-cut)
+	wants := []struct {
+		write int
+		ref   ref
+	}{
+		{0, f.wantRef(t, s0, 10)}, {1, head}, {2, rest}, {4, f.wantRef(t, s0, 7)},
+	}
+	args := []string{strconv.Itoa(rounds)}
+	for _, p := range payloads {
+		args = append(args, hex.EncodeToString(p))
+	}
+	py := startMembioPy(t, f, membioBurstPy, 1, args...)
+	names := []string{"ledger_publish", "xor_pending_replaced", "xor_pending_expired",
+		"membio_other_conn", "membio_unplaced", "membio_queue_full", "membio_anchor_sent"}
+	before := f.counters(t, names...)
+	if _, err := io.WriteString(py.stdin, "go\n"); err != nil {
+		t.Fatal(err)
+	}
+	if l := py.readLine(); l != "done" {
+		t.Fatalf("python: %q", l)
+	}
+	want := map[string]uint64{"ledger_publish": uint64(rounds * len(wants))}
+	for _, n := range names {
+		if d := debugCounter(t, f.objs, n) - before[n]; d != want[n] {
+			t.Errorf("%s +%d, want +%d", n, d, want[n])
+		}
+	}
+	in, ok := readPending(t, f.objs, py.keys[0])
+	if !ok || int(in.NextSeq-1) != rounds*len(wants) {
+		t.Fatalf("entry %v, %d writes published, want %d", ok, in.NextSeq-1, rounds*len(wants))
+	}
+	// TLS 1.3, AES-GCM, one record per write: 5 + len + 1 + 16 bytes.
+	var round uint32
+	for _, p := range payloads {
+		round += uint32(len(p)) + 22
+	}
+	at := func(write int) uint32 {
+		var n uint32
+		for _, p := range payloads[:write] {
+			n += uint32(len(p)) + 22
+		}
+		return n
+	}
+	first := in.Slot[1].WriteSeq
+	for s := 1; s <= rounds*len(wants); s++ {
+		r, w := (s-1)/len(wants), wants[(s-1)%len(wants)]
+		sl := &in.Slot[s]
+		refs := slotRefs(&in, s)
+		if sl.Flags != ledgerSlotMembio|ledgerSlotAnchored || int(sl.WriteLen) != len(payloads[w.write]) ||
+			len(refs) != 1 || refs[0] != w.ref {
+			t.Errorf("publish %d: flags %#x, %d bytes, refs %v; want anchored, %d bytes, %v",
+				s, sl.Flags, sl.WriteLen, refs, len(payloads[w.write]), w.ref)
+		}
+		if got, want := sl.WriteSeq-first, uint32(r)*round+at(w.write)-at(wants[0].write); got != want {
+			t.Errorf("publish %d (round %d, write %d): at +%d of the first, want +%d", s, r, w.write, got, want)
+		}
+	}
+}

@@ -63,8 +63,8 @@ func pendingCsum(t *testing.T, pk tlsuprobeLedgerPendingKey, sl *tlsuprobeLedger
 func inboxCsum(t *testing.T, in *tlsuprobeLedgerInbox) uint64 {
 	t.Helper()
 	b := structBytes(t, in)
-	if len(b) != 80 {
-		t.Fatalf("ledger_inbox is %d bytes, want 80", len(b))
+	if len(b) != 48 {
+		t.Fatalf("ledger_inbox is %d bytes, want 48", len(b))
 	}
 	return fnvWords(fnvOffset, b[:len(b)-8])
 }
