@@ -462,3 +462,40 @@ func TestKprobePendingFullFramed(t *testing.T) {
 		t.Errorf("poison %+v left after a write that does not continue it", in.Poison)
 	}
 }
+
+// TestXorPendingFull: a write that finds xor_pending full (sized by
+// --ledger-pending-writes) is not staged (xor_pending_full) and goes out as
+// written; once there is room, the next write is staged and published.
+func TestXorPendingFull(t *testing.T) {
+	f := newInboxFixture(t, shadowSnapshot(t, realOfLen(64)))
+	s := []byte(f.secrets[0].Shadow)
+	c := f.dial(t, true)
+
+	// Fill it with the writes of a process that does not exist.
+	var filler []tlsuprobeXorPendingKey
+	for i := uint64(1); ; i++ {
+		k := tlsuprobeXorPendingKey{Tgid: 0x383, Sk: i}
+		if err := f.objs.XorPending.Update(&k, &tlsuprobeXorPendingVal{}, ciliumebpf.UpdateNoExist); err != nil {
+			if i <= uint64(f.objs.XorPending.MaxEntries()) {
+				t.Fatalf("xor_pending full after %d entries: %v", i-1, err)
+			}
+			break
+		}
+		filler = append(filler, k)
+	}
+	empty := func() {
+		for i := range filler {
+			_ = f.objs.XorPending.Delete(&filler[i])
+		}
+	}
+	t.Cleanup(empty)
+
+	names := []string{"ledger_publish", "xor_pending_full", "xor_pending_fail"}
+	before := f.counters(t, names...)
+	c.write(t, append([]byte("k: "), s...))
+	f.checkDeltas(t, before, map[string]uint64{"xor_pending_full": 1, "xor_pending_fail": 0, "ledger_publish": 0})
+	empty()
+	before = f.counters(t, names...)
+	c.write(t, append([]byte("k: "), s...))
+	f.checkDeltas(t, before, map[string]uint64{"ledger_publish": 1})
+}
