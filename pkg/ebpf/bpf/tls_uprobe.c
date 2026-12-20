@@ -858,20 +858,20 @@ struct xor_pending_val {
 // writes.
 //
 // sk is 0 when the uprobe does not know the socket:
-//   - a memory BIO (Node.js, Bun): the TLS library writes the record into a
-//     buffer the application sends later, maybe with other bytes, so the
-//     write has no socket yet. The kprobe publishes it on every connection
-//     the process sends on while it is pending (XOR_PENDING_TTL_NS), and tc
-//     decides it on the one whose next record has its exact length
-//     (ledger_membio_done). Node.js and Bun encrypt and send on their event
-//     loop's thread, so writes reach the kprobe in the order they were
-//     staged. The connection's next write staged before the first one's send
-//     is joined to it when the records stay those of one write
-//     (membio_join_pending: Bun's 16 KiB writes of one request); a second
-//     connection's write, or one that cannot be joined, replaces it
-//     (counted, xor_pending_replaced): it goes out as written.
-//     TODO(kloak#383): key memory-BIO writes by the BIO and match the
-//     application's send to it, for event loops on several threads.
+//   - a memory BIO (Node.js, Bun, Python's SSLObject): the TLS library
+//     writes the record into a buffer the application sends later, maybe
+//     with other bytes, so the write has no socket yet. It is keyed by its
+//     connection instead (conn: the SSL's ClientHello random, which the SNI
+//     kprobe records for the socket that sent that ClientHello, sni_state),
+//     so the kprobe takes it only on a send of that socket, from whichever
+//     thread sends it (event loops on several threads: Node worker_threads,
+//     Bun workers), and places it there exactly (membio_place). A write
+//     whose SSL gave no random has no connection: not staged (counted,
+//     membio_unplaced). The connection's next write staged before the first
+//     one's send is joined to it when the records stay those of one write
+//     (membio_join_pending: Bun's 16 KiB writes of one request); one that
+//     cannot be joined replaces it (counted, xor_pending_replaced): it goes
+//     out as written. TODO(kloak#383): each write in its own slot (idx).
 //   - a Go Conn whose net.Conn is not a *net.TCPConn (a wrapper: a SOCKS
 //     dialer's conn, TLS in TLS), or a socket the uprobe could not resolve
 //     (counted, xor_conn_unbound): taken by the next send on any socket of
@@ -879,10 +879,23 @@ struct xor_pending_val {
 //     TODO(kloak#383): follow known wrappers to their *net.TCPConn.
 struct xor_pending_key {
   __u32 tgid;
-  __u32 _pad;
-  __u64 sk; // struct sock *; 0: the socket is not known (see above)
-  __u64 g;  // a Go write's goroutine (runtime.g *); 0: not a Go write
+  __u32 idx;  // a memory-BIO write's index in its connection's queue: 0 (see the memory-BIO TODO above)
+  __u64 sk;   // struct sock *; 0: the socket is not known (see above)
+  __u64 g;    // a Go write's goroutine (runtime.g *); 0: not a Go write
+  __u64 conn; // a memory-BIO write's connection: its ClientHello random's first 8 bytes (membio_conn_id); else 0
 };
+
+// membio_conn_id is a memory-BIO connection's xor_pending_key.conn: the
+// first 8 bytes of its first ClientHello's random, which the uprobe reads
+// from the SSL (membio_read_conn) and the kprobe from its socket's sni_state.
+// A lookup key: membio_place compares the whole random, so two connections
+// whose randoms share 8 bytes (2^-64) replace each other's writes, never
+// take them. 0: none (the write is not staged).
+static __always_inline __u64 membio_conn_id(const __u8 *random) {
+  __u64 id = 0;
+  __builtin_memcpy(&id, random, sizeof(id));
+  return id;
+}
 
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
@@ -3487,8 +3500,18 @@ next:
   if (ch->chain_type == CHAIN_GO_TLS) {
     pk.g = ch->go_g;
     pk.sk = go_conn_sock(ch->ssl_ptr);
-  } else if (!membio)
+  } else if (!membio) {
     pk.sk = task_fd_sock(ch->bio_fd);
+  } else {
+    // A memory-BIO write is its connection's (see xor_pending_key): one
+    // with no ClientHello random has none, and could never be placed.
+    if (ch->pending.membio_bind & MEMBIO_BIND_RANDOM)
+      pk.conn = membio_conn_id(ch->pending.client_random);
+    if (!pk.conn) {
+      dbg_inc(DBG_MEMBIO_UNPLACED);
+      return 0;
+    }
+  }
   // Not BPF_CORE_READ((struct sock *)pk.sk, ...): its access-index builtin
   // would make pk.sk, a local struct's field, a CO-RE relocation too.
   struct sock *wsk = (struct sock *)pk.sk;
@@ -4777,8 +4800,8 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
       membio_count_pick();
   }
 
-  // This socket's pending write, else one whose socket the uprobe did not
-  // know (a memory BIO's: see xor_pending_key). A Go write's is its
+  // This socket's pending write, else its connection's memory-BIO write,
+  // else one whose socket the uprobe did not know (see xor_pending_key). A Go write's is its
   // goroutine's: the one that called Write is the one that sends it
   // (go_user_g), and another goroutine's send on the Conn (its own write, a
   // KeyUpdate or an alert) does not take it.
@@ -4797,9 +4820,22 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
     pk.g = g;
     pending = bpf_map_lookup_elem(&xor_pending, &pk);
   }
+  // A memory-BIO write of the connection whose first ClientHello this
+  // socket sent: its random names the write's connection (xor_pending_key).
   if (!pending) {
     pk.sk = 0;
     pk.g = 0;
+    __u64 sk_key = (__u64)sk;
+    struct sni_state_val *ss = bpf_map_lookup_elem(&sni_state, &sk_key);
+    if (ss && ss->hello_seen) {
+      pk.conn = membio_conn_id(ss->client_random);
+      pending = pk.conn ? bpf_map_lookup_elem(&xor_pending, &pk) : NULL;
+    }
+  }
+  if (!pending) {
+    pk.sk = 0;
+    pk.g = 0;
+    pk.conn = 0;
     pending = bpf_map_lookup_elem(&xor_pending, &pk);
   }
   if (!pending || pending->ref_count == 0) {

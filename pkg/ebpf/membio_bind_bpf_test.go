@@ -88,24 +88,12 @@ sys.stdin.readline()
 // each A write and its send. Each A write is published on A only, anchored
 // at its exact place in A's TLS stream (the ClientHello's sequence number
 // plus the bytes A's SSL wrote before it, a backlog in its BIO included);
-// B's sends do not take it. Before the binding, the first send of the
-// process (B's) took A's write.
+// B's sends do not take it, nor meet it: A's writes are keyed by A's
+// ClientHello random. Before the binding, the first send of the process
+// (B's) took A's write; keyed by the process, B's sends met it and refused
+// it (membio_other_conn).
 func TestMemoryBIOBinding(t *testing.T) {
-	py, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("no python3")
-	}
 	f := newInboxFixture(t, shadowSnapshot(t, realOfLen(300)))
-	cgroupID := f.cgroupID
-	one := uint8(1)
-	if err := f.objs.TrackedCgroups.Put(cgroupID, &one); err != nil {
-		t.Fatal(err)
-	}
-	ksni, err := link.Kprobe("tcp_sendmsg", f.objs.BpfKprobeTcpSendmsgSni, nil)
-	if err != nil {
-		t.Skipf("cannot attach the SNI kprobe: %v", err)
-	}
-	t.Cleanup(func() { _ = ksni.Close() })
 
 	const rounds = 3
 	shadow := []byte(f.secrets[0].Shadow)
@@ -116,132 +104,8 @@ func TestMemoryBIOBinding(t *testing.T) {
 	filler := bytes.Repeat([]byte{'='}, len(pa))
 	want := f.wantRef(t, shadow, 16300)
 
-	cmd := exec.Command(py, "-c", membioBindPy, f.addr, strconv.Itoa(rounds),
-		hex.EncodeToString(pa), hex.EncodeToString(filler))
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = stdin.Close(); _ = cmd.Wait() })
-	out := bufio.NewReader(stdout)
-	readLine := func() string {
-		t.Helper()
-		ch := make(chan string, 1)
-		go func() {
-			l, err := out.ReadString('\n')
-			if err != nil {
-				l = "error: " + err.Error()
-			}
-			ch <- strings.TrimSpace(l)
-		}()
-		select {
-		case l := <-ch:
-			return l
-		case <-time.After(30 * time.Second):
-			t.Fatal("python client timed out")
-			return ""
-		}
-	}
-	if l := readLine(); l != "ready" {
-		t.Fatalf("python: %q", l)
-	}
-	pid := cmd.Process.Pid
-	tgid := uint32(pid)
-	if err := f.objs.TrackedTgids.Put(tgid, &one); err != nil {
-		t.Fatal(err)
-	}
-
-	// The probes as the controller attaches them for Python (libcrypto hook).
-	lib, crypto := mappedLib(t, pid, "libssl.so"), mappedLib(t, pid, "libcrypto.so")
-	_, _, offsets, err := DetectOpenSSLVersion(pid, crypto)
-	if err != nil {
-		t.Skipf("%s: %v", crypto, err)
-	}
-	val := bpfTLSOffsets{
-		SSLToWRL: offsets.SSLToWRL, WRLToEncCtx: offsets.WRLToEncCtx, EncCtxToAlgctx: offsets.EncCtxToAlgctx,
-		AlgctxToH: offsets.AlgctxToH, SSLToVersion: offsets.SSLToVersion, SSLToWBIO: offsets.SSLToWBIO,
-		TLSLib: bpfTLSLibOpenSSL, OsslEncCtxToEncrypt: offsets.EncCtxToEncrypt,
-		OsslAlgctxToGCMKey: offsets.AlgctxToGCMKey, OsslAlgctxToKS: offsets.AlgctxToKeySched,
-		OsslAlgctxToKSAlt: offsets.AlgctxToKeySchedAlt, OsslAlgctxToVAESHKey1: offsets.AlgctxToVAESHKey1,
-		OsslSSLToClientRandom: offsets.SSLToClientRandom, OsslBIOToNumWrite: offsets.BIOToNumWrite,
-	}
-	if err := f.objs.TlsOffsetConfig.Put(&tlsuprobeTlsBinaryKey{CgroupId: cgroupID}, &val); err != nil {
-		t.Fatal(err)
-	}
-	var st syscall.Stat_t
-	if err := syscall.Stat(fmt.Sprintf("/proc/%d/exe", pid), &st); err != nil {
-		t.Fatal(err)
-	}
-	hook := strategyLibcryptoHook
-	if err := f.objs.TlsStrategy.Put(&tlsuprobeTlsBinaryKey{CgroupId: cgroupID, ExeInode: st.Ino}, &hook); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.objs.ProgArray.Put(uint32(2), uint32(f.objs.BpfH_extract.FD())); err != nil {
-		t.Fatal(err)
-	}
-	opts := &link.UprobeOptions{PID: pid}
-	attach := func(path, sym string, prog *ciliumebpf.Program, ret bool) bool {
-		ex, err := link.OpenExecutable(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		up := ex.Uprobe
-		if ret {
-			up = ex.Uretprobe
-		}
-		l, err := up(sym, prog, opts)
-		if err != nil {
-			return false
-		}
-		t.Cleanup(func() { _ = l.Close() })
-		return true
-	}
-	for _, sym := range []string{"SSL_write", "SSL_write_ex"} {
-		if !attach(lib, sym, f.objs.BpfUprobeSslWrite, false) {
-			t.Skipf("no %s in %s", sym, lib)
-		}
-	}
-	hooked := false
-	for _, sym := range []string{"EVP_CipherInit_ex", "EVP_CipherInit_ex2"} {
-		if attach(crypto, sym, f.objs.BpfUprobeEvpCipherInit, false) &&
-			attach(crypto, sym, f.objs.BpfUretprobeEvpCipherInit, true) {
-			hooked = true
-		}
-	}
-	if !hooked {
-		t.Skipf("no EVP_CipherInit_ex in %s", crypto)
-	}
-
-	if _, err := io.WriteString(stdin, "connect\n"); err != nil {
-		t.Fatal(err)
-	}
-	ports := strings.Fields(readLine())
-	if len(ports) != 2 {
-		t.Fatalf("python: ports %q", ports)
-	}
-	remote, err := net.ResolveTCPAddr("tcp", f.addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keys := make([]tlsuprobeLedgerKey, 2)
-	for i, p := range ports {
-		port, err := strconv.Atoi(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		copy(keys[i].DstIp[:], net.IPv4(127, 0, 0, 1).To16())
-		keys[i].SrcPort = uint16(port>>8) | uint16(port&0xff)<<8
-		keys[i].DstPort = uint16(remote.Port>>8) | uint16(remote.Port&0xff)<<8
-		keys[i].CgroupId = cgroupID
-	}
+	py := startMembioPy(t, f, membioBindPy, 2, strconv.Itoa(rounds), hex.EncodeToString(pa), hex.EncodeToString(filler))
+	keys, readLine, stdin := py.keys, py.readLine, py.stdin
 
 	other := debugCounter(t, f.objs, "membio_other_conn")
 	if _, err := io.WriteString(stdin, "go\n"); err != nil {
@@ -317,7 +181,270 @@ func TestMemoryBIOBinding(t *testing.T) {
 	} else if !errors.Is(err, ciliumebpf.ErrKeyNotExist) {
 		t.Fatal(err)
 	}
-	if debugCounter(t, f.objs, "membio_other_conn") == other {
-		t.Error("membio_other_conn not counted: B's sends never met A's writes")
+	// A's writes are keyed by A's connection (xor_pending_key.conn): B's
+	// sends do not find them at all, so none is refused as another
+	// connection's either.
+	if d := debugCounter(t, f.objs, "membio_other_conn") - other; d != 0 {
+		t.Errorf("membio_other_conn +%d: B's sends met A's writes", d)
+	}
+}
+
+// membioPy is a Python memory-BIO client (ssl.SSLObject over the system
+// OpenSSL) with kloak's probes attached as the controller attaches them for
+// Python (the libcrypto hook), and the SNI kprobe.
+type membioPy struct {
+	stdin    io.WriteCloser
+	readLine func() string
+	keys     []tlsuprobeLedgerKey // its connections' ledger_inbox keys, in the order it printed their ports
+}
+
+// startMembioPy runs script with f's server address and args. The script
+// prints "ready", and on a first line on stdin opens conns connections and
+// prints their local ports.
+func startMembioPy(t *testing.T, f *inboxFixture, script string, conns int, args ...string) *membioPy {
+	t.Helper()
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("no python3")
+	}
+	cgroupID := f.cgroupID
+	one := uint8(1)
+	if err := f.objs.TrackedCgroups.Put(cgroupID, &one); err != nil {
+		t.Fatal(err)
+	}
+	ksni, err := link.Kprobe("tcp_sendmsg", f.objs.BpfKprobeTcpSendmsgSni, nil)
+	if err != nil {
+		t.Skipf("cannot attach the SNI kprobe: %v", err)
+	}
+	t.Cleanup(func() { _ = ksni.Close() })
+
+	cmd := exec.Command(py, append([]string{"-c", script, f.addr}, args...)...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stdin.Close(); _ = cmd.Wait() })
+	out := bufio.NewReader(stdout)
+	readLine := func() string {
+		t.Helper()
+		ch := make(chan string, 1)
+		go func() {
+			l, err := out.ReadString('\n')
+			if err != nil {
+				l = "error: " + err.Error()
+			}
+			ch <- strings.TrimSpace(l)
+		}()
+		select {
+		case l := <-ch:
+			return l
+		case <-time.After(30 * time.Second):
+			t.Fatal("python client timed out")
+			return ""
+		}
+	}
+	if l := readLine(); l != "ready" {
+		t.Fatalf("python: %q", l)
+	}
+	pid := cmd.Process.Pid
+	tgid := uint32(pid)
+	if err := f.objs.TrackedTgids.Put(tgid, &one); err != nil {
+		t.Fatal(err)
+	}
+	// The probes as the controller attaches them for Python (libcrypto hook).
+	lib, crypto := mappedLib(t, pid, "libssl.so"), mappedLib(t, pid, "libcrypto.so")
+	_, _, offsets, err := DetectOpenSSLVersion(pid, crypto)
+	if err != nil {
+		t.Skipf("%s: %v", crypto, err)
+	}
+	val := bpfTLSOffsets{
+		SSLToWRL: offsets.SSLToWRL, WRLToEncCtx: offsets.WRLToEncCtx, EncCtxToAlgctx: offsets.EncCtxToAlgctx,
+		AlgctxToH: offsets.AlgctxToH, SSLToVersion: offsets.SSLToVersion, SSLToWBIO: offsets.SSLToWBIO,
+		TLSLib: bpfTLSLibOpenSSL, OsslEncCtxToEncrypt: offsets.EncCtxToEncrypt,
+		OsslAlgctxToGCMKey: offsets.AlgctxToGCMKey, OsslAlgctxToKS: offsets.AlgctxToKeySched,
+		OsslAlgctxToKSAlt: offsets.AlgctxToKeySchedAlt, OsslAlgctxToVAESHKey1: offsets.AlgctxToVAESHKey1,
+		OsslSSLToClientRandom: offsets.SSLToClientRandom, OsslBIOToNumWrite: offsets.BIOToNumWrite,
+	}
+	if err := f.objs.TlsOffsetConfig.Put(&tlsuprobeTlsBinaryKey{CgroupId: cgroupID}, &val); err != nil {
+		t.Fatal(err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(fmt.Sprintf("/proc/%d/exe", pid), &st); err != nil {
+		t.Fatal(err)
+	}
+	hook := strategyLibcryptoHook
+	if err := f.objs.TlsStrategy.Put(&tlsuprobeTlsBinaryKey{CgroupId: cgroupID, ExeInode: st.Ino}, &hook); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.objs.ProgArray.Put(uint32(2), uint32(f.objs.BpfH_extract.FD())); err != nil {
+		t.Fatal(err)
+	}
+	opts := &link.UprobeOptions{PID: pid}
+	attach := func(path, sym string, prog *ciliumebpf.Program, ret bool) bool {
+		ex, err := link.OpenExecutable(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		up := ex.Uprobe
+		if ret {
+			up = ex.Uretprobe
+		}
+		l, err := up(sym, prog, opts)
+		if err != nil {
+			return false
+		}
+		t.Cleanup(func() { _ = l.Close() })
+		return true
+	}
+	for _, sym := range []string{"SSL_write", "SSL_write_ex"} {
+		if !attach(lib, sym, f.objs.BpfUprobeSslWrite, false) {
+			t.Skipf("no %s in %s", sym, lib)
+		}
+	}
+	hooked := false
+	for _, sym := range []string{"EVP_CipherInit_ex", "EVP_CipherInit_ex2"} {
+		if attach(crypto, sym, f.objs.BpfUprobeEvpCipherInit, false) &&
+			attach(crypto, sym, f.objs.BpfUretprobeEvpCipherInit, true) {
+			hooked = true
+		}
+	}
+	if !hooked {
+		t.Skipf("no EVP_CipherInit_ex in %s", crypto)
+	}
+
+	if _, err := io.WriteString(stdin, "connect\n"); err != nil {
+		t.Fatal(err)
+	}
+	ports := strings.Fields(readLine())
+	if len(ports) != conns {
+		t.Fatalf("python: ports %q", ports)
+	}
+	remote, err := net.ResolveTCPAddr("tcp", f.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := make([]tlsuprobeLedgerKey, conns)
+	for i, p := range ports {
+		port, err := strconv.Atoi(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(keys[i].DstIp[:], net.IPv4(127, 0, 0, 1).To16())
+		keys[i].SrcPort = uint16(port>>8) | uint16(port&0xff)<<8
+		keys[i].DstPort = uint16(remote.Port>>8) | uint16(remote.Port&0xff)<<8
+		keys[i].CgroupId = cgroupID
+	}
+	return &membioPy{stdin: stdin, readLine: readLine, keys: keys}
+}
+
+// membioThreadsPy: two connections, each written and flushed by its own
+// thread: every round, both threads write their payload, then (a barrier
+// later) both send it, so each connection's write is staged while the
+// other's is too, as two event loops on two threads do.
+const membioThreadsPy = `
+import socket, ssl, sys, threading
+host, port = sys.argv[1].rsplit(":", 1)
+rounds = int(sys.argv[2])
+payloads = [bytes.fromhex(h) for h in sys.argv[3:]]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+class Conn:
+    def __init__(self):
+        self.s = socket.create_connection((host, int(port)))
+        self.s.getsockopt(socket.SOL_SOCKET, 57, 8)  # SO_COOKIE, as tc makes it
+        self.i, self.o = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.obj = ctx.wrap_bio(self.i, self.o, server_hostname="api.example.com")
+        while True:
+            try:
+                self.obj.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                self.flush()
+                d = self.s.recv(65536)
+                if not d:
+                    raise EOFError
+                self.i.write(d)
+        self.flush()
+    def flush(self):
+        d = self.o.read()
+        if d:
+            self.s.sendall(d)
+print("ready", flush=True)
+sys.stdin.readline()
+conns = [Conn() for _ in payloads]
+print(" ".join(str(c.s.getsockname()[1]) for c in conns), flush=True)
+sys.stdin.readline()
+barrier = threading.Barrier(len(conns))
+def run(c, p):
+    for _ in range(rounds):
+        c.obj.write(p)
+        barrier.wait()
+        c.flush()
+        barrier.wait()
+ts = [threading.Thread(target=run, args=(c, p)) for c, p in zip(conns, payloads)]
+for t in ts: t.start()
+for t in ts: t.join()
+print("done", flush=True)
+sys.stdin.readline()
+`
+
+// TestMemoryBIOThreads: two threads of one process, each with its own
+// memory-BIO connection, each staging a write while the other's is staged
+// too (kloak#383). Keyed by the process, the second write replaced the
+// first before its send (xor_pending_replaced): that write went out as
+// written. Keyed by the connection (its ClientHello random), each is
+// published on its own connection, with its own reference.
+func TestMemoryBIOThreads(t *testing.T) {
+	f := newInboxFixture(t, shadowSnapshot(t, realOfLen(40), realOfLen(300)))
+	const rounds = 20
+	var payloads [][]byte
+	var wants []ref
+	args := []string{strconv.Itoa(rounds)}
+	for i := range 2 {
+		shadow := []byte(f.secrets[i].Shadow)
+		p := bytes.Join([][]byte{bytes.Repeat([]byte{'-'}, 10+100*i), shadow, bytes.Repeat([]byte{'-'}, 20)}, nil)
+		payloads = append(payloads, p)
+		wants = append(wants, f.wantRef(t, shadow, 10+100*i))
+		args = append(args, hex.EncodeToString(p))
+	}
+	py := startMembioPy(t, f, membioThreadsPy, 2, args...)
+	names := []string{"ledger_publish", "xor_pending_replaced", "membio_other_conn", "membio_unplaced"}
+	before := f.counters(t, names...)
+	if _, err := io.WriteString(py.stdin, "go\n"); err != nil {
+		t.Fatal(err)
+	}
+	if l := py.readLine(); l != "done" {
+		t.Fatalf("python: %q", l)
+	}
+	want := map[string]uint64{"ledger_publish": 2 * rounds}
+	for _, n := range names {
+		if d := debugCounter(t, f.objs, n) - before[n]; d != want[n] {
+			t.Errorf("%s +%d, want +%d", n, d, want[n])
+		}
+	}
+	for i, k := range py.keys {
+		in, ok := readPending(t, f.objs, k)
+		if !ok || in.NextSeq != rounds+1 {
+			t.Errorf("connection %d: entry %v, %d writes published, want %d", i, ok, in.NextSeq-1, rounds)
+			continue
+		}
+		for s := 1; s <= rounds; s++ {
+			sl := &in.Slot[s]
+			refs := slotRefs(&in, s)
+			if sl.Flags != ledgerSlotMembio|ledgerSlotAnchored || int(sl.WriteLen) != len(payloads[i]) ||
+				len(refs) != 1 || refs[0] != wants[i] {
+				t.Errorf("connection %d, publish %d: flags %#x, %d bytes, refs %v; want anchored, %d bytes, %v",
+					i, s, sl.Flags, sl.WriteLen, refs, len(payloads[i]), wants[i])
+			}
+		}
 	}
 }

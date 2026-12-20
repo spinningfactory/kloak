@@ -398,7 +398,7 @@ func TestMemoryBIOCountedAnchor(t *testing.T) {
 				pv.Refs[0].Key.Prefix[j] = int8(want.key[j])
 			}
 			pv.Refs[0].Gen, pv.Refs[0].WriteOff, pv.Refs[0].DeltaOff, pv.Refs[0].Len, pv.Refs[0].First = want.gen, want.writeOff, want.deltaOff, want.len, want.len
-			pk := tlsuprobeXorPendingKey{Tgid: tgid}
+			pk := tlsuprobeXorPendingKey{Tgid: tgid, Conn: membioConnID(random)}
 			if err := f.objs.XorPending.Put(&pk, &pv); err != nil {
 				t.Fatal(err)
 			}
@@ -472,4 +472,10 @@ func TestMemoryBIOCountedAnchor(t *testing.T) {
 			}
 		})
 	}
+}
+
+// membioConnID is membio_conn_id (bpf/tls_uprobe.c): a memory-BIO write's
+// xor_pending_key.conn, the first 8 bytes of its ClientHello random.
+func membioConnID(random [32]uint8) uint64 {
+	return binary.NativeEndian.Uint64(random[:8])
 }
