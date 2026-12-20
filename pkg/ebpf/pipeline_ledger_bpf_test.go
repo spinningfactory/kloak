@@ -131,6 +131,19 @@ func (c *loCapture) close() {
 	}
 }
 
+// covers reports whether a segment sport sent, captured so far, ends at or
+// past the sequence number end.
+func (c *loCapture) covers(sport uint16, end uint32) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, s := range c.segs {
+		if s.sport == sport && int32(s.seq+uint32(len(s.payload))-end) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // stream returns the bytes sport sent (from its first payload byte, the
 // ClientHello's), the sequence number of the first, and the other port.
 func (c *loCapture) stream(t *testing.T, sport uint16) (base uint32, data []byte, dport uint16) {
@@ -246,19 +259,33 @@ func (f *inboxFixture) checkPipeline(t *testing.T, c *inboxConn, capture *loCapt
 // number of writes c published (tc adopts them only now).
 func (f *inboxFixture) pipelineReceived(t *testing.T, c *inboxConn, capture *loCapture, writes int) []byte {
 	t.Helper()
-	time.Sleep(100 * time.Millisecond) // the last segments reach the capture
-	capture.close()
-
 	in, ok := f.inbox(t, c)
 	if !ok || in.NextSeq != uint64(writes+1) {
 		t.Fatalf("ledger_inbox: entry %v, next_seq %d, want %d writes published", ok, in.NextSeq, writes)
 	}
+	// The capture reads asynchronously: wait for the last write's records,
+	// header, nonce and tag included (a slow kernel VM takes far longer than
+	// the usual few ms).
+	sport := uint16(c.LocalAddr().(*net.TCPAddr).Port)
+	last := in.Slot[writes]
+	recs := (last.WriteLen + 16383) / 16384
+	per := uint32(5 + 1 + 16) // TLS 1.3: header, content type, tag
+	if last.Version == tlsVersion12 {
+		per = 5 + 8 + 16 // header, explicit nonce, tag
+	}
+	end := last.WriteSeq + last.WriteLen + recs*per
+	for deadline := time.Now().Add(10 * time.Second); !capture.covers(sport, end); {
+		if time.Now().After(deadline) {
+			t.Fatalf("the capture did not see the last write's records (up to seq %d) within 10 s", end)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	capture.close()
 	// BPF_PROG_RUN runs tc on a socket of its own, whose cookie is not the
 	// connection's: the ledger checks no cookie of 0.
 	in.Cookie = 0
 	storeInbox(t, f.objs, c.key, &in.tlsuprobeLedgerInbox)
 
-	sport := uint16(c.LocalAddr().(*net.TCPAddr).Port)
 	base, stream, dport := capture.stream(t, sport)
 	anchor := int(in.Slot[1].WriteSeq - base)
 	if anchor <= 0 || anchor >= len(stream) || stream[anchor] != 0x17 {
