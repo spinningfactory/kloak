@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -104,6 +105,9 @@ sys.stdin.readline()
 // write that is published.
 type opensslPadCase struct {
 	mode, refusedBy string
+	// shift moves the write record layer's padding callback offset pushed
+	// (a neighbour row's, off by a patch release's change).
+	shift int32
 }
 
 // TestPipelineOpenSSLPadding: a real OpenSSL client (the system libssl,
@@ -120,16 +124,22 @@ func TestPipelineOpenSSLPadding(t *testing.T) {
 		t.Skip("no python3")
 	}
 	cases := []opensslPadCase{
-		{"none", ""},
-		{"block", "ossl_pad_block"},
-		{"callback", "ossl_pad_callback"},
-		{"hs", "ossl_pad_hs"},
-		{"tls12", ""},
-		{"ssl-after", "ossl_pad_block"},
-		{"wrl-only", "ossl_pad_block"},
+		{"none", "", 0},
+		{"block", "ossl_pad_block", 0},
+		{"callback", "ossl_pad_callback", 0},
+		{"hs", "ossl_pad_hs", 0},
+		{"tls12", "", 0},
+		{"ssl-after", "ossl_pad_block", 0},
+		{"wrl-only", "ossl_pad_block", 0},
+		{"wrl-only", "ossl_pad_block", 8},
+		{"wrl-only", "ossl_pad_block", -8},
 	}
 	for _, c := range cases {
-		t.Run(c.mode, func(t *testing.T) {
+		name := c.mode
+		if c.shift != 0 {
+			name = fmt.Sprintf("%s, row %+d", c.mode, c.shift)
+		}
+		t.Run(name, func(t *testing.T) {
 			runOpenSSLPadCase(t, py, c)
 		})
 	}
@@ -188,12 +198,24 @@ func runOpenSSLPadCase(t *testing.T, py string, c opensslPadCase) {
 		t.Fatal("no padding offsets for the system libssl")
 	}
 	want := c.refusedBy
-	if c.mode == "wrl-only" && (offsets.WRLToEncCtx == 0 || offsets.WRLToBlockPadding == 0) {
+	if c.mode == "wrl-only" && offsets.WRLToEncCtx == 0 {
 		// 3.0/3.1 pad with the SSL's settings as they seal each record:
-		// SSL_set_block_padding(1) turned padding off. A release without
-		// its own row is not checked at the write record layer
-		// (lookupOpenSSLOffsets): only the SSL's settings, cleared here.
+		// SSL_set_block_padding(1) turned padding off.
 		want = ""
+	}
+	if c.shift != 0 && offsets.WRLToEncCtx != 0 {
+		// A neighbour row's write record layer offsets, 8 bytes off (as
+		// 3.5.0's are for 3.5.8): the data plane places the padding
+		// callback by the record layer's cbarg.
+		key := tlsuprobeTlsBinaryKey{CgroupId: f.cgroupID}
+		var val bpfTLSOffsets
+		if err := f.objs.TlsOffsetConfig.Lookup(&key, &val); err != nil {
+			t.Fatal(err)
+		}
+		val.OsslWRLToPadCb = uint32(int32(val.OsslWRLToPadCb) + c.shift)
+		if err := f.objs.TlsOffsetConfig.Put(&key, &val); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	capture := startLoCapture(t)

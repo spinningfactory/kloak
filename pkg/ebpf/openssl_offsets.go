@@ -89,8 +89,8 @@ type TLSOffsets struct {
 	// attach the controller places SSLTo* for the build from its own
 	// SSL_get_record_padding_callback_arg (opensslPaddingOffsets: Ubuntu's
 	// and Debian's 3.0 keep them 16 bytes further), or zeroes every padding
-	// field when it cannot. A release without its own row gets no WRLTo*
-	// (lookupOpenSSLOffsets).
+	// field when it cannot. The data plane places WRLToPaddingCb by the
+	// record layer's cbarg (ossl_wrl_padding_at: patch releases moved it).
 	SSLToPaddingCb    uint32
 	SSLToBlockPadding uint32
 	SSLToHSPadding    uint32
@@ -224,12 +224,11 @@ var opensslDistroLayouts = map[string]opensslDistroLayout{
 // caught up. A minor with no row is unsupported (ok false). The minor's
 // opensslDistroLayouts entry, if any, is merged into the row.
 //
-// A neighbour's write record layer padding offsets (WRLTo*) are not used:
-// no gate checks them, and 3.5 moved OSSL_RECORD_LAYER.padding within the
-// minor (4408 in 3.5.0, 4400 in 3.5.10), where a wrong one would refuse
-// every TLS 1.3 write it read a pointer at. Those releases check the SSL's
-// padding settings only (placed from the build's code:
-// opensslPaddingOffsets), which a record layer is created with.
+// Patch releases of 3.4, 3.5, 3.6 and 4.0 moved OSSL_RECORD_LAYER.padding
+// (4408 to 4400: 3.5.8 dropped fields before it), so a neighbour's
+// WRLToPaddingCb may be 8 bytes off: the data plane places it by the record
+// layer's cbarg (ossl_wrl_padding_at), and refuses a write whose record
+// layer it cannot place.
 func lookupOpenSSLOffsets(version string) (offsets TLSOffsets, row string, ok bool) {
 	maj, minor, patch, valid := parseOpenSSLVersion(version)
 	if o, found := opensslOffsetTable[version]; found {
@@ -259,9 +258,7 @@ func lookupOpenSSLOffsets(version string) (offsets TLSOffsets, row string, ok bo
 		return TLSOffsets{}, "", false
 	}
 	row = fmt.Sprintf("%d.%d.%d", maj, minor, best)
-	o := withDistroLayout(opensslOffsetTable[row], maj, minor)
-	o.WRLToPaddingCb, o.WRLToBlockPadding, o.WRLToHSPadding = 0, 0, 0
-	return o, row, true
+	return withDistroLayout(opensslOffsetTable[row], maj, minor), row, true
 }
 
 // withDistroLayout merges the minor's opensslDistroLayouts entry into an

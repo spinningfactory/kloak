@@ -375,10 +375,6 @@ func TestLookupOpenSSLOffsets(t *testing.T) {
 		}
 		maj, minor, _, _ := parseOpenSSLVersion(tt.row)
 		want := withDistroLayout(opensslOffsetTable[tt.row], maj, minor)
-		if tt.version != tt.row {
-			// A neighbour's write record layer padding offsets are not used.
-			want.WRLToPaddingCb, want.WRLToBlockPadding, want.WRLToHSPadding = 0, 0, 0
-		}
 		if ok && off != want {
 			t.Errorf("lookupOpenSSLOffsets(%q) offsets are not row %s's", tt.version, tt.row)
 		}
@@ -401,6 +397,9 @@ func TestLookupOpenSSLOffsets(t *testing.T) {
 		}
 	}
 }
+
+// osslWRLCbargSlack mirrors OSSL_WRL_CBARG_SLACK (tls_uprobe.c).
+const osslWRLCbargSlack = 24
 
 // opensslDistroResult is a distro build's discovery result
 // (tools/openssl-offsets/distro/query.sh): the kloak_config of
@@ -492,14 +491,18 @@ func checkOpenSSLDistroResult(t *testing.T, path string) {
 		t.Fatalf("%s (%s, OpenSSL %s): the padding getter decodes to %d, record_padding_arg is at %d",
 			filepath.Base(path), res.Image, version, arg, *g.RecordPaddingArg)
 	}
-	// A release without a row of its own does not check the write record
-	// layer's padding (lookupOpenSSLOffsets): nothing to compare.
+	// The data plane places the write record layer's padding callback by
+	// its cbarg, within OSSL_WRL_CBARG_SLACK bytes of the row's place
+	// (ossl_wrl_padding_at): a release without a row of its own may sit
+	// that far from its neighbour's.
 	wrl := off
-	if row != version {
-		if off.WRLToPaddingCb|off.WRLToBlockPadding|off.WRLToHSPadding != 0 {
-			t.Errorf("%s: OpenSSL %s takes row %s's write record layer padding offsets", filepath.Base(path), version, row)
+	if d := int64(*k.WRLToPaddingCb) - int64(off.WRLToPaddingCb); off.WRLToPaddingCb != 0 && d != 0 {
+		if d%8 != 0 || d < -osslWRLCbargSlack || d > osslWRLCbargSlack {
+			t.Errorf("%s (%s, OpenSSL %s, row %s): the write record layer's padding callback is at %d, %d bytes "+
+				"from the row's: beyond what the data plane looks", filepath.Base(path), res.Image, version, row,
+				*k.WRLToPaddingCb, d)
 		}
-		wrl.WRLToPaddingCb, wrl.WRLToBlockPadding, wrl.WRLToHSPadding = *k.WRLToPaddingCb, *k.WRLToBlockPadding, *k.WRLToHSPadding
+		wrl.WRLToPaddingCb = *k.WRLToPaddingCb
 	}
 	for _, f := range []struct {
 		name       string

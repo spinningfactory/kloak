@@ -1992,6 +1992,36 @@ static __always_inline __u32 ossl_pads_at(__u64 base, __u32 cb_off,
   return 0;
 }
 
+// OSSL_RECORD_LAYER.cbarg is the record layer's SSL_CONNECTION, three
+// callbacks before its padding callback (every 3.2+ release:
+// ssl/record/methods/recmethod_local.h).
+#define OSSL_WRL_CBARG_TO_PADDING 32
+// How far from the row's place ossl_wrl_padding_at looks for cbarg: patch
+// releases of 3.4, 3.5, 3.6 and 4.0 dropped 8 bytes of fields before it
+// (3.5.8: processed_rcds, rbuf), and a release without a row of its own
+// takes its neighbour's.
+#define OSSL_WRL_CBARG_SLACK 24
+
+// ossl_wrl_padding_at returns the offset of the write record layer's padding
+// callback in wrl, placed by its cbarg, which holds ssl: at the row's place
+// (pad_cb - OSSL_WRL_CBARG_TO_PADDING), or at most OSSL_WRL_CBARG_SLACK
+// bytes from it. 0 if cbarg is not there: the record layer cannot be read.
+static __always_inline __u32 ossl_wrl_padding_at(__u64 wrl, __u64 ssl,
+                                                 __u32 pad_cb) {
+  if (pad_cb < OSSL_WRL_CBARG_TO_PADDING + OSSL_WRL_CBARG_SLACK)
+    return 0;
+  __u32 at = pad_cb - OSSL_WRL_CBARG_TO_PADDING;
+#pragma unroll
+  for (int i = 0; i <= 2 * OSSL_WRL_CBARG_SLACK / 8; i++) {
+    // 0, -8, +8, -16, +16, ...: the row's place first.
+    int d = (i & 1) ? -8 * ((i + 1) / 2) : 8 * (i / 2);
+    __u64 v = 0;
+    if (bpf_probe_read_user(&v, sizeof(v), (void *)(wrl + at + d)) == 0 && v == ssl)
+      return at + d + OSSL_WRL_CBARG_TO_PADDING;
+  }
+  return 0;
+}
+
 // ossl_write_pads reports, at an OpenSSL SSL_write, why the write may not be
 // rewritten for TLS 1.3 record padding: a DBG_OSSL_PAD_* reason, or 0.
 //
@@ -2016,9 +2046,11 @@ static __always_inline __u32 ossl_pads_at(__u64 base, __u32 cb_off,
 // read ssl_st's settings as each record is sealed. TLS 1.2 records are never
 // padded: a connection that negotiated it is not refused (before the
 // handshake, version is the method's, TLS_ANY_VERSION). Offsets that are
-// not calibrated check nothing: none at all (the controller could not place
-// the SSL's for the build), or not the write record layer's (a release
-// without offsets of its own, lookupOpenSSLOffsets).
+// not calibrated check nothing (the controller could not place the SSL's
+// for the build). The write record layer's padding callback is placed by
+// the record layer's own cbarg (ossl_wrl_padding_at): a record layer that
+// cannot be read is refused, never guessed (a write the record layer pads
+// would leave corrupted under a valid tag).
 static __always_inline __u32 ossl_write_pads(__u64 ssl_ptr) {
   struct tls_offsets *off = tls_offsets_current();
   if (!off || off->tls_lib != TLS_LIB_OPENSSL || !ssl_ptr ||
@@ -2038,7 +2070,10 @@ static __always_inline __u32 ossl_write_pads(__u64 ssl_ptr) {
   __u64 wrl = 0;
   if (bpf_probe_read_user(&wrl, sizeof(wrl), (void *)(ssl_ptr + off->ssl_to_wrl)) || !wrl)
     return DBG_OSSL_PAD_UNREAD;
-  return ossl_pads_at(wrl, off->ossl_wrl_to_pad_cb, off->ossl_wrl_to_block_pad,
+  __u32 pad_cb = ossl_wrl_padding_at(wrl, ssl_ptr, off->ossl_wrl_to_pad_cb);
+  if (!pad_cb)
+    return DBG_OSSL_PAD_UNREAD;
+  return ossl_pads_at(wrl, pad_cb, off->ossl_wrl_to_block_pad,
                       off->ossl_wrl_to_hs_pad);
 }
 
