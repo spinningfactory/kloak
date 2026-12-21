@@ -2216,6 +2216,72 @@ static void test_xor_ref_reaches_end(void) {
   assert(!xor_ref_reaches_end(&r, 148, 64));
 }
 
+// ledger_poison_from / ledger_poison_strip: a write not published poisons
+// the placeholder its last reference cuts; the next write's references that
+// continue it (all its runs, contiguous in the delta) are dropped, the
+// poison carried on while they reach the write's end, cleared by a write
+// that does not continue it, kept by one with no reference.
+static void test_ledger_poison(void) {
+  struct ledger_poison p;
+  struct xor_ref w[XOR_MAX_REFS];
+  // Not cut: no poison.
+  w[0] = mkref("kl::AAAA", 3, 10, 0, 80);
+  ledger_poison_from(&p, w, 1, 100, 0);
+  assert(p.gen == 0);
+  // Cut at the end: the rest from delta 80; a CRLF of slack is allowed.
+  ledger_poison_from(&p, w, 1, 90, 0);
+  assert(p.gen == 3 && p.delta_off == 80 && memcmp(p.key.prefix, "kl::AAAA", 8) == 0);
+  ledger_poison_from(&p, w, 1, 92, 2);
+  assert(p.gen == 3);
+  struct ledger_poison cut = p;
+
+  // The next write: two runs of the placeholder (its framing changed),
+  // then another placeholder. Both runs dropped, the other kept, poison
+  // cleared (it ended in this write).
+  struct xor_ref n[XOR_MAX_REFS];
+  n[0] = mkref("kl::AAAA", 3, 0, 80, 50);
+  n[1] = mkref("kl::AAAA", 3, 60, 130, 20);
+  n[2] = mkref("kl::BBBB", 1, 100, 0, 30);
+  __u32 cnt = 3;
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 200, 2) == 2);
+  assert(cnt == 1 && memcmp(n[0].key.prefix, "kl::BBBB", 8) == 0 && p.gen == 0);
+
+  // A run reaching the end carries the poison on.
+  n[0] = mkref("kl::AAAA", 3, 2, 80, 98);
+  cnt = 1;
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 100, 2) == 1 && cnt == 0);
+  assert(p.gen == 3 && p.delta_off == 178);
+
+  // A later placeholder of the same entry (delta 0) is not its rest.
+  n[0] = mkref("kl::AAAA", 3, 0, 0, 40);
+  cnt = 1;
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 100, 2) == 0 && cnt == 1 && p.gen == 0);
+  // Past the slack, another generation, another offset: not it either.
+  n[0] = mkref("kl::AAAA", 3, 3, 80, 40);
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 100, 2) == 0 && p.gen == 0);
+  n[0] = mkref("kl::AAAA", 4, 0, 80, 40);
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 100, 2) == 0 && p.gen == 0);
+  n[0] = mkref("kl::AAAA", 3, 0, 81, 40);
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 100, 2) == 0 && p.gen == 0);
+  // No reference: kept.
+  cnt = 0;
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 100, 2) == 0 && p.gen == 3 && p.delta_off == 80);
+  // All four runs dropped.
+  for (int i = 0; i < XOR_MAX_REFS; i++)
+    n[i] = mkref("kl::AAAA", 3, 10 * i, 80 + 10 * i, 10);
+  cnt = XOR_MAX_REFS;
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 40, 0) == XOR_MAX_REFS && cnt == 0);
+  assert(p.gen == 3 && p.delta_off == 120);
+}
+
 // A pool slot's checksum is keyed by its place: the same slot under another
 // connection, epoch or seq (an element recycled for another connection's
 // write and copied whole) does not pass, and the slot checksum is the
@@ -2302,6 +2368,7 @@ int main(void) {
   RUN_TEST(test_model_lost_track);
   RUN_TEST(test_slot_csum_torn);
   RUN_TEST(test_xor_ref_reaches_end);
+  RUN_TEST(test_ledger_poison);
   RUN_TEST(test_pending_csum_keyed);
   RUN_TEST(test_inbox_csum_torn);
   printf("%d/%d tests passed\n", tests_passed, tests_run);

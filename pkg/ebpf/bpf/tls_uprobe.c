@@ -393,6 +393,11 @@ enum {
   DBG_MEMBIO_QUEUE_DEPTH_33_64,  // ... 33rd to 64th
   DBG_MEMBIO_QUEUE_DEPTH_65_128, // ... 65th to MEMBIO_QUEUE_MAX
   DBG_MEMBIO_CONT_EVICTED,   // a memory-BIO write continuing a placeholder whose earlier write was in an evicted queue: both as written
+  DBG_LEDGER_POISON_EXPIRED, // a memory-BIO write past XOR_PENDING_TTL_NS cut a placeholder: its rest is not published either
+  DBG_LEDGER_POISON_UNPLACED, // a memory-BIO write with no exact place cut a placeholder: its rest is not published either
+  DBG_LEDGER_POISON_NO_H,    // a write with no H cut a placeholder: its rest is not published either
+  DBG_LEDGER_POISON_REPLACED, // the rest of a placeholder whose write was replaced before a send took it: dropped at the uprobe
+  DBG_LEDGER_POISON_FAIL,    // a dropped write's poison could not be stored (no cookie, inbox update failed): its rest may be patched alone
   DBG_MAX,
 };
 
@@ -3441,10 +3446,9 @@ static __always_inline void xor_cont_end(__u32 tgid, __u64 ssl_ptr) {
 // an LRU; this write started a new one, fresh, at idx 0) is never
 // published: it is dropped, and 0 returned, so neither part is patched. 0
 // too when no write was staged with the earlier bytes.
-// TODO(kloak#383): a send that takes the earlier write but drops it before
-// ledger_publish (expired, no H, no exact place) leaves no poison
-// (ledger_poison_set covers only a full ledger_pending): the rest is
-// published alone.
+// A send that takes the earlier write but drops it before ledger_publish
+// (expired, no H, no exact place) poisons the connection for the rest
+// (ledger_poison_drop).
 static __always_inline int membio_cont_held(const struct uprobe_chain *ch,
                                             const struct xor_pending_key *pk,
                                             const struct membio_queue_val *q, int fresh) {
@@ -3664,8 +3668,27 @@ next:
   if (!ch)
     return 0;
   struct xor_pending_val *old = bpf_map_lookup_elem(&xor_pending, &pk);
-  if (old && !membio)
+  if (old && !membio) {
     dbg_inc(DBG_XOR_PENDING_REPLACED);
+    // The replaced write went out as written: the rest of a placeholder it
+    // cut (its connection's, this write's first references) is not
+    // published alone either (ledger_poison_strip, as the kprobe does for
+    // a write it dropped). Nothing left: not staged, and the replaced
+    // write is not left for this write's send.
+    if (old->ssl_ptr == ssl_ptr) {
+      struct ledger_poison poison;
+      ledger_poison_from(&poison, old->refs, old->ref_count, old->plaintext_len, FRAME_GAP_MAX);
+      if (ledger_poison_strip(&poison, ch->pending.refs, &ch->pending.ref_count,
+                              ch->pending.plaintext_len, FRAME_GAP_MAX)) {
+        dbg_inc(DBG_LEDGER_POISON_REPLACED);
+        if (ch->pending.ref_count == 0) {
+          bpf_map_delete_elem(&xor_pending, &pk);
+          xor_cont_end(pk.tgid, ssl_ptr);
+          return 0;
+        }
+      }
+    }
+  }
   ch->pending.sk_cookie = cookie;
   // ssl_ptr, tgid, active already set during mi=0 initialization.
   // Full (-E2BIG; compared as 32 bits, see ledger_publish): not staged.
@@ -4292,51 +4315,99 @@ __attribute__((noinline)) __u32 socket_filter_refs(__u64 sk_key, __u8 memory_bio
 }
 
 // ledger_poison_set remembers, in the inbox, the placeholder the write's
-// last reference cuts at the write's end (its rest would come in the next
-// write): the write was not published. A placeholder cut by HTTP framing
-// may end up to FRAME_GAP_MAX bytes before it (the gap's first bytes are in
-// this write). One that is whole there instead (a header line's CRLF after
-// it) poisons only its own continuation, which no write has.
+// last reference cuts at the write's end (ledger_poison_from): the write was
+// not published. A placeholder cut by HTTP framing may end up to
+// FRAME_GAP_MAX bytes before it (the gap's first bytes are in this write).
 static __always_inline void ledger_poison_set(struct ledger_inbox *in,
                                               const struct kprobe_stage_buf *st) {
-  __builtin_memset(&in->poison, 0, sizeof(in->poison));
-  __u32 n = st->ref_count;
-  if (n == 0 || n > XOR_MAX_REFS)
-    return;
-  const struct xor_ref *r = &st->refs[(n - 1) & (XOR_MAX_REFS - 1)];
-  if (!xor_ref_reaches_end(r, st->plaintext_len, FRAME_GAP_MAX))
-    return;
-  in->poison.key = r->key;
-  in->poison.gen = r->gen;
-  in->poison.delta_off = r->delta_off + r->len;
+  ledger_poison_from(&in->poison, st->refs, st->ref_count, st->plaintext_len, FRAME_GAP_MAX);
 }
 
-// ledger_poison_apply drops the write's first reference when it continues a
-// placeholder whose earlier write was not published (ledger_poison_set),
-// and carries the poison on if it reaches this write's end too. A
-// continuation is the connection's next write with a reference, its first,
-// starting at the write's start or after the gap's rest (FRAME_GAP_MAX): a
+// ledger_poison_apply drops the write's leading references that continue a
+// placeholder whose earlier write was not published (ledger_poison_strip:
+// all its runs), and carries the poison on if they reach this write's end
+// too. A continuation is the connection's next write with a reference: a
 // write with no reference keeps the poison (a chunk's CRLF written alone,
 // between a placeholder's pieces), any other ends it.
 static __always_inline void ledger_poison_apply(struct ledger_inbox *in,
                                                 struct kprobe_stage_buf *st) {
-  if (in->poison.gen == 0 || st->ref_count == 0)
-    return;
-  struct xor_ref *r = &st->refs[0];
-  if (r->write_off > FRAME_GAP_MAX || r->gen != in->poison.gen ||
-      r->delta_off != in->poison.delta_off ||
-      __builtin_memcmp(&r->key, &in->poison.key, sizeof(r->key)) != 0) {
-    __builtin_memset(&in->poison, 0, sizeof(in->poison));
-    return;
+  if (ledger_poison_strip(&in->poison, st->refs, &st->ref_count, st->plaintext_len,
+                          FRAME_GAP_MAX))
+    dbg_inc(DBG_LEDGER_PENDING_CONT);
+}
+
+// ledger_inbox_load builds the connection's ledger_key of a send into
+// st->pk.conn (its tc_dest_key plus the destination port: two sockets of a
+// container can share a source port) and copies its inbox into st->inbox,
+// or starts a new one there (a new epoch) when it has none or another
+// socket's (the cookie).
+static __always_inline void ledger_inbox_load(const struct tc_dest_key *tdk, struct sock *sk,
+                                              __u64 cookie, struct kprobe_stage_buf *st) {
+  struct ledger_key *lk = &st->pk.conn;
+  __builtin_memset(&st->pk, 0, sizeof(st->pk));
+  __builtin_memcpy(lk->dst_ip, tdk->dst_ip, sizeof(lk->dst_ip));
+  lk->src_port = tdk->src_port;
+  lk->dst_port = BPF_CORE_READ(sk, __sk_common.skc_dport);
+  lk->cgroup_id = tdk->cgroup_id;
+
+  struct ledger_inbox *in = &st->inbox;
+  struct ledger_inbox *cur = bpf_map_lookup_elem(&ledger_inbox, lk);
+  if (cur && cur->cookie == cookie && cur->next_seq != 0) {
+    __builtin_memcpy(in, cur, sizeof(*in));
+  } else {
+    __builtin_memset(in, 0, sizeof(*in));
+    in->epoch = bpf_get_prandom_u32() | 1;
+    in->next_seq = 1;
+    in->cookie = cookie;
   }
-  dbg_inc(DBG_LEDGER_PENDING_CONT);
-  if (xor_ref_reaches_end(r, st->plaintext_len, FRAME_GAP_MAX))
-    in->poison.delta_off += r->len;
-  else
-    __builtin_memset(&in->poison, 0, sizeof(in->poison));
-  for (__u32 i = 0; i + 1 < XOR_MAX_REFS; i++)
-    st->refs[i] = st->refs[i + 1];
-  st->ref_count--;
+}
+
+// ledger_poison_drop: the write staged in kprobe_stage (its references,
+// ref_count and plaintext_len) was taken by this send and dropped before
+// ledger_publish, for reason (a DBG_LEDGER_POISON_* counter). If its last
+// reference cuts a placeholder (reaches the write's end, and the entry goes
+// on past it), the connection's inbox is poisoned with it,
+// as ledger_publish does for a write the pool refused, so the rest, in a
+// later write, is not published alone (part real, part placeholder). An
+// inbox with nothing published (next_seq 1) is one tc passes. Returns 1
+// when poisoned; a poison that cannot be stored (no cookie yet, the inbox
+// update failed) is counted (ledger_poison_fail).
+// Global: verified once on its own (see ledger_publish); scalar arguments.
+__attribute__((noinline)) int ledger_poison_drop(struct tc_dest_key *tdk, __u64 sk_key,
+                                                 int reason) {
+  if (!tdk)
+    return 0;
+  __u32 zero = 0;
+  struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
+  if (!st)
+    return 0;
+  struct ledger_poison p;
+  ledger_poison_from(&p, st->refs, st->ref_count, st->plaintext_len, FRAME_GAP_MAX);
+  if (p.gen == 0)
+    return 0; // cuts nothing
+  // Ends in the write (its entry's length): it has no rest to poison. An
+  // entry gone or of another generation since: poisoned all the same.
+  struct secret_value *val = bpf_map_lookup_elem(&secret_map, &p.key);
+  if (val && val->gen == p.gen && p.delta_off >= val->len)
+    return 0;
+  struct sock *sk = (struct sock *)sk_key;
+  __u64 cookie = BPF_CORE_READ(sk, __sk_common.skc_cookie.counter);
+  if (!cookie) {
+    dbg_inc(DBG_LEDGER_POISON_FAIL);
+    return 0;
+  }
+  st = bpf_map_lookup_elem(&kprobe_stage, &zero);
+  if (!st)
+    return 0;
+  ledger_inbox_load(tdk, sk, cookie, st);
+  st->inbox.poison = p;
+  st->inbox.csum = ledger_inbox_csum(&st->inbox);
+  if (bpf_map_update_elem(&ledger_inbox, &st->pk.conn, &st->inbox, BPF_ANY)) {
+    dbg_inc(DBG_LEDGER_POISON_FAIL);
+    return 0;
+  }
+  dbg_inc(reason);
+  return 1;
 }
 
 // ledger_publish publishes the write staged in kprobe_stage (its references
@@ -4372,25 +4443,9 @@ __attribute__((noinline)) int ledger_publish(struct tc_dest_key *tdk, __u64 sk_k
   struct tls_conn_state *conn = bpf_map_lookup_elem(&conn_state_scratch, &zero);
   if (!st || !conn)
     return 0;
-  // The connection's tc_dest_key plus the destination port (ledger_types.h, struct
-  // ledger_key: two sockets of a container can share a source port).
+  ledger_inbox_load(tdk, sk, cookie, st);
   struct ledger_key *lk = &st->pk.conn;
-  __builtin_memset(&st->pk, 0, sizeof(st->pk));
-  __builtin_memcpy(lk->dst_ip, tdk->dst_ip, sizeof(lk->dst_ip));
-  lk->src_port = tdk->src_port;
-  lk->dst_port = BPF_CORE_READ(sk, __sk_common.skc_dport);
-  lk->cgroup_id = tdk->cgroup_id;
-
   struct ledger_inbox *in = &st->inbox;
-  struct ledger_inbox *cur = bpf_map_lookup_elem(&ledger_inbox, lk);
-  if (cur && cur->cookie == cookie && cur->next_seq != 0) {
-    __builtin_memcpy(in, cur, sizeof(*in));
-  } else {
-    __builtin_memset(in, 0, sizeof(*in));
-    in->epoch = bpf_get_prandom_u32() | 1;
-    in->next_seq = 1;
-    in->cookie = cookie;
-  }
 
   // A memory-BIO write's id, unique per write of the process (the time of
   // its store lookups, as the TTLs count from it): tc decides it once
@@ -5343,8 +5398,18 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   struct tls_conn_state *new_conn = bpf_map_lookup_elem(&conn_state_scratch, &zero);
   if (!new_conn) return 0;
   __builtin_memset(new_conn, 0, sizeof(*new_conn));
-  if (!kprobe_find_h(ssl_ptr, chain, tgid, &pk, new_conn))
+  if (!kprobe_find_h(ssl_ptr, chain, tgid, &pk, new_conn)) {
+    // A send that could hold the write's first record (in either layout)
+    // is the write's: it goes out as written, and a placeholder it cuts
+    // poisons the connection (ledger_poison_drop). A later send would
+    // anchor it at its own write_seq, not the write's. A smaller one is
+    // left as below.
+    if (tls_send_holds_first_record(size, TLS_NONCE_UNKNOWN, plaintext_len)) {
+      ledger_poison_drop(&tdk, (__u64)sk, DBG_LEDGER_POISON_NO_H);
+      bpf_map_delete_elem(&xor_pending, &pk);
+    }
     return 0;
+  }
 
   // A send too small for the write's first record carries something the
   // library writes ahead of it (OpenSSL's KeyUpdate): the write is left
@@ -5387,6 +5452,31 @@ struct membio_publish_loop {
   __u8 cipher_type;
 };
 
+// membio_poison_drop stages the connection's queued write idx (all its
+// references) for ledger_poison_drop. Global, so the verifier checks it
+// once, not once per pass over membio_publish_step (bpf_loop).
+__attribute__((noinline)) int membio_poison_drop(struct membio_publish_loop *lc, __u32 idx,
+                                                 int reason) {
+  if (!lc)
+    return 0;
+  struct xor_pending_key pk = {};
+  pk.tgid = lc->tgid;
+  pk.idx = idx;
+  pk.conn = lc->conn;
+  __u32 zero = 0;
+  struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
+  struct xor_pending_val *pending = bpf_map_lookup_elem(&xor_pending, &pk);
+  if (!st || !pending)
+    return 0;
+  st->plaintext_len = pending->plaintext_len;
+  st->ref_count = pending->ref_count;
+  if (st->ref_count > XOR_MAX_REFS)
+    st->ref_count = XOR_MAX_REFS;
+  for (__u32 r = 0; r < XOR_MAX_REFS; r++)
+    st->refs[r] = pending->refs[r];
+  return ledger_poison_drop(&lc->tdk, (__u64)lc->sk, reason);
+}
+
 // membio_publish_step publishes the connection's next queued write in its
 // own slot (ledger_publish) and drops it from the queue; a write never
 // placed (counted) or refused on this socket is dropped too: its
@@ -5408,15 +5498,21 @@ static long membio_publish_step(__u64 i, void *data) {
   }
   // A write no send took within XOR_PENDING_TTL_NS (the encrypt→send gap
   // is typically < 10 ms) went out as written.
+  // A write dropped for a reason (poison != 0) poisons the connection if
+  // it cuts a placeholder (membio_poison_drop).
+  int poison = 0;
   if (tc_entry_expired(bpf_ktime_get_ns(), pending->created_at, XOR_PENDING_TTL_NS)) {
     dbg_inc(DBG_XOR_PENDING_EXPIRED);
+    poison = DBG_LEDGER_POISON_EXPIRED;
     goto drop;
   }
   int placed = membio_place((__u64)lc->sk, (__u64)lc->msg, &pk, lc->wseq, lc->size);
   if (placed == MEMBIO_PLACE_WAIT)
     return 1;
-  if (placed != 1)
+  if (placed != 1) {
+    poison = DBG_LEDGER_POISON_UNPLACED;
     goto drop;
+  }
 
   __u32 zero = 0;
   struct kprobe_stage_buf *st = bpf_map_lookup_elem(&kprobe_stage, &zero);
@@ -5432,7 +5528,8 @@ static long membio_publish_step(__u64 i, void *data) {
   for (__u32 r = 0; r < XOR_MAX_REFS; r++)
     st->refs[r] = pending->refs[r];
   // Its socket is the write's own (its ClientHello's): a reference
-  // refused here is refused for good.
+  // refused here is refused for good, and so is the rest of its
+  // placeholder in a later write (the same secret, the same socket).
   if (socket_filter_refs((__u64)lc->sk, 1) == 0)
     goto drop;
   // H: the write's own, which the libcrypto hook carried (keys can change
@@ -5451,11 +5548,14 @@ static long membio_publish_step(__u64 i, void *data) {
     new_conn->nonce_len = lc->nonce_len;
   } else {
     dbg_inc(DBG_KPROBE_BRIDGE_H_FAIL);
+    poison = DBG_LEDGER_POISON_NO_H;
     goto drop;
   }
   dbg_inc(DBG_KPROBE_BRIDGE);
   ledger_publish(&lc->tdk, (__u64)lc->sk, lc->tgid);
 drop:
+  if (poison)
+    membio_poison_drop(lc, pk.idx, poison);
   bpf_map_delete_elem(&xor_pending, &pk);
   lc->head++;
   return 0;
