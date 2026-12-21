@@ -246,6 +246,11 @@ var debugEvents = []dataplaneEvent{
 	{"membio_queue_depth_33_64", eventInfo},
 	{"membio_queue_depth_65_128", eventInfo},
 	{"membio_cont_evicted", eventUnrewritten},
+	{"ledger_poison_expired", eventUnrewritten},
+	{"ledger_poison_unplaced", eventUnrewritten},
+	{"ledger_poison_no_h", eventUnrewritten},
+	{"ledger_poison_replaced", eventUnrewritten},
+	{"ledger_poison_fail", eventUnrewritten},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum

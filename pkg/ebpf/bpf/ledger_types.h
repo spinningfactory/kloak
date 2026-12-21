@@ -271,6 +271,64 @@ struct ledger_poison {
   __u32 delta_off;       // where its continuation would start, in the entry's delta
 };
 
+// ledger_poison_from sets p to the placeholder the last of a write's n
+// references cuts at the write's end (its rest comes in the connection's
+// next write), for a write that is not published; else clears it. slack:
+// the framing that may follow it there (FRAME_GAP_MAX). A placeholder whole
+// in the write (a header line's CRLF after it) poisons only its own
+// continuation, which no write has.
+HELPER_INLINE void ledger_poison_from(struct ledger_poison *p, const struct xor_ref *refs,
+                                      __u32 n, __u32 write_len, __u32 slack) {
+  __builtin_memset(p, 0, sizeof(*p));
+  if (n == 0 || n > XOR_MAX_REFS)
+    return;
+  const struct xor_ref *r = &refs[(n - 1) & (XOR_MAX_REFS - 1)];
+  if (!xor_ref_reaches_end(r, write_len, slack))
+    return;
+  p->key = r->key;
+  p->gen = r->gen;
+  p->delta_off = r->delta_off + r->len;
+}
+
+// ledger_poison_strip drops a write's leading references that continue the
+// poisoned placeholder p: the first at the write's start or after the
+// gap's rest (slack), each where the one before ended in the entry's delta
+// (a framed placeholder's runs). Returns how many it dropped. p carries on
+// if the last one dropped reaches the write's end (the rest goes on in the
+// next write), and is cleared otherwise: a write whose first reference
+// does not continue it ends it. A write with no reference keeps it (a
+// chunk's CRLF written alone, between a placeholder's pieces).
+HELPER_INLINE __u32 ledger_poison_strip(struct ledger_poison *p, struct xor_ref *refs,
+                                        __u32 *n, __u32 write_len, __u32 slack) {
+  __u32 cnt = *n;
+  if (p->gen == 0 || cnt == 0)
+    return 0;
+  if (cnt > XOR_MAX_REFS)
+    cnt = XOR_MAX_REFS;
+  __u32 d = 0, off = p->delta_off;
+  for (__u32 i = 0; i < XOR_MAX_REFS; i++) {
+    if (i >= cnt)
+      break;
+    const struct xor_ref *r = &refs[i];
+    if ((i == 0 && r->write_off > slack) || r->gen != p->gen || r->delta_off != off ||
+        __builtin_memcmp(&r->key, &p->key, sizeof(r->key)) != 0)
+      break;
+    off += r->len;
+    d = i + 1;
+  }
+  if (d == cnt && xor_ref_reaches_end(&refs[(d - 1) & (XOR_MAX_REFS - 1)], write_len, slack))
+    p->delta_off = off;
+  else
+    __builtin_memset(p, 0, sizeof(*p));
+  if (d == 0)
+    return 0;
+  for (__u32 i = 0; i < XOR_MAX_REFS; i++)
+    if (i + d < cnt)
+      refs[i] = refs[(i + d) & (XOR_MAX_REFS - 1)];
+  *n = cnt - d;
+  return d;
+}
+
 struct ledger_inbox {
   __u64 epoch;     // random when the entry is created (bpf_get_prandom_u32() | 1): tc
                    // restarts adopted_seq when it changes (LRU eviction, new socket),
