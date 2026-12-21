@@ -418,6 +418,9 @@ func NewTLSUprobeManager(secretSource secrets.Source, cgroupRoot, egressInterfac
 	spec.Maps[secretChunksMap].MaxEntries = store.chunkEntries()
 	spec.Maps[ledgerRecsMap].MaxEntries = ledger.recEntries()
 	spec.Maps[ledgerPendingMap].MaxEntries = ledger.pendingEntries()
+	// Every write staged in xor_pending waits there for its send, then for
+	// tc in ledger_pending: one budget sizes both.
+	spec.Maps[xorPendingMap].MaxEntries = ledger.pendingEntries()
 	// One ledger_chain entry per CPU (bpf/tc_ledger.h), indexed by
 	// bpf_get_smp_processor_id().
 	cpus, err := ebpf.PossibleCPU()

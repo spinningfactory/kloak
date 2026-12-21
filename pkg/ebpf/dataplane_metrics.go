@@ -231,6 +231,10 @@ var debugEvents = []dataplaneEvent{
 	{"xor_gap_refs", eventUnrewritten},
 	{"xor_gap_dense", eventUnrewritten},
 	{"xor_gap_steps", eventUnrewritten},
+	// xor_pending full (--ledger-pending-writes) or its update failed: the
+	// write was not staged, its placeholders go out as written.
+	{"xor_pending_full", eventUnrewritten},
+	{"xor_pending_fail", eventUnrewritten},
 	// A BoringSSL (Bun) memory-BIO write on a server SSL: no record count,
 	// which only a client's sends use (membio_count_entry).
 	{"membio_count_server", eventInfo},
