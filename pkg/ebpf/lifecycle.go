@@ -46,6 +46,7 @@ type sweepResult struct {
 	// published writes tc will not adopt (a closed socket's, an evicted or
 	// restarted inbox's): ledgerPendingOrphanAge, ledgerPendingMaxAge
 	ledgerPending int
+	xorPending    int // staged writes no send took within xorPendingMaxAge
 }
 
 // processCurrent is processCurrent, except for the uprobes attached for a
@@ -124,6 +125,11 @@ func (m *TLSUprobeManager) sweep() sweepResult {
 		if err != nil {
 			m.log.Warnw("lifecycle sweep: cleaning ledger_pending failed", "error", err)
 		}
+		n, err = sweepXorPending(m.objs.XorPending, now)
+		res.xorPending = n
+		if err != nil {
+			m.log.Warnw("lifecycle sweep: cleaning xor_pending failed", "error", err)
+		}
 	}
 
 	uprobes, links := m.registry.counts()
@@ -135,7 +141,7 @@ func (m *TLSUprobeManager) sweep() sweepResult {
 		"detachedUprobeLinks", res.uprobeLinks, "removedMapEntries", res.mapEntries,
 		"tcRepaired", res.tcRepaired, "tcReleased", res.tcReleased,
 		"sweptLedgers", res.ledgerConns, "sweptLedgerRecords", res.ledgerRecs,
-		"sweptLedgerPending", res.ledgerPending)
+		"sweptLedgerPending", res.ledgerPending, "sweptXorPending", res.xorPending)
 	return res
 }
 

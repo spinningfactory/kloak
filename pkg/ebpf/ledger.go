@@ -38,6 +38,57 @@ const ledgerPendingOrphanAge = 10_000_000_000
 // still current (ledger_refs_current): minutes only on a stalled peer.
 const ledgerPendingMaxAge = 300_000_000_000
 
+// xorPendingMaxAge: an xor_pending entry staged this long ago is a write no
+// send took, and none will: its Write failed before sending, its socket
+// closed, its process exited, or (a memory BIO's) it expired at
+// XOR_PENDING_TTL_NS. The kprobe deletes the entries it takes, and the next
+// write of the same key replaces one, but a Go write is keyed by goroutine
+// (xor_pending_key.g), so a failed write's entry is not replaced by the
+// Conn's next write. As long as ledgerPendingMaxAge lets a published write
+// wait for its stalled peer: a Write blocked behind it for the Conn's lock
+// sends no sooner.
+const xorPendingMaxAge = ledgerPendingMaxAge
+
+// sweepXorPending deletes the xor_pending entries staged more than
+// xorPendingMaxAge before monotonic time now, and returns how many it
+// deleted. Each is looked up again right before its delete, and kept if a
+// write replaced it since the iteration saw it.
+func sweepXorPending(pending *ebpf.Map, now uint64) (int, error) {
+	if pending == nil {
+		return 0, nil
+	}
+	old := func(v *tlsuprobeXorPendingVal) bool {
+		return now > v.CreatedAt && now-v.CreatedAt > xorPendingMaxAge
+	}
+	var (
+		key   tlsuprobeXorPendingKey
+		val   tlsuprobeXorPendingVal
+		stale []tlsuprobeXorPendingKey
+	)
+	it := pending.Iterate()
+	for it.Next(&key, &val) {
+		if old(&val) {
+			stale = append(stale, key)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return 0, fmt.Errorf("iterating xor_pending: %w", err)
+	}
+	n := 0
+	var errs []error
+	for i := range stale {
+		if err := pending.Lookup(&stale[i], &val); err != nil || !old(&val) {
+			continue
+		}
+		if err := pending.Delete(&stale[i]); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			errs = append(errs, err)
+			continue
+		}
+		n++
+	}
+	return n, errors.Join(errs...)
+}
+
 // sweepLedgerConns deletes the ledger_conns entries idle for longer than
 // ledgerIdleSweep at monotonic time now (bpf_ktime_get_ns's clock), and
 // returns how many it deleted. Each is looked up again right before its

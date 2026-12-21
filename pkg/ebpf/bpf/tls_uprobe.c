@@ -356,7 +356,7 @@ enum {
   DBG_XOR_PENDING_REPLACED,  // a write's references replaced by the next write's before a send published them
   DBG_XOR_PENDING_EXPIRED,   // a memory-BIO write no send published within XOR_PENDING_TTL_NS
   DBG_XOR_PENDING_STALE_SOCK, // a write's references for a socket closed since: another socket has its address
-  DBG_XOR_CONN_UNBOUND,      // a socket write whose socket the uprobe could not resolve: any send of the process takes it
+  DBG_XOR_CONN_UNBOUND,      // a socket write whose socket the uprobe could not resolve: any send of the process (Go: of its goroutine) takes it
   DBG_MEMBIO_OTHER_CONN,     // a send of the process on a socket whose ClientHello random is not the memory-BIO write's SSL's
   DBG_MEMBIO_NO_HELLO,       // a send on a socket whose ClientHello kloak did not see: a memory-BIO write is not bound to it
   DBG_MEMBIO_ANCHOR_SENT,    // a memory-BIO write's place in the TLS stream is before the send: not published
@@ -383,6 +383,8 @@ enum {
   DBG_XOR_GAP_REFS,          // a framed placeholder needs more references than the write has left: as written
   DBG_XOR_GAP_DENSE,         // a framed placeholder's pieces could put more than 4 in a TLS record: as written
   DBG_XOR_GAP_STEPS,         // a write's placeholders take more than FRAME_WRITE_STEPS pieces and gaps: as written
+  DBG_XOR_PENDING_FULL,      // xor_pending full (--ledger-pending-writes): the write was not staged, as written
+  DBG_XOR_PENDING_FAIL,      // staging the write in xor_pending failed otherwise: as written
   DBG_MAX,
 };
 
@@ -847,6 +849,16 @@ struct xor_pending_val {
 // a Go crypto/tls Conn's *net.TCPConn) and the kprobe takes only its own
 // socket's references.
 //
+// A Go write is also keyed by its goroutine (g): crypto/tls.(*Conn).Write's
+// uprobe runs before Write takes the Conn's output lock, so keyed by the
+// socket alone, a second goroutine's write on the Conn replaced the first's
+// references before the first's send (lost), and the first's send took the
+// second's. Write sends its records on the goroutine that called it, within
+// Write, so the kprobe takes the entry of the goroutine whose send it sees
+// (go_user_g). Go's register ABI keeps g in a register at every call and at
+// the system call: R14 on amd64, R28 on arm64 (go_g_of). g is 0 for other
+// writes.
+//
 // sk is 0 when the uprobe does not know the socket:
 //   - a memory BIO (Node.js, Bun): the TLS library writes the record into a
 //     buffer the application sends later, maybe with other bytes, so the
@@ -864,15 +876,24 @@ struct xor_pending_val {
 //     application's send to it, for event loops on several threads.
 //   - a Go Conn whose net.Conn is not a *net.TCPConn (a wrapper: a SOCKS
 //     dialer's conn, TLS in TLS), or a socket the uprobe could not resolve
-//     (counted, xor_conn_unbound): taken by the process's next send on any
-//     socket, as before. TODO(kloak#383): follow known wrappers to their
-//     *net.TCPConn.
+//     (counted, xor_conn_unbound): taken by the next send on any socket of
+//     the process (a Go write's: of its goroutine), as before.
+//     TODO(kloak#383): follow known wrappers to their *net.TCPConn.
 struct xor_pending_key {
   __u32 tgid;
   __u32 _pad;
   __u64 sk; // struct sock *; 0: the socket is not known (see above)
+  __u64 g;  // a Go write's goroutine (runtime.g *); 0: not a Go write
 };
 
+#ifndef E2BIG
+#define E2BIG 7 // a full hash map's update (uapi errno; vmlinux.h has no macros)
+#endif
+
+// Sized at load like ledger_pending (--ledger-pending-writes): every write
+// staged here waits for its send, and then for tc in ledger_pending. A write
+// that finds it full is not staged (counted, xor_pending_full): its
+// placeholders go out as written.
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(max_entries, 4096);
@@ -880,6 +901,31 @@ struct {
   __type(key, struct xor_pending_key);
   __type(value, struct xor_pending_val);
 } xor_pending SEC(".maps");
+
+// go_g_of returns the goroutine in Go's g register of regs, user registers
+// (struct pt_regs): R14 on amd64 (pt_regs.r14), R28 on arm64 (regs[28]).
+// Go's internal register ABI (1.17+) keeps g there in all Go code, and the
+// write system call's path (syscall.write, Syscall, RawSyscall6, then the
+// assembly Syscall6, which moves only the arguments: checked for Go 1.20 to
+// 1.27, both arches) does not change it, so the registers the write's
+// system call saved hold the g that called crypto/tls.(*Conn).Write.
+static __always_inline __u64 go_g_of(const void *regs) {
+  __u64 g = 0;
+#if defined(bpf_target_x86)
+  bpf_probe_read_kernel(&g, sizeof(g), (const char *)regs + 8);   // r14
+#elif defined(bpf_target_arm64)
+  bpf_probe_read_kernel(&g, sizeof(g), (const char *)regs + 224); // regs[28]
+#endif
+  return g;
+}
+
+// go_user_g returns the g register of the current task's user registers,
+// those its system call saved: the goroutine that made it, in a Go process
+// (go_g_of); in another, a value no Go write's entry has.
+static __always_inline __u64 go_user_g(void) {
+  void *regs = (void *)bpf_task_pt_regs(bpf_get_current_task_btf());
+  return regs ? go_g_of(regs) : 0;
+}
 
 // =============================================================================
 // Framed placeholders (spinningfactory/kloak#383, notes/framing-design.md)
@@ -969,6 +1015,7 @@ struct uprobe_chain {
   __u32 bio_fd;         // OpenSSL / BoringSSL: BIO.num, the socket BIO's fd (memory BIO: 0, or BIO_NUM_MEM)
   __u32 _pad_fd;
   __u64 started_at;        // bpf_ktime_get_ns() before the prescan's first store lookup
+  __u64 go_g;              // CHAIN_GO_TLS: the writing goroutine (xor_pending_key.g)
   __u32 xor_match_count;   // placeholders the prescan verified (prescan_step)
   __u32 xor_current_match; // index of the next match bpf_xor_path processes
   struct xor_ref xor_matches[XOR_MAX_MATCHES]; // in write_off order, not overlapping
@@ -3447,9 +3494,10 @@ next:
   struct xor_pending_key pk = {};
   pk.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
   __u8 membio = ch->memory_bio;
-  if (ch->chain_type == CHAIN_GO_TLS)
+  if (ch->chain_type == CHAIN_GO_TLS) {
+    pk.g = ch->go_g;
     pk.sk = go_conn_sock(ch->ssl_ptr);
-  else if (!membio)
+  } else if (!membio)
     pk.sk = task_fd_sock(ch->bio_fd);
   // Not BPF_CORE_READ((struct sock *)pk.sk, ...): its access-index builtin
   // would make pk.sk, a local struct's field, a CO-RE relocation too.
@@ -3461,9 +3509,8 @@ next:
     dbg_inc(DBG_XOR_CONN_UNBOUND);
 
   // References no send published yet are lost when replaced: a memory-BIO
-  // write whose send has not come (see xor_pending_key), a write whose sends
-  // all failed, or two goroutines writing to one Go Conn at once (Write's
-  // uprobe runs before its lock: TODO(kloak#383) key Go writes by goroutine).
+  // write whose send has not come (see xor_pending_key), or a write whose
+  // sends all failed.
   // A memory-BIO write whose connection's previous one is still waiting
   // for its send is joined to it when it can be (membio_join_pending).
   ch = uprobe_chain_get(0);
@@ -3479,7 +3526,12 @@ next:
   }
   ch->pending.sk_cookie = cookie;
   // ssl_ptr, tgid, active already set during mi=0 initialization.
-  bpf_map_update_elem(&xor_pending, &pk, &ch->pending, BPF_ANY);
+  // Full (-E2BIG; compared as 32 bits, see ledger_publish): not staged.
+  long err = bpf_map_update_elem(&xor_pending, &pk, &ch->pending, BPF_ANY);
+  if (err) {
+    dbg_inc((int)err == -E2BIG ? DBG_XOR_PENDING_FULL : DBG_XOR_PENDING_FAIL);
+    return 0;
+  }
 
   dbg_inc(DBG_XOR_DELTA_DONE);
   return 0;
@@ -4073,10 +4125,6 @@ static __attribute__((noinline)) __u32 socket_filter_refs(__u64 sk_key,
   st->ref_count = kept;
   return kept;
 }
-
-#ifndef E2BIG
-#define E2BIG 7 // a full hash map's update (uapi errno; vmlinux.h has no macros)
-#endif
 
 // ledger_poison_set remembers, in the inbox, the placeholder the write's
 // last reference cuts at the write's end (its rest would come in the next
@@ -4741,13 +4789,28 @@ int bpf_kprobe_tcp_sendmsg(void *ctx) {
   }
 
   // This socket's pending write, else one whose socket the uprobe did not
-  // know (a memory BIO's: see xor_pending_key).
+  // know (a memory BIO's: see xor_pending_key). A Go write's is its
+  // goroutine's: the one that called Write is the one that sends it
+  // (go_user_g), and another goroutine's send on the Conn (its own write, a
+  // KeyUpdate or an alert) does not take it.
+  __u64 g = go_user_g();
   struct xor_pending_key pk = {};
   pk.tgid = tgid;
   pk.sk = (__u64)sk;
-  struct xor_pending_val *pending = bpf_map_lookup_elem(&xor_pending, &pk);
+  pk.g = g;
+  struct xor_pending_val *pending = g ? bpf_map_lookup_elem(&xor_pending, &pk) : NULL;
+  if (!pending) {
+    pk.g = 0;
+    pending = bpf_map_lookup_elem(&xor_pending, &pk);
+  }
+  if (!pending && g) {
+    pk.sk = 0;
+    pk.g = g;
+    pending = bpf_map_lookup_elem(&xor_pending, &pk);
+  }
   if (!pending) {
     pk.sk = 0;
+    pk.g = 0;
     pending = bpf_map_lookup_elem(&xor_pending, &pk);
   }
   if (!pending || pending->ref_count == 0) {
@@ -5219,6 +5282,7 @@ int bpf_uprobe_go_tls_write(void *ctx) {
   dbg_inc(DBG_XOR_CONN_CHECK);
   ch->ssl_ptr = (__u64)conn_ptr; // reuse ssl_ptr field as connection ID
   ch->chain_type = CHAIN_GO_TLS;
+  ch->go_g = go_g_of(ctx); // the goroutine whose send takes the write (xor_pending_key)
   ch->h_fresh = 0;
   prescan_start(ch);
 
