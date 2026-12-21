@@ -165,9 +165,14 @@ var debugEvents = []dataplaneEvent{
 	// has its address does not take them.
 	{"xor_pending_stale_sock", eventUnrewritten},
 	// A socket write whose socket the uprobe could not resolve (a Go
-	// net.Conn that is not a *net.TCPConn): its references are staged for
-	// the process's next send on any socket.
+	// net.Conn that is neither a *net.TCPConn nor a known wrapper of one):
+	// its references are staged for the process's next send on any socket
+	// (a Go write's: its goroutine's).
 	{"xor_conn_unbound", eventInfo},
+	// An unbound Go write whose goroutine wrote to another Conn before its
+	// send (TLS in TLS: the inner Conn's records go out as the outer's
+	// plaintext): dropped, its placeholders go out as written.
+	{"xor_conn_nested", eventUnrewritten},
 	// Memory-BIO writes (Node, Bun) are bound to the socket of their SSL's
 	// ClientHello random: a send of the process on another socket, or on one
 	// whose ClientHello kloak did not see (opened before it attached), does

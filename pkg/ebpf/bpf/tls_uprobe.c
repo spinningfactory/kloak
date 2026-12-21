@@ -358,6 +358,7 @@ enum {
   DBG_XOR_PENDING_EXPIRED,   // a memory-BIO write no send published within XOR_PENDING_TTL_NS
   DBG_XOR_PENDING_STALE_SOCK, // a write's references for a socket closed since: another socket has its address
   DBG_XOR_CONN_UNBOUND,      // a socket write whose socket the uprobe could not resolve: any send of the process (Go: of its goroutine) takes it
+  DBG_XOR_CONN_NESTED,       // an unbound Go write dropped: its goroutine wrote to another Conn before its send (TLS in TLS)
   DBG_MEMBIO_OTHER_CONN,     // a send of the process on a socket whose ClientHello random is not the memory-BIO write's SSL's
   DBG_MEMBIO_NO_HELLO,       // a send on a socket whose ClientHello kloak did not see: a memory-BIO write is not bound to it
   DBG_MEMBIO_ANCHOR_SENT,    // a memory-BIO write's place in the TLS stream is before the send: not published
@@ -893,11 +894,16 @@ struct xor_pending_val {
 //     in its connection's queue (membio_queue). The kprobe of the
 //     connection's send publishes every queued write, each in its own
 //     ledger slot at its own place (bpf_kprobe_membio_publish).
-//   - a Go Conn whose net.Conn is not a *net.TCPConn (a wrapper: a SOCKS
-//     dialer's conn, TLS in TLS), or a socket the uprobe could not resolve
-//     (counted, xor_conn_unbound): taken by the next send on any socket of
-//     the process (a Go write's: of its goroutine), as before.
-//     TODO(kloak#383): follow known wrappers to their *net.TCPConn.
+//   - a Go Conn whose net.Conn is neither a *net.TCPConn nor a wrapper of
+//     one the binary's DWARF describes (go_conn_sock: a wrapper whose Write
+//     is its own, a stripped binary's wrapper, TLS in TLS), or a socket the
+//     uprobe could not resolve (counted, xor_conn_unbound): taken by the
+//     next send on any socket of the process (a Go write's: of its
+//     goroutine). An unbound Go write is dropped when its goroutine enters
+//     another Conn's Write before its send (counted, xor_conn_nested): the
+//     inner Conn of TLS in TLS writes its records through the outer's
+//     Write, so they leave on the socket as the outer's plaintext, never as
+//     the inner wrote them.
 struct xor_pending_key {
   __u32 tgid;
   __u32 idx;  // a memory-BIO write's index in its connection's queue (membio_queue); else 0
@@ -1601,6 +1607,11 @@ struct {
 // aead_iface_off is the offset to the inner aead interface data_ptr within the AEAD wrapper.
 #define CHAIN_GO_TLS 2
 
+// The net.Conn wrappers go_tls_offsets holds per binary, and how many of
+// them go_conn_sock follows between a Conn and its *net.TCPConn.
+#define GO_CONN_WRAPS 16
+#define GO_CONN_WRAP_DEPTH 4
+
 struct go_tls_offsets {
   __u32 conn_to_cipher;   // Conn* + off → halfConn.cipher interface data_ptr (combined offset)
   __u32 aead_iface_off;   // wrapper + off → inner aead interface data_ptr
@@ -1614,6 +1625,13 @@ struct go_tls_offsets {
   __u32 tcpconn_hash;     // that hash for *net.TCPConn in this binary; 0: unknown, no socket
   __u32 tcpconn_to_netfd; // *net.TCPConn + off → *netFD (net.conn.fd)
   __u32 netfd_to_sysfd;   // netFD* + off → int fd (netFD.pfd + poll.FD.Sysfd)
+  // net.Conn wrappers the binary has (goConnWrappers): pointers to structs
+  // that embed a net.Conn and whose Write is the compiler's promoted one,
+  // which writes the same bytes to the embedded net.Conn, on the same
+  // goroutine. go_conn_sock follows one to the net.Conn it embeds.
+  __u32 wrap_count;                // entries of wrap_hash / wrap_off in use
+  __u32 wrap_hash[GO_CONN_WRAPS];  // the wrapper's type hash (as itab_to_hash reads it)
+  __u32 wrap_off[GO_CONN_WRAPS];   // wrapper* + off → the embedded net.Conn interface
 };
 
 // Per-binary Go crypto/tls offsets. Shares the tls_binary_key struct with
@@ -2264,15 +2282,38 @@ static __always_inline __u64 go_conn_sock(__u64 conn_ptr) {
   struct go_tls_offsets *off = bpf_map_lookup_elem(&go_tls_offset_config, &gk);
   if (!off || !off->tcpconn_hash)
     return 0;
-  __u64 itab = 0, data = 0, netfd = 0;
+  // The net.Conn interface value {itab, data}: a *net.TCPConn, or a known
+  // wrapper (go_tls_offsets.wrap_hash), followed to the net.Conn it embeds.
+  // Another type (a wrapper whose Write is its own, a *tls.Conn: TLS in TLS)
+  // has no socket the write's records leave on as written.
+  __u64 iface = conn_ptr + off->conn_to_netconn;
+  __u64 data = 0;
+  for (int depth = 0; depth < GO_CONN_WRAP_DEPTH; depth++) {
+    __u64 itab = 0;
+    __u32 hash = 0;
+    if (bpf_probe_read_user(&itab, 8, (void *)iface) < 0 || !itab ||
+        bpf_probe_read_user(&hash, 4, (void *)(itab + off->itab_to_hash)) < 0 ||
+        bpf_probe_read_user(&data, 8, (void *)(iface + 8)) < 0 || !data)
+      return 0;
+    if (hash == off->tcpconn_hash)
+      goto tcpconn;
+    __u32 n = off->wrap_count;
+    int wrapped = 0;
+    for (__u32 i = 0; i < GO_CONN_WRAPS; i++) {
+      if (i < n && off->wrap_hash[i] == hash) {
+        iface = data + off->wrap_off[i];
+        wrapped = 1;
+        break;
+      }
+    }
+    if (!wrapped)
+      return 0;
+  }
+  return 0; // deeper than GO_CONN_WRAP_DEPTH wrappers
+tcpconn:;
+  __u64 netfd = 0;
   __s64 fd = -1;
-  __u32 hash = 0;
-  if (bpf_probe_read_user(&itab, 8, (void *)(conn_ptr + off->conn_to_netconn)) < 0 || !itab ||
-      bpf_probe_read_user(&hash, 4, (void *)(itab + off->itab_to_hash)) < 0 ||
-      hash != off->tcpconn_hash)
-    return 0;
-  if (bpf_probe_read_user(&data, 8, (void *)(conn_ptr + off->conn_to_netconn + 8)) < 0 || !data ||
-      bpf_probe_read_user(&netfd, 8, (void *)(data + off->tcpconn_to_netfd)) < 0 || !netfd ||
+  if (bpf_probe_read_user(&netfd, 8, (void *)(data + off->tcpconn_to_netfd)) < 0 || !netfd ||
       bpf_probe_read_user(&fd, 8, (void *)(netfd + off->netfd_to_sysfd)) < 0 || fd < 0)
     return 0;
   return task_fd_sock((__u64)fd);
@@ -5723,6 +5764,29 @@ int bpf_uprobe_go_tls_write(void *ctx) {
   ch->ssl_ptr = (__u64)conn_ptr; // reuse ssl_ptr field as connection ID
   ch->chain_type = CHAIN_GO_TLS;
   ch->go_g = go_g_of(ctx); // the goroutine whose send takes the write (xor_pending_key)
+
+  // An unbound write of this goroutine on another Conn, not sent yet: this
+  // Write is the one its records go through (TLS in TLS: the inner Conn's
+  // net.Conn is this Conn), so they never leave on the socket as written.
+  // Dropped (see xor_pending_key), before this write's own staging. The
+  // kprobe deletes a Go write's entry when it publishes it, so the one found
+  // was not sent. A placeholder it cut ends with it (xor_cont_end): the rest
+  // in the inner Conn's next write is not patched alone.
+  {
+    struct xor_pending_key nk = {};
+    nk.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    nk.g = ch->go_g;
+    struct xor_pending_val *nested = nk.g ? bpf_map_lookup_elem(&xor_pending, &nk) : NULL;
+    if (nested && nested->chain_type == CHAIN_GO_TLS && nested->ssl_ptr != (__u64)conn_ptr) {
+      __u64 inner = nested->ssl_ptr;
+      dbg_inc(DBG_XOR_CONN_NESTED);
+      bpf_map_delete_elem(&xor_pending, &nk);
+      xor_cont_end(nk.tgid, inner);
+    }
+    ch = uprobe_chain_get(0);
+    if (!ch)
+      return 0;
+  }
   ch->h_fresh = 0;
   prescan_start(ch);
 
