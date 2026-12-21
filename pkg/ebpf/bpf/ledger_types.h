@@ -163,58 +163,6 @@ HELPER_INLINE __u32 xor_ref_window_pieces(const struct xor_ref *r, __u32 w) {
   return m < n ? m : n;
 }
 
-// xor_refs_prepend makes one write of two consecutive memory-BIO writes of a
-// connection: the first's references prev[0 .. n_prev), of a write of
-// prev_len bytes, go before the second's refs[0 .. n), which move up by
-// prev_len, all in refs (bpf_xor_path: an application that encrypts several
-// writes before one send, as Bun cuts a request into 16 KiB writes). The
-// second's first reference joins the first's last when it continues the
-// placeholder the first cut at its end (prescan_continue): one placeholder
-// stays one reference however many writes it spans. Returns the references
-// of the joined write, or 0 when they are more than XOR_MAX_REFS (refs is
-// then unchanged).
-HELPER_INLINE __u32 xor_refs_prepend(struct xor_ref *refs, __u32 n,
-                                     const struct xor_ref *prev, __u32 n_prev,
-                                     __u32 prev_len) {
-  if (n > XOR_MAX_REFS || n_prev > XOR_MAX_REFS)
-    return 0;
-  __u32 join = 0;
-  if (n && n_prev) {
-    const struct xor_ref *a = &prev[(n_prev - 1) & (XOR_MAX_REFS - 1)];
-    __u64 ka, kb;
-    __builtin_memcpy(&ka, &a->key, sizeof(ka));
-    __builtin_memcpy(&kb, &refs[0].key, sizeof(kb));
-    // Plain references only: a framed one's pieces could not run on
-    // across the two writes' boundary as one stride.
-    if (ka == kb && a->gen == refs[0].gen && refs[0].write_off == 0 &&
-        a->first == a->len && refs[0].first == refs[0].len &&
-        a->write_off + a->len == prev_len &&
-        refs[0].delta_off == a->delta_off + a->len)
-      join = 1;
-  }
-  __u32 total = n_prev + n - join;
-  if (total > XOR_MAX_REFS)
-    return 0;
-  __u32 joined_len = join ? refs[0].len : 0;
-  // The second write's own references move up, the last first: each one's
-  // place (n_prev + j - join) is at or after its own.
-  for (__u32 i = 0; i < XOR_MAX_REFS; i++) {
-    __u32 j = XOR_MAX_REFS - 1 - i;
-    if (j < join || j >= n)
-      continue;
-    __u32 d = (n_prev + j - join) & (XOR_MAX_REFS - 1);
-    refs[d] = refs[j];
-    refs[d].write_off += prev_len;
-  }
-  for (__u32 i = 0; i < XOR_MAX_REFS && i < n_prev; i++)
-    refs[i] = prev[i];
-  if (join) {
-    refs[(n_prev - 1) & (XOR_MAX_REFS - 1)].len += joined_len;
-    refs[(n_prev - 1) & (XOR_MAX_REFS - 1)].first += joined_len;
-  }
-  return total;
-}
-
 // ============================================================================
 // Pending writes (kprobe -> tc): ledger_inbox + ledger_pending
 //
@@ -270,10 +218,6 @@ struct ledger_key {
   __u64 cgroup_id;
 };
 _Static_assert(sizeof(struct ledger_key) == 32, "ledger_key layout");
-
-// Memory-BIO writes an inbox remembers, so that a write is published once on
-// a connection (ledger_inbox.membio_recent).
-#define LEDGER_MEMBIO_RECENT 4
 
 // ledger_slot.flags
 #define LEDGER_SLOT_MEMBIO 0x1 // memory-BIO write (Node, Bun)
@@ -335,12 +279,10 @@ struct ledger_inbox {
                    // but those tc adopted
   __u64 cookie;    // the socket's cookie (sk->__sk_common.skc_cookie), 0 when not set:
                    // a different socket behind the same ledger_key resets the entry
-  __u64 membio_recent[LEDGER_MEMBIO_RECENT]; // the last memory-BIO writes published
-                                             // (ledger_slot.membio_id), 0: none
   struct ledger_poison poison;
   __u64 csum;      // ledger_inbox_csum of everything above
 };
-_Static_assert(sizeof(struct ledger_inbox) == 80, "ledger_inbox layout");
+_Static_assert(sizeof(struct ledger_inbox) == 48, "ledger_inbox layout");
 
 // A pending write's place in the pool: its connection, the inbox epoch and
 // the seq it was published under.

@@ -144,7 +144,6 @@ var debugEvents = []dataplaneEvent{
 	// The socket had no cookie, or the publish failed: the write's
 	// placeholders go out as written.
 	{"ledger_no_cookie", eventUnrewritten},
-	{"ledger_membio_dup", eventInfo},
 	{"ledger_publish_fail", eventUnrewritten},
 	{"xor_cont_match", eventInfo},
 	// A placeholder cut at the end of a write whose next write did not
@@ -178,9 +177,9 @@ var debugEvents = []dataplaneEvent{
 	// A memory-BIO write whose place in the TLS stream was before its send:
 	// its placeholders go out as written.
 	{"membio_anchor_sent", eventUnrewritten},
-	// A memory-BIO write joined to the previous write of its connection,
-	// which no send had published yet (both go out in one send).
-	{"membio_joined", eventInfo},
+	// A memory-BIO write not staged: its connection had MEMBIO_QUEUE_MAX
+	// writes no send took. Its placeholders go out as written.
+	{"membio_queue_full", eventUnrewritten},
 	// A BoringSSL (Bun) memory-BIO write retried after SSL_ERROR_WANT_WRITE:
 	// counted and staged at its first attempt only.
 	{"membio_count_retry", eventInfo},
@@ -235,6 +234,18 @@ var debugEvents = []dataplaneEvent{
 	// write was not staged, its placeholders go out as written.
 	{"xor_pending_full", eventUnrewritten},
 	{"xor_pending_fail", eventUnrewritten},
+	// A queued memory-BIO write dropped when its connection's queue
+	// overflowed (membio_queue_full): its placeholders go out as written.
+	{"membio_queue_dropped", eventUnrewritten},
+	// Memory-BIO writes queued, by how deep their connection's queue was
+	// with them (the writes no send took yet): how close applications come
+	// to MEMBIO_QUEUE_MAX (128).
+	{"membio_queue_depth_1", eventInfo},
+	{"membio_queue_depth_2_8", eventInfo},
+	{"membio_queue_depth_9_32", eventInfo},
+	{"membio_queue_depth_33_64", eventInfo},
+	{"membio_queue_depth_65_128", eventInfo},
+	{"membio_cont_evicted", eventUnrewritten},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum
