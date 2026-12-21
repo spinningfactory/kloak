@@ -28,7 +28,8 @@
     "s3_to_write_sequence": 8,
     "s3_to_unreported_bytes_written": 144,
     "s3_to_pending_write": 152,
-    "aead_to_fixed_nonce": 584
+    "aead_to_fixed_nonce": 584,
+    "ssl_to_server_bit": 1312
   },
   "sizes": {
     "SSL": 168,
@@ -46,6 +47,7 @@
     "S3ToWriteSequence": 8,
     "S3ToUnreportedBytes": 144,
     "S3ToPendingWrite": 152,
-    "AEADToFixedNonce": 584
+    "AEADToFixedNonce": 584,
+    "SSLToServerBit": 1312
   }
 }

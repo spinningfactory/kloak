@@ -30,6 +30,7 @@ type boringSSLReferenceJSON struct {
 		S3ToUnreportedBytes  *uint32 `json:"S3ToUnreportedBytes"`
 		S3ToPendingWrite     *uint32 `json:"S3ToPendingWrite"`
 		AEADToFixedNonce     *uint32 `json:"AEADToFixedNonce"`
+		SSLToServerBit       *uint32 `json:"SSLToServerBit"`
 	} `json:"kloak_config"`
 }
 
@@ -92,7 +93,7 @@ func TestBoringSSLOffsets_AgainstReferenceJSON(t *testing.T) {
 				ref.KloakConfig.AEADToAESKey == nil || ref.KloakConfig.SSLToWBIO == nil || ref.KloakConfig.BIOToNum == nil ||
 				ref.KloakConfig.S3ToClientRandom == nil || ref.KloakConfig.SSLToMaxSendFragment == nil ||
 				ref.KloakConfig.S3ToWriteSequence == nil || ref.KloakConfig.S3ToUnreportedBytes == nil || ref.KloakConfig.S3ToPendingWrite == nil ||
-				ref.KloakConfig.AEADToFixedNonce == nil {
+				ref.KloakConfig.AEADToFixedNonce == nil || ref.KloakConfig.SSLToServerBit == nil {
 				t.Fatalf("one or more offsets are null/missing in %s — re-run discovery", base)
 			}
 			if def.SSLToS3 != *ref.KloakConfig.SSLToS3 {
@@ -131,6 +132,9 @@ func TestBoringSSLOffsets_AgainstReferenceJSON(t *testing.T) {
 			if def.AEADToFixedNonce != *ref.KloakConfig.AEADToFixedNonce {
 				t.Errorf("AEADToFixedNonce mismatch: table=%d ref=%d", def.AEADToFixedNonce, *ref.KloakConfig.AEADToFixedNonce)
 			}
+			if def.SSLToServerBit != *ref.KloakConfig.SSLToServerBit {
+				t.Errorf("SSLToServerBit mismatch: table=%d ref=%d", def.SSLToServerBit, *ref.KloakConfig.SSLToServerBit)
+			}
 		})
 	}
 }
@@ -145,7 +149,7 @@ func TestBoringSSLOffsetTable_Sane(t *testing.T) {
 	if def.SSLToS3 == 0 || def.S3ToAEAD == 0 || def.S3ToVersion == 0 || def.AEADToAESKey == 0 || def.SSLToWBIO == 0 || def.BIOToNum == 0 ||
 		def.S3ToClientRandom == 0 || def.SSLToMaxSendFragment == 0 ||
 		def.S3ToWriteSequence == 0 || def.S3ToUnreportedBytes == 0 || def.S3ToPendingWrite == 0 ||
-		def.AEADToFixedNonce == 0 {
+		def.AEADToFixedNonce == 0 || def.SSLToServerBit == 0 {
 		t.Errorf("default row has a zero offset: %+v", def)
 	}
 }

@@ -127,6 +127,25 @@ S3_TO_CLIENT_RANDOM="${r%%|*}"
 r=$(get_offset_multi "$SSL_OBJ" "max_send_fragment" "ssl_st" "SSLImpl" "bssl::SSL" "SSL")
 SSL_TO_MAX_SEND_FRAGMENT="${r%%|*}"
 
+# SSL* -> server: true for the server half of a connection (bool server : 1,
+# set by SSL_set_accept_state). A bitfield: pahole prints "byte: bit size",
+# the bit counted from the byte's least significant one (little-endian), and
+# this reports the bit's offset from the SSL pointer, byte * 8 + bit. The data
+# plane counts only client connections' memory-BIO records (membio_counts): a
+# Bun server's SSLs would otherwise take entries no send of theirs uses, and
+# evict the clients' on a busy server.
+get_bit_offset() {
+    obj="$1"; struct="$2"; field="$3"
+    pahole -C "$struct" "$obj" 2>/dev/null | \
+        grep -E "[[:space:]]${field}:1;" | head -1 | \
+        sed -n 's|.*/\*[[:space:]]*\([0-9]*\):[[:space:]]*\([0-9]*\)[[:space:]].*\*/|\1 \2|p'
+}
+SSL_TO_SERVER_BIT=""
+for s in ssl_st SSLImpl bssl::SSL SSL; do
+    r=$(get_bit_offset "$SSL_OBJ" "$s" server)
+    if [ -n "$r" ]; then SSL_TO_SERVER_BIT=$(( ${r% *} * 8 + ${r#* } )); break; fi
+done
+
 # SSL3_STATE -> write_sequence (uint64_t): the records sealed in the current
 # write epoch. The data plane counts a memory-BIO connection's records (Bun)
 # and checks the count against it, so a write it missed, a KeyUpdate or early
@@ -251,7 +270,8 @@ cat <<EOF
     "s3_to_write_sequence": ${S3_TO_WRITE_SEQUENCE:-null},
     "s3_to_unreported_bytes_written": ${S3_TO_UNREPORTED:-null},
     "s3_to_pending_write": ${S3_TO_PENDING_WRITE:-null},
-    "aead_to_fixed_nonce": ${AEAD_TO_FIXED_NONCE:-null}
+    "aead_to_fixed_nonce": ${AEAD_TO_FIXED_NONCE:-null},
+    "ssl_to_server_bit": ${SSL_TO_SERVER_BIT:-null}
   },
   "sizes": {
     "SSL": ${SIZEOF_SSL:-null},
@@ -269,7 +289,8 @@ cat <<EOF
     "S3ToWriteSequence": ${S3_TO_WRITE_SEQUENCE:-null},
     "S3ToUnreportedBytes": ${S3_TO_UNREPORTED:-null},
     "S3ToPendingWrite": ${S3_TO_PENDING_WRITE:-null},
-    "AEADToFixedNonce": ${AEAD_TO_FIXED_NONCE:-null}
+    "AEADToFixedNonce": ${AEAD_TO_FIXED_NONCE:-null},
+    "SSLToServerBit": ${SSL_TO_SERVER_BIT:-null}
   }
 }
 EOF

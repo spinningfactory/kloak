@@ -48,8 +48,9 @@ for ver in "${VERSIONS[@]}"; do
     s3_to_unreported=$(jq '.boringssl.S3ToUnreportedBytes' "$json")
     s3_to_pending_write=$(jq '.boringssl.S3ToPendingWrite' "$json")
     aead_to_fixed_nonce=$(jq '.boringssl.AEADToFixedNonce' "$json")
+    ssl_to_server_bit=$(jq '.boringssl.SSLToServerBit' "$json")
 
-    for f in ssl_write_offset ssl_to_s3 s3_to_aead s3_to_version aead_to_aes ssl_to_wbio bio_to_num s3_to_client_random ssl_to_max_send_fragment s3_to_write_sequence s3_to_unreported s3_to_pending_write aead_to_fixed_nonce; do
+    for f in ssl_write_offset ssl_to_s3 s3_to_aead s3_to_version aead_to_aes ssl_to_wbio bio_to_num s3_to_client_random ssl_to_max_send_fragment s3_to_write_sequence s3_to_unreported s3_to_pending_write aead_to_fixed_nonce ssl_to_server_bit; do
       v="${!f}"
       if [[ -z "$v" || "$v" == "null" ]]; then
         echo "ERROR: $json missing field $f — re-run discover.sh" >&2
@@ -64,8 +65,8 @@ for ver in "${VERSIONS[@]}"; do
       continue
     fi
 
-    new_row=$(printf '\t"%s": {SSLWriteOffset: %s, BoringSSL: BoringSSLOffsets{SSLToS3: %s, S3ToAEAD: %s, S3ToVersion: %s, AEADToAESKey: %s, SSLToWBIO: %s, BIOToNum: %s, S3ToClientRandom: %s, SSLToMaxSendFragment: %s, S3ToWriteSequence: %s, S3ToUnreportedBytes: %s, S3ToPendingWrite: %s, AEADToFixedNonce: %s}}, // discovered from bun-v%s profile build' \
-      "$key" "$ssl_write_offset" "$ssl_to_s3" "$s3_to_aead" "$s3_to_version" "$aead_to_aes" "$ssl_to_wbio" "$bio_to_num" "$s3_to_client_random" "$ssl_to_max_send_fragment" "$s3_to_write_sequence" "$s3_to_unreported" "$s3_to_pending_write" "$aead_to_fixed_nonce" "$ver")
+    new_row=$(printf '\t"%s": {SSLWriteOffset: %s, BoringSSL: BoringSSLOffsets{SSLToS3: %s, S3ToAEAD: %s, S3ToVersion: %s, AEADToAESKey: %s, SSLToWBIO: %s, BIOToNum: %s, S3ToClientRandom: %s, SSLToMaxSendFragment: %s, S3ToWriteSequence: %s, S3ToUnreportedBytes: %s, S3ToPendingWrite: %s, AEADToFixedNonce: %s, SSLToServerBit: %s}}, // discovered from bun-v%s profile build' \
+      "$key" "$ssl_write_offset" "$ssl_to_s3" "$s3_to_aead" "$s3_to_version" "$aead_to_aes" "$ssl_to_wbio" "$bio_to_num" "$s3_to_client_random" "$ssl_to_max_send_fragment" "$s3_to_write_sequence" "$s3_to_unreported" "$s3_to_pending_write" "$aead_to_fixed_nonce" "$ssl_to_server_bit" "$ver")
 
     # Insert before the closing brace of bunOffsetTable.
     awk -v row="$new_row" '

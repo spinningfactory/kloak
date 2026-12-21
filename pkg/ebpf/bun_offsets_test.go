@@ -27,6 +27,7 @@ type bunReferenceJSON struct {
 		S3ToUnreportedBytes  *uint32 `json:"S3ToUnreportedBytes"`
 		S3ToPendingWrite     *uint32 `json:"S3ToPendingWrite"`
 		AEADToFixedNonce     *uint32 `json:"AEADToFixedNonce"`
+		SSLToServerBit       *uint32 `json:"SSLToServerBit"`
 	} `json:"boringssl"`
 }
 
@@ -78,7 +79,7 @@ func TestBunOffsets_AgainstReferenceJSON(t *testing.T) {
 				ref.BoringSSL.AEADToAESKey == nil || ref.BoringSSL.SSLToWBIO == nil || ref.BoringSSL.BIOToNum == nil ||
 				ref.BoringSSL.S3ToClientRandom == nil || ref.BoringSSL.SSLToMaxSendFragment == nil ||
 				ref.BoringSSL.S3ToWriteSequence == nil || ref.BoringSSL.S3ToUnreportedBytes == nil || ref.BoringSSL.S3ToPendingWrite == nil ||
-				ref.BoringSSL.AEADToFixedNonce == nil {
+				ref.BoringSSL.AEADToFixedNonce == nil || ref.BoringSSL.SSLToServerBit == nil {
 				t.Fatalf("one or more BoringSSL offsets are null/missing in %s", base)
 			}
 
@@ -126,6 +127,9 @@ func TestBunOffsets_AgainstReferenceJSON(t *testing.T) {
 			if row.BoringSSL.AEADToFixedNonce != *ref.BoringSSL.AEADToFixedNonce {
 				t.Errorf("AEADToFixedNonce mismatch: table=%d ref=%d", row.BoringSSL.AEADToFixedNonce, *ref.BoringSSL.AEADToFixedNonce)
 			}
+			if row.BoringSSL.SSLToServerBit != *ref.BoringSSL.SSLToServerBit {
+				t.Errorf("SSLToServerBit mismatch: table=%d ref=%d", row.BoringSSL.SSLToServerBit, *ref.BoringSSL.SSLToServerBit)
+			}
 		})
 	}
 }
@@ -143,7 +147,7 @@ func TestBunOffsetTable_Sane(t *testing.T) {
 			row.BoringSSL.AEADToAESKey == 0 || row.BoringSSL.SSLToWBIO == 0 || row.BoringSSL.BIOToNum == 0 ||
 			row.BoringSSL.S3ToClientRandom == 0 || row.BoringSSL.SSLToMaxSendFragment == 0 ||
 			row.BoringSSL.S3ToWriteSequence == 0 || row.BoringSSL.S3ToUnreportedBytes == 0 || row.BoringSSL.S3ToPendingWrite == 0 ||
-			row.BoringSSL.AEADToFixedNonce == 0 {
+			row.BoringSSL.AEADToFixedNonce == 0 || row.BoringSSL.SSLToServerBit == 0 {
 			t.Errorf("row %q: BoringSSL offsets have a zero field: %+v", key, row.BoringSSL)
 		}
 	}
