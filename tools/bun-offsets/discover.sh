@@ -78,6 +78,7 @@ S3_TO_WRITE_SEQUENCE=8
 S3_TO_UNREPORTED=144
 S3_TO_PENDING_WRITE=152
 AEAD_TO_FIXED_NONCE=584
+SSL_TO_SERVER_BIT=1312 # SSL.server: byte 164, bit 0
 
 if command -v g++ >/dev/null 2>&1 && command -v pahole >/dev/null 2>&1; then
   echo "==> discovering BoringSSL struct offsets from bun-v${BUN_VERSION}'s pinned revision" >&2
@@ -94,6 +95,7 @@ if command -v g++ >/dev/null 2>&1 && command -v pahole >/dev/null 2>&1; then
   S3_TO_UNREPORTED=$(jq '.S3ToUnreportedBytes' <<<"$CFG")
   S3_TO_PENDING_WRITE=$(jq '.S3ToPendingWrite' <<<"$CFG")
   AEAD_TO_FIXED_NONCE=$(jq '.AEADToFixedNonce' <<<"$CFG")
+  SSL_TO_SERVER_BIT=$(jq '.SSLToServerBit' <<<"$CFG")
 else
   echo "WARN: g++ or pahole missing — using the default BoringSSL struct offsets" >&2
 fi
@@ -115,9 +117,10 @@ OUT=$(jq -n \
   --argjson s3_to_unreported "$S3_TO_UNREPORTED" \
   --argjson s3_to_pending_write "$S3_TO_PENDING_WRITE" \
   --argjson aead_to_fixed_nonce "$AEAD_TO_FIXED_NONCE" \
+  --argjson ssl_to_server_bit "$SSL_TO_SERVER_BIT" \
   '{version:$version, arch:$arch, chain:"bun",
     ssl_write_offset:$ssl_write_offset,
-    boringssl:{SSLToS3:$ssl_to_s3, S3ToAEAD:$s3_to_aead, S3ToVersion:$s3_to_version, AEADToAESKey:$aead_to_aes, SSLToWBIO:$ssl_to_wbio, BIOToNum:$bio_to_num, S3ToClientRandom:$s3_to_client_random, SSLToMaxSendFragment:$ssl_to_max_send_fragment, S3ToWriteSequence:$s3_to_write_sequence, S3ToUnreportedBytes:$s3_to_unreported, S3ToPendingWrite:$s3_to_pending_write, AEADToFixedNonce:$aead_to_fixed_nonce}}')
+    boringssl:{SSLToS3:$ssl_to_s3, S3ToAEAD:$s3_to_aead, S3ToVersion:$s3_to_version, AEADToAESKey:$aead_to_aes, SSLToWBIO:$ssl_to_wbio, BIOToNum:$bio_to_num, S3ToClientRandom:$s3_to_client_random, SSLToMaxSendFragment:$ssl_to_max_send_fragment, S3ToWriteSequence:$s3_to_write_sequence, S3ToUnreportedBytes:$s3_to_unreported, S3ToPendingWrite:$s3_to_pending_write, AEADToFixedNonce:$aead_to_fixed_nonce, SSLToServerBit:$ssl_to_server_bit}}')
 
 mkdir -p "$RESULTS_DIR"
 OUT_FILE="$RESULTS_DIR/bun-${BUN_VERSION}-${ARCH}.json"

@@ -1935,6 +1935,7 @@ func (m *TLSUprobeManager) attachExecutable(p *tlsProcess, cgroupID uint64, symb
 			BsslS3ToUnreported:       bunOff.BoringSSL.S3ToUnreportedBytes,
 			BsslS3ToPendingWrite:     bunOff.BoringSSL.S3ToPendingWrite,
 			BsslAEADToFixedNonce:     bunOff.BoringSSL.AEADToFixedNonce,
+			BsslSSLToServerBit:       bunOff.BoringSSL.SSLToServerBit,
 		}
 		bunSpec := m.exeUprobe(p, "", bunOff.SSLWriteOffset, progSSLWrite)
 		bunOffsetsPushed := false
@@ -2168,6 +2169,7 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 				BsslS3ToUnreported:       boff.S3ToUnreportedBytes,
 				BsslS3ToPendingWrite:     boff.S3ToPendingWrite,
 				BsslAEADToFixedNonce:     boff.AEADToFixedNonce,
+				BsslSSLToServerBit:       boff.SSLToServerBit,
 			}
 			m.pushOffsetVal(&val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
@@ -2229,6 +2231,8 @@ type bpfTLSOffsets struct {
 	// OpenSSL: a distro build's PROV_AES_GCM_CTX.ks, the GCM gate's second
 	// offset (0 = none; see TLSOffsets.AlgctxToKeySchedAlt).
 	OsslAlgctxToKSAlt uint32
+	// BoringSSL: SSL.server's bit offset (see BoringSSLOffsets.SSLToServerBit).
+	BsslSSLToServerBit uint32
 }
 
 // opensslNearestRowLogged holds the OpenSSL versions already reported as
