@@ -43,6 +43,7 @@ import (
 type inboxFixture struct {
 	*verifyFixture
 	cgroupID uint64
+	kprobe   link.Link // the tcp_sendmsg kprobe (pauseKprobe)
 }
 
 func newInboxFixture(t *testing.T, snapshot []secrets.Secret) *inboxFixture {
@@ -72,9 +73,27 @@ func newInboxFixtureObjs(t *testing.T, objs *tlsuprobeObjects, snapshot []secret
 	if err != nil {
 		t.Skipf("cannot attach the tcp_sendmsg kprobe: %v", err)
 	}
-	t.Cleanup(func() { _ = kp.Close() })
+	inf := &inboxFixture{verifyFixture: f, cgroupID: cgroupID, kprobe: kp}
+	t.Cleanup(func() { _ = inf.kprobe.Close() })
 	f.addr = startQuietTLSServer(t)
-	return &inboxFixture{verifyFixture: f, cgroupID: cgroupID}
+	return inf
+}
+
+// pauseKprobe detaches the tcp_sendmsg kprobe until resume: a write made
+// meanwhile is staged and no send takes it.
+func (f *inboxFixture) pauseKprobe(t *testing.T) (resume func()) {
+	t.Helper()
+	if err := f.kprobe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		kp, err := link.Kprobe("tcp_sendmsg", f.objs.BpfKprobeTcpSendmsg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.kprobe = kp
+	}
 }
 
 // startQuietTLSServer starts a TLS server that reads everything its clients

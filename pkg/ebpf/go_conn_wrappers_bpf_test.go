@@ -77,11 +77,11 @@ type goWrapClient struct {
 	ownHash uint32 // *ownConn's
 }
 
-// startGoWrap runs bin against addr in mode, to write payload n times, and
-// waits for its handshake.
-func startGoWrap(t *testing.T, bin, addr, mode string, n int, payload []byte) *goWrapClient {
+// startGoWrap runs bin against addr in mode, to write payload n times
+// (extra: gowrap's further arguments), and waits for its handshake.
+func startGoWrap(t *testing.T, bin, addr, mode string, n int, payload []byte, extra ...string) *goWrapClient {
 	t.Helper()
-	cmd := exec.Command(bin, addr, mode, strconv.Itoa(n), hex.EncodeToString(payload))
+	cmd := exec.Command(bin, append([]string{addr, mode, strconv.Itoa(n), hex.EncodeToString(payload)}, extra...)...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -255,42 +255,7 @@ func TestGoConnWrapperBound(t *testing.T) {
 			payload := bytes.Join([][]byte{[]byte("Authorization: Bearer "),
 				[]byte(f.secrets[0].Shadow), []byte("\r\n")}, nil)
 			c := startGoWrap(t, bin, addr, tc.mode, n, payload)
-
-			_, offsets, err := DetectGoTLSOffsets(bin)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var st syscall.Stat_t
-			if err := syscall.Stat(bin, &st); err != nil {
-				t.Fatal(err)
-			}
-			key := tlsuprobeTlsBinaryKey{CgroupId: f.cgroupID, ExeInode: st.Ino}
-			if err := f.objs.GoTlsOffsetConfig.Update(&key, &offsets, 0); err != nil {
-				t.Fatal(err)
-			}
-			body, err := goFuncBodyOffset(bin, goTLSWriteSymbol)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ex, err := link.OpenExecutable(bin)
-			if err != nil {
-				t.Fatal(err)
-			}
-			up, err := ex.Uprobe("", f.objs.BpfUprobeGoTlsWrite, &link.UprobeOptions{Address: body, PID: c.cmd.Process.Pid})
-			if err != nil {
-				t.Skipf("cannot attach the Go TLS uprobe: %v", err)
-			}
-			defer func() { _ = up.Close() }()
-
-			var lk tlsuprobeLedgerKey
-			copy(lk.DstIp[:], net.IPv4(127, 0, 0, 1).To16())
-			lk.SrcPort = uint16(c.port>>8) | uint16(c.port&0xff)<<8
-			remote, err := net.ResolveTCPAddr("tcp", addr)
-			if err != nil {
-				t.Fatal(err)
-			}
-			lk.DstPort = uint16(remote.Port>>8) | uint16(remote.Port&0xff)<<8
-			lk.CgroupId = f.cgroupID
+			lk := attachGoWrap(t, f, bin, c, addr)
 
 			names := []string{"ledger_publish", "xor_conn_unbound", "xor_conn_nested"}
 			before := f.counters(t, names...)
@@ -320,6 +285,101 @@ func TestGoConnWrapperBound(t *testing.T) {
 					t.Errorf("publish %d: write of %d bytes with refs %v, want %d bytes with %v",
 						in.Slot[s].Seq, in.Slot[s].WriteLen, refs, len(payload), wantRef)
 				}
+			}
+		})
+	}
+}
+
+// attachGoWrap pushes gowrap's offsets and attaches the Go Write uprobe to
+// c (detached at the test's end), and returns the ledger key of c's
+// connection to addr.
+func attachGoWrap(t *testing.T, f *inboxFixture, bin string, c *goWrapClient, addr string) tlsuprobeLedgerKey {
+	t.Helper()
+	_, offsets, err := DetectGoTLSOffsets(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(bin, &st); err != nil {
+		t.Fatal(err)
+	}
+	key := tlsuprobeTlsBinaryKey{CgroupId: f.cgroupID, ExeInode: st.Ino}
+	if err := f.objs.GoTlsOffsetConfig.Update(&key, &offsets, 0); err != nil {
+		t.Fatal(err)
+	}
+	body, err := goFuncBodyOffset(bin, goTLSWriteSymbol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex, err := link.OpenExecutable(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, err := ex.Uprobe("", f.objs.BpfUprobeGoTlsWrite, &link.UprobeOptions{Address: body, PID: c.cmd.Process.Pid})
+	if err != nil {
+		t.Skipf("cannot attach the Go TLS uprobe: %v", err)
+	}
+	t.Cleanup(func() { _ = up.Close() })
+
+	var lk tlsuprobeLedgerKey
+	copy(lk.DstIp[:], net.IPv4(127, 0, 0, 1).To16())
+	lk.SrcPort = uint16(c.port>>8) | uint16(c.port&0xff)<<8
+	remote, err := net.ResolveTCPAddr("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lk.DstPort = uint16(remote.Port>>8) | uint16(remote.Port&0xff)<<8
+	lk.CgroupId = f.cgroupID
+	return lk
+}
+
+// TestGoConnNestedContinuation: an unbound Go write dropped because its
+// goroutine entered another Conn's Write ends the continuation it left on
+// its Conn, and only that one.
+//
+//   - nested: TLS in TLS, each payload written as two inner Writes, the
+//     first cutting the placeholder: it is dropped, and the second gets no
+//     reference for the rest (xor_cont_match 0), so has nothing to stage.
+//   - handoff: a wrapper that holds the bytes. Another goroutine's write
+//     on the same Conn cuts a placeholder after the dropped write was
+//     staged: its continuation stays, and its next write continues it.
+func TestGoConnNestedContinuation(t *testing.T) {
+	bin := buildGoWrap(t)
+	const n = 3
+	for _, tc := range []struct {
+		mode                                 string
+		extra                                []string
+		unbound, nested, cut, match, publish uint64
+	}{
+		{mode: "nested", extra: []string{"split"}, unbound: n, nested: n, cut: n},
+		// Per round: the held payload (dropped), the head (cuts), the rest
+		// (continues it; it replaces the head, which strips it: nothing is
+		// published on the flush).
+		{mode: "handoff", unbound: 3 * n, nested: n, cut: n, match: n},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			f := newInboxFixture(t, shadowSnapshot(t, realOfLen(64)))
+			addr := f.addr
+			if tc.mode == "nested" {
+				addr = startNestedTLSServer(t)
+			}
+			payload := bytes.Join([][]byte{[]byte("Authorization: Bearer "),
+				[]byte(f.secrets[0].Shadow), []byte("\r\n")}, nil)
+			c := startGoWrap(t, bin, addr, tc.mode, n, payload, tc.extra...)
+			lk := attachGoWrap(t, f, bin, c, addr)
+
+			names := []string{"ledger_publish", "xor_conn_unbound", "xor_conn_nested", "xor_placeholder_cut", "xor_cont_match"}
+			before := f.counters(t, names...)
+			c.write(t)
+			want := map[string]uint64{"ledger_publish": tc.publish, "xor_conn_unbound": tc.unbound,
+				"xor_conn_nested": tc.nested, "xor_placeholder_cut": tc.cut, "xor_cont_match": tc.match}
+			for _, name := range names {
+				if d := debugCounter(t, f.objs, name) - before[name]; d != want[name] {
+					t.Errorf("%s +%d, want +%d", name, d, want[name])
+				}
+			}
+			if in, ok := readPending(t, f.objs, lk); ok && in.NextSeq > 1 {
+				t.Errorf("%d writes published on the socket, want none", in.NextSeq-1)
 			}
 		})
 	}

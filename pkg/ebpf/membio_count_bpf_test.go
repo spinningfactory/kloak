@@ -277,7 +277,7 @@ func TestMemoryBIOCountedAnchor(t *testing.T) {
 		{name: "TLS 1.3, no record of the count's lengths: waits", lens: []uint32{frag, frag}, sealed: 2,
 			sends: func(t *testing.T, first func(int) []byte) send {
 				return send{base: concat(ccs, tlsRec(t, 23, finished13, -1), tlsRec(t, 23, 1000, -1))}
-			}, baseOff: -1, counter: "membio_unplaced", wantFlags: 0},
+			}, baseOff: -1, wantFlags: 0},
 		{name: "TLS 1.2, Finished in the first send", tls12: true, seq0: 1, lens: []uint32{frag, frag}, sealed: 2,
 			sends: func(t *testing.T, first func(int) []byte) send {
 				return send{base: concat(ccs, tlsRec(t, 22, finished12, -1), tlsRec(t, 23, frag+29, 1), tlsRec(t, 23, frag+29, 2))}
@@ -289,7 +289,7 @@ func TestMemoryBIOCountedAnchor(t *testing.T) {
 		{name: "TLS 1.2, nonces not the sequence: not placed", tls12: true, seq0: 9, lens: []uint32{frag, frag}, sealed: 2,
 			sends: func(t *testing.T, first func(int) []byte) send {
 				return send{base: concat(tlsRec(t, 23, frag+29, 100), tlsRec(t, 23, frag+29, 101))}
-			}, baseOff: -1, counter: "membio_unplaced", wantFlags: membioCntTLS12},
+			}, baseOff: -1, wantFlags: membioCntTLS12},
 		{name: "count disagreed", lens: []uint32{frag, frag}, sealed: 2, flags: membioCntBad,
 			sends: func(t *testing.T, first func(int) []byte) send {
 				return send{base: concat(ccs, tlsRec(t, 23, finished13, -1), first(frag+22), tlsRec(t, 23, frag+22, -1))}
@@ -398,11 +398,16 @@ func TestMemoryBIOCountedAnchor(t *testing.T) {
 				pv.Refs[0].Key.Prefix[j] = int8(want.key[j])
 			}
 			pv.Refs[0].Gen, pv.Refs[0].WriteOff, pv.Refs[0].DeltaOff, pv.Refs[0].Len, pv.Refs[0].First = want.gen, want.writeOff, want.deltaOff, want.len, want.len
-			pk := tlsuprobeXorPendingKey{Tgid: tgid}
+			pk := tlsuprobeXorPendingKey{Tgid: tgid, Conn: membioConnID(random)}
 			if err := f.objs.XorPending.Put(&pk, &pv); err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = f.objs.XorPending.Delete(&pk) })
+			qk := tlsuprobeMembioQueueKey{Tgid: tgid, Conn: pk.Conn}
+			if err := f.objs.MembioQueue.Put(&qk, &tlsuprobeMembioQueueVal{Head: 0, Tail: 1}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = f.objs.MembioQueue.Delete(&qk) })
 
 			*seqNow = tc.seq0 + tc.sealed
 			all := make([]string, 0, len(debugEvents))
@@ -445,6 +450,15 @@ func TestMemoryBIOCountedAnchor(t *testing.T) {
 				if lerr == nil {
 					t.Errorf("published %d writes, want none", in.NextSeq-1)
 				}
+				if tc.counter == "" {
+					// No base yet: the write waits for the send that gives one.
+					var v tlsuprobeXorPendingVal
+					if err := f.objs.XorPending.Lookup(&pk, &v); err != nil {
+						logDeltas()
+						t.Errorf("the write is no longer queued: %v", err)
+					}
+					return
+				}
 				if d := delta(tc.counter); d != 1 {
 					logDeltas()
 					t.Errorf("%s +%d, want +1", tc.counter, d)
@@ -472,4 +486,10 @@ func TestMemoryBIOCountedAnchor(t *testing.T) {
 			}
 		})
 	}
+}
+
+// membioConnID is membio_conn_id (bpf/tls_uprobe.c): a memory-BIO write's
+// xor_pending_key.conn, the first 8 bytes of its ClientHello random.
+func membioConnID(random [32]uint8) uint64 {
+	return binary.NativeEndian.Uint64(random[:8])
 }

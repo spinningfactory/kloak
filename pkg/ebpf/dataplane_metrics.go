@@ -144,7 +144,6 @@ var debugEvents = []dataplaneEvent{
 	// The socket had no cookie, or the publish failed: the write's
 	// placeholders go out as written.
 	{"ledger_no_cookie", eventUnrewritten},
-	{"ledger_membio_dup", eventInfo},
 	{"ledger_publish_fail", eventUnrewritten},
 	{"xor_cont_match", eventInfo},
 	// A placeholder cut at the end of a write whose next write did not
@@ -183,9 +182,9 @@ var debugEvents = []dataplaneEvent{
 	// A memory-BIO write whose place in the TLS stream was before its send:
 	// its placeholders go out as written.
 	{"membio_anchor_sent", eventUnrewritten},
-	// A memory-BIO write joined to the previous write of its connection,
-	// which no send had published yet (both go out in one send).
-	{"membio_joined", eventInfo},
+	// A memory-BIO write not staged: its connection had MEMBIO_QUEUE_MAX
+	// writes no send took. Its placeholders go out as written.
+	{"membio_queue_full", eventUnrewritten},
 	// A BoringSSL (Bun) memory-BIO write retried after SSL_ERROR_WANT_WRITE:
 	// counted and staged at its first attempt only.
 	{"membio_count_retry", eventInfo},
@@ -243,6 +242,23 @@ var debugEvents = []dataplaneEvent{
 	// A BoringSSL (Bun) memory-BIO write on a server SSL: no record count,
 	// which only a client's sends use (membio_count_entry).
 	{"membio_count_server", eventInfo},
+	// A queued memory-BIO write dropped when its connection's queue
+	// overflowed (membio_queue_full): its placeholders go out as written.
+	{"membio_queue_dropped", eventUnrewritten},
+	// Memory-BIO writes queued, by how deep their connection's queue was
+	// with them (the writes no send took yet): how close applications come
+	// to MEMBIO_QUEUE_MAX (128).
+	{"membio_queue_depth_1", eventInfo},
+	{"membio_queue_depth_2_8", eventInfo},
+	{"membio_queue_depth_9_32", eventInfo},
+	{"membio_queue_depth_33_64", eventInfo},
+	{"membio_queue_depth_65_128", eventInfo},
+	{"membio_cont_evicted", eventUnrewritten},
+	{"ledger_poison_expired", eventUnrewritten},
+	{"ledger_poison_unplaced", eventUnrewritten},
+	{"ledger_poison_no_h", eventUnrewritten},
+	{"ledger_poison_replaced", eventUnrewritten},
+	{"ledger_poison_fail", eventUnrewritten},
 	// An OpenSSL TLS 1.3 connection that pads its records (block padding, a
 	// padding callback, handshake record padding), or whose padding settings
 	// could not be read: its writes go out as written (ossl_write_pads).

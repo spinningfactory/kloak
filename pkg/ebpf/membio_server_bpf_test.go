@@ -17,6 +17,7 @@ import (
 
 	ciliumebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
 )
 
 // Tests that a BoringSSL (Bun) server's memory-BIO writes get no record
@@ -115,6 +116,30 @@ func TestMemoryBIOCountServerSSLs(t *testing.T) {
 	}
 }
 
+// membioFloodRounds bounds the control's extra floods (each of
+// membio_counts' size) after the first, three times its size.
+const membioFloodRounds = 8
+
+// pinOneCPU pins pid (one thread) to the first CPU the test may run on.
+func pinOneCPU(t *testing.T, pid int) {
+	t.Helper()
+	var set unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &set); err != nil {
+		t.Fatal(err)
+	}
+	for cpu := 0; cpu < len(set)*64; cpu++ {
+		if set.IsSet(cpu) {
+			var one unix.CPUSet
+			one.Set(cpu)
+			if err := unix.SchedSetaffinity(pid, &one); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+	t.Fatal("no CPU in the test's affinity mask")
+}
+
 func runMembioServerFlood(t *testing.T, withBit bool) {
 	f := newVerifyFixture(t, realOfLen(300))
 	cgroupID := selfCgroupID(t)
@@ -151,6 +176,11 @@ func runMembioServerFlood(t *testing.T, withBit bool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = stdin.Close(); _ = cmd.Wait() })
+	// One CPU for every write: the kernel's LRU keeps a new entry on its
+	// CPU's local pending list until that CPU's next allocation that runs
+	// out of free nodes, so a flood written from another CPU could not
+	// evict the client's count (the control's check), however long.
+	pinOneCPU(t, cmd.Process.Pid)
 	out := bufio.NewReader(stdout)
 	run := func(c string, n int) {
 		t.Helper()
@@ -219,8 +249,26 @@ func runMembioServerFlood(t *testing.T, withBit bool) {
 		t.Fatal("the client's first write started no count")
 	}
 
-	flood := 3 * int(f.objs.MembioCounts.MaxEntries())
+	maxEntries := int(f.objs.MembioCounts.MaxEntries())
+	flood := 3 * maxEntries
 	run("s", flood)
+	if !withBit {
+		// The kernel's LRU is not a strict one: a node referenced since
+		// it was last looked at gets another pass through the active
+		// list. Flood again, up to a bound, until the client's count is
+		// gone (a lookup from user space does not reference it).
+		for round := 0; round < membioFloodRounds; round++ {
+			if _, ok := countOf(); !ok {
+				break
+			}
+			run("s", maxEntries)
+			flood += maxEntries
+		}
+		if _, ok := countOf(); ok {
+			t.Skipf("the client's count survived %d counted server connections (membio_counts holds %d): "+
+				"the kernel's LRU kept it, the control cannot tell", flood, maxEntries)
+		}
+	}
 	wantServer := uint64(0)
 	if withBit {
 		wantServer = uint64(flood)
@@ -260,7 +308,7 @@ func runMembioServerFlood(t *testing.T, withBit bool) {
 		p.MembioSeq == first.Seq0+1
 	if !withBit {
 		// Today's behaviour: the server connections took the map.
-		if entries < int(f.objs.MembioCounts.MaxEntries())/2 {
+		if entries < maxEntries/2 {
 			t.Errorf("%d counts after the flood without the server bit: the flood did not fill the map", entries)
 		}
 		if kept && after.Seq0 == first.Seq0 && counted {

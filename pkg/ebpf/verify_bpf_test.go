@@ -69,6 +69,9 @@ func newVerifyFixtureObjs(t *testing.T, objs *tlsuprobeObjects, snapshot []secre
 	if err := objs.ProgArray.Put(uint32(1), uint32(objs.BpfXorPath.FD())); err != nil {
 		t.Fatal(err)
 	}
+	if err := objs.ProgArray.Put(uint32(3), uint32(objs.BpfKprobeMembioPublish.FD())); err != nil {
+		t.Fatal(err)
+	}
 	var refs []secrets.Ref
 	for _, s := range snapshot {
 		refs = append(refs, secrets.Ref{OwnerID: s.OwnerID})

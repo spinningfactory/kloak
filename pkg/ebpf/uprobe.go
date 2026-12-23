@@ -639,10 +639,11 @@ func wirePipeline(objs *tlsuprobeObjects, dispatch *dispatchObjects) error {
 		prog *ebpf.Program
 		what string
 	}{
-		{objs.ProgArray, 1, objs.BpfXorPath, "bpf_xor_path"},       // AES-GCM ciphertext patching
-		{objs.ProgArray, 2, objs.BpfH_extract, "bpf_h_extract"},    // GHASH key H extraction
-		{objs.TcProgArray, 1, objs.TcGhashStage, "tc_ghash_stage"}, // the tc ledger's GHASH stage (TC_PROG_GHASH_STAGE)
-		{objs.TcProgArray, 2, objs.TcLedger, "tc_ledger"},          // the tc ledger (TC_PROG_LEDGER_RESUME)
+		{objs.ProgArray, 1, objs.BpfXorPath, "bpf_xor_path"},                          // AES-GCM ciphertext patching
+		{objs.ProgArray, 2, objs.BpfH_extract, "bpf_h_extract"},                       // GHASH key H extraction
+		{objs.ProgArray, 3, objs.BpfKprobeMembioPublish, "bpf_kprobe_membio_publish"}, // the tcp_sendmsg kprobe's memory-BIO writes (PROG_KPROBE_MEMBIO)
+		{objs.TcProgArray, 1, objs.TcGhashStage, "tc_ghash_stage"},                    // the tc ledger's GHASH stage (TC_PROG_GHASH_STAGE)
+		{objs.TcProgArray, 2, objs.TcLedger, "tc_ledger"},                             // the tc ledger (TC_PROG_LEDGER_RESUME)
 	} {
 		if err := w.m.Update(w.slot, uint32(w.prog.FD()), ebpf.UpdateAny); err != nil {
 			return fmt.Errorf("configuring tail call %s (index %d): %w", w.what, w.slot, err)
