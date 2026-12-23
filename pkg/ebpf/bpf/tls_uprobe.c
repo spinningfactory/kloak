@@ -385,6 +385,7 @@ enum {
   DBG_XOR_GAP_STEPS,         // a write's placeholders take more than FRAME_WRITE_STEPS pieces and gaps: as written
   DBG_XOR_PENDING_FULL,      // xor_pending full (--ledger-pending-writes): the write was not staged, as written
   DBG_XOR_PENDING_FAIL,      // staging the write in xor_pending failed otherwise: as written
+  DBG_MEMBIO_COUNT_SERVER,   // a BoringSSL memory-BIO write on a server SSL: not counted (membio_count_entry)
   DBG_OSSL_PAD_BLOCK,        // OpenSSL TLS 1.3 write on a connection with block padding: refused (ossl_write_pads)
   DBG_OSSL_PAD_CALLBACK,     // same, a record padding callback: refused
   DBG_OSSL_PAD_HS,           // same, handshake record padding (SSL_CTX_set_block_padding_ex): refused
@@ -1202,6 +1203,11 @@ struct tls_offsets {
   // whose fix drops PROV_GCM_CTX.ks: the key schedule sits at 696, not 704.
   // Appended last like the fields above; 0 = none.
   __u32 ossl_algctx_to_ks_alt;
+  // BoringSSL: SSL.server, a bool bitfield (SSL_set_accept_state), in bits
+  // from the SSL pointer: byte * 8 + bit, the bit counted from the byte's
+  // least significant. A server SSL gets no record count
+  // (membio_count_entry). 0 = unknown: server SSLs are counted too.
+  __u32 bssl_ssl_to_server_bit;
   // OpenSSL TLS 1.3 record padding (ossl_write_pads): the SSL's settings,
   // SSL* + off → record_padding_cb (a function pointer), block_padding and
   // hs_padding (size_t; 3.4+): SSL_CONNECTION.rlayer's in 3.2+, ssl_st's in
@@ -2166,10 +2172,12 @@ struct {
 // the handshake) places nothing, and the count, if it starts later, is not
 // the library's: refused.
 //
-// TODO(kloak#383): a Bun server's connections (memory BIO too) get counts
-// that only a client's sends use; on a busy server they can evict a
-// client's count from membio_counts, whose writes are then refused. Skip
-// server-side SSLs (SSL.server's offset) once the tooling discovers it.
+// A server SSL (SSL.server, bssl_ssl_to_server_bit) is not counted: a Bun
+// server's connections use memory BIOs too, but only a client's sends take
+// counts (no ClientHello of theirs is ever sent: membio_no_hello), and on a
+// busy server their entries would evict the clients' from the LRU, whose
+// writes would then be refused. A build without the offset counts them, as
+// before.
 //
 // Deliberately __noinline: its own stack frame, away from the entry uprobe's.
 static __attribute__((noinline)) void membio_count_entry(struct uprobe_chain *ch) {
@@ -2188,6 +2196,16 @@ static __attribute__((noinline)) void membio_count_entry(struct uprobe_chain *ch
   __u32 o_frag = off->bssl_ssl_to_max_send_fragment;
   __u32 o_seq = off->bssl_s3_to_write_sequence;
   __u32 o_unrep = off->bssl_s3_to_unreported, o_pend = off->bssl_s3_to_pending_write;
+  __u32 server_bit = off->bssl_ssl_to_server_bit;
+  if (server_bit) {
+    __u8 b = 0;
+    if (bpf_probe_read_user(&b, sizeof(b), (void *)(ssl + (server_bit >> 3))) < 0)
+      return;
+    if ((b >> (server_bit & 7)) & 1) {
+      dbg_inc(DBG_MEMBIO_COUNT_SERVER);
+      return;
+    }
+  }
   __u64 s3 = 0;
   if (bpf_probe_read_user(&s3, sizeof(s3), (void *)(ssl + off->bssl_ssl_to_s3)) < 0 || !s3)
     return;
