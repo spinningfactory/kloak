@@ -3497,6 +3497,20 @@ static __always_inline void xor_cont_end(__u32 tgid, __u64 ssl_ptr) {
   bpf_map_delete_elem(&xor_continuation, &ck);
 }
 
+// xor_cont_end_of ends the connection's continuation only if the write
+// staged at `at` (xor_pending_val.created_at) left it: both are the write's
+// started_at. Called away from that write's own uprobe, where a later write
+// on the connection (another goroutine's, past a wrapper that buffers) may
+// have left its own since, which stays.
+static __always_inline void xor_cont_end_of(__u32 tgid, __u64 ssl_ptr, __u64 at) {
+  struct tls_conn_key ck = {};
+  ck.tgid = tgid;
+  ck.ssl_ptr = ssl_ptr;
+  struct xor_cont_val *cv = bpf_map_lookup_elem(&xor_continuation, &ck);
+  if (cv && cv->created_at == at)
+    bpf_map_delete_elem(&xor_continuation, &ck);
+}
+
 // membio_cont_held: a memory-BIO write whose first reference continues a
 // placeholder (delta_off > 0) is staged only if the write with the
 // placeholder's earlier bytes (the continuation's membio_idx, membio_at)
@@ -5788,8 +5802,8 @@ int bpf_uprobe_go_tls_write(void *ctx) {
   // net.Conn is this Conn), so they never leave on the socket as written.
   // Dropped (see xor_pending_key), before this write's own staging. The
   // kprobe deletes a Go write's entry when it publishes it, so the one found
-  // was not sent. A placeholder it cut ends with it (xor_cont_end): the rest
-  // in the inner Conn's next write is not patched alone.
+  // was not sent. A placeholder it cut ends with it (xor_cont_end_of): the
+  // rest in the inner Conn's next write is not patched alone.
   {
     struct xor_pending_key nk = {};
     nk.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
@@ -5797,9 +5811,10 @@ int bpf_uprobe_go_tls_write(void *ctx) {
     struct xor_pending_val *nested = nk.g ? bpf_map_lookup_elem(&xor_pending, &nk) : NULL;
     if (nested && nested->chain_type == CHAIN_GO_TLS && nested->ssl_ptr != (__u64)conn_ptr) {
       __u64 inner = nested->ssl_ptr;
+      __u64 at = nested->created_at;
       dbg_inc(DBG_XOR_CONN_NESTED);
       bpf_map_delete_elem(&xor_pending, &nk);
-      xor_cont_end(nk.tgid, inner);
+      xor_cont_end_of(nk.tgid, inner, at);
     }
     ch = uprobe_chain_get(0);
     if (!ch)
