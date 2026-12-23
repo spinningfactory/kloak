@@ -177,23 +177,32 @@ func (c *loCapture) stream(t *testing.T, sport uint16) (base uint32, data []byte
 // 1.3, CLIENT_TRAFFIC_SECRET_0) from c's key log.
 func (c *inboxConn) clientAppKey(t *testing.T) (cipher.AEAD, []byte) {
 	t.Helper()
-	state := c.ConnectionState()
+	return tls13ClientAppKey(t, c.ConnectionState().CipherSuite, c.keyLog.Bytes())
+}
+
+// tls13ClientAppKey derives a TLS 1.3 client's application traffic AEAD and
+// IV from the CLIENT_TRAFFIC_SECRET_0 line of its key log (NSS format).
+func tls13ClientAppKey(t *testing.T, suite uint16, keyLog []byte) (cipher.AEAD, []byte) {
+	t.Helper()
 	var newHash func() hash.Hash
 	keyLen := 16
-	switch state.CipherSuite {
+	switch suite {
 	case tls.TLS_AES_128_GCM_SHA256:
 		newHash = sha256.New
 	case tls.TLS_AES_256_GCM_SHA384:
 		newHash, keyLen = sha512.New384, 32
 	default:
-		t.Skipf("cipher suite %s is not AES-GCM", tls.CipherSuiteName(state.CipherSuite))
+		t.Skipf("cipher suite %s is not AES-GCM", tls.CipherSuiteName(suite))
 	}
 	var secret []byte
-	sc := bufio.NewScanner(bytes.NewReader(c.keyLog.Bytes()))
+	sc := bufio.NewScanner(bytes.NewReader(keyLog))
 	for sc.Scan() {
 		if f := strings.Fields(sc.Text()); len(f) == 3 && f[0] == "CLIENT_TRAFFIC_SECRET_0" {
 			secret, _ = hex.DecodeString(f[2])
 		}
+	}
+	if secret == nil {
+		t.Fatal("no CLIENT_TRAFFIC_SECRET_0 in the key log")
 	}
 	expand := func(label string, n int) []byte {
 		l := "tls13 " + label
@@ -213,6 +222,39 @@ func (c *inboxConn) clientAppKey(t *testing.T) (cipher.AEAD, []byte) {
 		t.Fatal(err)
 	}
 	return aead, expand("iv", 12)
+}
+
+// openTLS13Records decrypts the TLS 1.3 application records of stream from
+// off on (the first under the key's sequence number 0) with aead and iv,
+// failing t on any tag that does not verify, and returns their content
+// (padding and inner content type removed).
+func openTLS13Records(t *testing.T, aead cipher.AEAD, iv, stream []byte, off int) []byte {
+	t.Helper()
+	var got []byte
+	for seq := uint64(0); off < len(stream); seq++ {
+		if off+5 > len(stream) || stream[off] != 0x17 {
+			t.Fatalf("no application record at %d", off)
+		}
+		n := int(binary.BigEndian.Uint16(stream[off+3:]))
+		if off+5+n > len(stream) {
+			t.Fatalf("record %d at %d (%d bytes) runs past the %d captured bytes", seq, off, n, len(stream))
+		}
+		nonce := append([]byte{}, iv...)
+		for i := 0; i < 8; i++ {
+			nonce[4+i] ^= byte(seq >> (56 - 8*i))
+		}
+		pt, err := aead.Open(nil, nonce, stream[off+5:off+5+n], stream[off:off+5])
+		if err != nil {
+			t.Fatalf("record %d at %d (%d bytes): %v", seq, off, n, err)
+		}
+		pt = bytes.TrimRight(pt, "\x00")
+		if len(pt) == 0 || pt[len(pt)-1] != 0x17 {
+			t.Fatalf("record %d: inner content type", seq)
+		}
+		got = append(got, pt[:len(pt)-1]...)
+		off += 5 + n
+	}
+	return got
 }
 
 // newPipelineFixture is an inboxFixture with tc's programs in their
@@ -316,28 +358,7 @@ func (f *inboxFixture) pipelineReceived(t *testing.T, c *inboxConn, capture *loC
 
 	// The receiver's view: every application record from write 1's on.
 	aead, iv := c.clientAppKey(t)
-	var got []byte
-	for off, seq := anchor, uint64(0); off < len(patched); seq++ {
-		if off+5 > len(patched) || patched[off] != 0x17 {
-			t.Fatalf("no application record at %d", off)
-		}
-		n := int(binary.BigEndian.Uint16(patched[off+3:]))
-		nonce := append([]byte{}, iv...)
-		for i := 0; i < 8; i++ {
-			nonce[4+i] ^= byte(seq >> (56 - 8*i))
-		}
-		pt, err := aead.Open(nil, nonce, patched[off+5:off+5+n], patched[off:off+5])
-		if err != nil {
-			t.Fatalf("record %d at %d (%d bytes): %v", seq, off, n, err)
-		}
-		pt = bytes.TrimRight(pt, "\x00")
-		if len(pt) == 0 || pt[len(pt)-1] != 0x17 {
-			t.Fatalf("record %d: inner content type", seq)
-		}
-		got = append(got, pt[:len(pt)-1]...)
-		off += 5 + n
-	}
-	return got
+	return openTLS13Records(t, aead, iv, patched, anchor)
 }
 
 // TestPipelineGoTLSToLedger: three writes on one connection, after the

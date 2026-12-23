@@ -1,6 +1,8 @@
 package ebpf
 
 import (
+	"debug/elf"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -95,6 +97,12 @@ type opensslReferenceJSON struct {
 		EncCtxToEncrypt   *uint32 `json:"EncCtxToEncrypt"`
 		SSLToClientRandom *uint32 `json:"SSLToClientRandom"`
 		BIOToNumWrite     *uint32 `json:"BIOToNumWrite"`
+		SSLToPaddingCb    *uint32 `json:"SSLToPaddingCb"`
+		SSLToBlockPadding *uint32 `json:"SSLToBlockPadding"`
+		SSLToHSPadding    *uint32 `json:"SSLToHSPadding"`
+		WRLToPaddingCb    *uint32 `json:"WRLToPaddingCb"`
+		WRLToBlockPadding *uint32 `json:"WRLToBlockPadding"`
+		WRLToHSPadding    *uint32 `json:"WRLToHSPadding"`
 	} `json:"kloak_config"`
 }
 
@@ -122,9 +130,13 @@ func checkOpenSSLRow(t *testing.T, entry TLSOffsets, ref opensslReferenceJSON, b
 	if k.SSLToWRL == nil || k.WRLToEncCtx == nil || k.EncCtxToAlgctx == nil || k.AlgctxToH == nil ||
 		k.SSLToVersion == nil || k.SSLToWBIO == nil || k.AlgctxToGCMKey == nil ||
 		k.AlgctxToKeySched == nil || k.AlgctxToVAESHKey1 == nil || k.EncCtxToEncrypt == nil ||
-		k.SSLToClientRandom == nil || k.BIOToNumWrite == nil {
+		k.SSLToClientRandom == nil || k.BIOToNumWrite == nil || k.SSLToPaddingCb == nil ||
+		k.SSLToBlockPadding == nil || k.SSLToHSPadding == nil || k.WRLToPaddingCb == nil ||
+		k.WRLToBlockPadding == nil || k.WRLToHSPadding == nil {
 		t.Fatalf("one or more offsets are null/missing in %s — re-run discovery", base)
 	}
+	checkOpenSSLPaddingOffsets(t, k.SSLToPaddingCb, k.SSLToBlockPadding, k.SSLToHSPadding,
+		k.WRLToPaddingCb, k.WRLToBlockPadding, k.WRLToHSPadding, *k.WRLToEncCtx, version, base)
 
 	// The data plane inverts HashKey_1 only for the AVX-512 GCM layout
 	// discovery verified; anything else must keep recovery disabled.
@@ -163,10 +175,46 @@ func checkOpenSSLRow(t *testing.T, entry TLSOffsets, ref opensslReferenceJSON, b
 		{"EncCtxToEncrypt", entry.EncCtxToEncrypt, *k.EncCtxToEncrypt},
 		{"SSLToClientRandom", entry.SSLToClientRandom, *k.SSLToClientRandom},
 		{"BIOToNumWrite", entry.BIOToNumWrite, *k.BIOToNumWrite},
+		{"SSLToPaddingCb", entry.SSLToPaddingCb, *k.SSLToPaddingCb},
+		{"SSLToBlockPadding", entry.SSLToBlockPadding, *k.SSLToBlockPadding},
+		{"SSLToHSPadding", entry.SSLToHSPadding, *k.SSLToHSPadding},
+		{"WRLToPaddingCb", entry.WRLToPaddingCb, *k.WRLToPaddingCb},
+		{"WRLToBlockPadding", entry.WRLToBlockPadding, *k.WRLToBlockPadding},
+		{"WRLToHSPadding", entry.WRLToHSPadding, *k.WRLToHSPadding},
 	} {
 		if f.table != f.ref {
 			t.Errorf("%s mismatch: table=%d discovered=%d", f.name, f.table, f.ref)
 		}
+	}
+}
+
+// checkOpenSSLPaddingOffsets fails t unless a discovery result's TLS 1.3
+// padding offsets (ossl_write_pads) cover every setting the release has: the
+// SSL's callback and block padding always; hs_padding from 3.4 on
+// (SSL_CTX_set_block_padding_ex), 0 (no such field) before; the write record
+// layer's in the 4-hop chain (3.2+), 0 in the 3-hop one (3.0/3.1 pad from
+// ssl_st). A 0 where the release has the field would leave it unchecked.
+func checkOpenSSLPaddingOffsets(t *testing.T, sslCb, sslBlock, sslHS, wrlCb, wrlBlock, wrlHS *uint32,
+	wrlToEncCtx uint32, version, base string) {
+	t.Helper()
+	maj, minor, _, ok := parseOpenSSLVersion(version)
+	if !ok {
+		t.Fatalf("%s: unparseable version %q", base, version)
+	}
+	hs := maj > 3 || minor >= 4
+	if *sslCb == 0 || *sslBlock == 0 || hs != (*sslHS != 0) {
+		t.Errorf("%s: SSL padding offsets cb %d, block %d, hs %d: want the callback and block padding, "+
+			"and hs_padding exactly from 3.4 on", base, *sslCb, *sslBlock, *sslHS)
+	}
+	if wrlToEncCtx == 0 {
+		if *wrlCb != 0 || *wrlBlock != 0 || *wrlHS != 0 {
+			t.Errorf("%s: 3-hop chain with record layer padding offsets %d/%d/%d", base, *wrlCb, *wrlBlock, *wrlHS)
+		}
+		return
+	}
+	if *wrlCb == 0 || *wrlBlock == 0 || hs != (*wrlHS != 0) {
+		t.Errorf("%s: record layer padding offsets cb %d, block %d, hs %d: want the callback and block "+
+			"padding, and hs_padding exactly from 3.4 on", base, *wrlCb, *wrlBlock, *wrlHS)
 	}
 }
 
@@ -326,7 +374,8 @@ func TestLookupOpenSSLOffsets(t *testing.T) {
 			continue
 		}
 		maj, minor, _, _ := parseOpenSSLVersion(tt.row)
-		if ok && off != withDistroLayout(opensslOffsetTable[tt.row], maj, minor) {
+		want := withDistroLayout(opensslOffsetTable[tt.row], maj, minor)
+		if ok && off != want {
 			t.Errorf("lookupOpenSSLOffsets(%q) offsets are not row %s's", tt.version, tt.row)
 		}
 	}
@@ -349,6 +398,9 @@ func TestLookupOpenSSLOffsets(t *testing.T) {
 	}
 }
 
+// osslWRLCbargSlack mirrors OSSL_WRL_CBARG_SLACK (tls_uprobe.c).
+const osslWRLCbargSlack = 24
+
 // opensslDistroResult is a distro build's discovery result
 // (tools/openssl-offsets/distro/query.sh): the kloak_config of
 // opensslReferenceJSON, read from the distro's own debug info.
@@ -357,6 +409,15 @@ type opensslDistroResult struct {
 	Image    string            `json:"image"`
 	Packages []string          `json:"packages"`
 	BuildIDs map[string]string `json:"build_ids"`
+	// DebugMatches says, per library, whether the debug info read is the
+	// library's own build's (a distro's debug archive can lag its updates).
+	DebugMatches map[string]bool `json:"debug_matches"`
+	// PaddingGetter is the build's SSL_get_record_padding_callback_arg
+	// (hex), and the offset of the field it returns from its DWARF.
+	PaddingGetter struct {
+		Code             *string `json:"code"`
+		RecordPaddingArg *uint32 `json:"record_padding_arg"`
+	} `json:"padding_getter"`
 }
 
 // checkOpenSSLDistroResult fails t unless the offsets kloak looks up for a
@@ -386,8 +447,62 @@ func checkOpenSSLDistroResult(t *testing.T, path string) {
 	k := res.KloakConfig
 	if k.SSLToWRL == nil || k.WRLToEncCtx == nil || k.EncCtxToAlgctx == nil || k.AlgctxToH == nil ||
 		k.SSLToVersion == nil || k.SSLToWBIO == nil || k.AlgctxToGCMKey == nil ||
-		k.AlgctxToKeySched == nil || k.AlgctxToVAESHKey1 == nil || k.EncCtxToEncrypt == nil {
+		k.AlgctxToKeySched == nil || k.AlgctxToVAESHKey1 == nil || k.EncCtxToEncrypt == nil ||
+		k.SSLToPaddingCb == nil || k.SSLToBlockPadding == nil || k.SSLToHSPadding == nil ||
+		k.WRLToPaddingCb == nil || k.WRLToBlockPadding == nil || k.WRLToHSPadding == nil {
 		t.Fatalf("%s: one or more offsets are null — re-run tools/openssl-offsets/distro/discover.sh", path)
+	}
+	// The padding fields where the controller places them for this build:
+	// from the field its SSL_get_record_padding_callback_arg loads, which
+	// must be the one its DWARF says (opensslPaddingOffsets).
+	g := res.PaddingGetter
+	if g.Code == nil || g.RecordPaddingArg == nil {
+		t.Fatalf("%s: no SSL_get_record_padding_callback_arg code or record_padding_arg offset — re-run "+
+			"tools/openssl-offsets/distro/discover.sh", path)
+	}
+	machine := map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}[res.Arch]
+	code, err := hex.DecodeString(*g.Code)
+	if err != nil {
+		t.Fatalf("%s: padding getter code: %v", path, err)
+	}
+	arg, err := decodePaddingArgLoad(machine, code)
+	if err != nil {
+		t.Fatalf("%s (%s, OpenSSL %s): %v: kloak would not check this build's TLS 1.3 padding",
+			filepath.Base(path), res.Image, version, err)
+	}
+	placed, err := applyPaddingArg(off, arg)
+	if err != nil {
+		t.Fatalf("%s (%s, OpenSSL %s): %v", filepath.Base(path), res.Image, version, err)
+	}
+	// The DWARF is checked against the code only when it is this build's:
+	// a lagging debug package describes another revision, which may keep
+	// the fields elsewhere (Debian 12's 3.0.22 and Ubuntu 22.04's 3.0.2
+	// moved them 16 bytes past their published debug info's), and the code
+	// is what runs. TODO(kloak#383): fetch the shipped revision's debug info
+	// (snapshot.debian.org, Launchpad's ddebs) so every field is checked.
+	ownDWARF := res.DebugMatches["libssl.so.3"]
+	if !ownDWARF {
+		t.Logf("%s (%s, OpenSSL %s): the debug info is another build's (%v): padding fields from the code only "+
+			"(record_padding_arg at %d; the debug info's %d)", filepath.Base(path), res.Image, version,
+			res.Packages, arg, *g.RecordPaddingArg)
+		placed.SSLToPaddingCb, placed.SSLToBlockPadding, placed.SSLToHSPadding =
+			*k.SSLToPaddingCb, *k.SSLToBlockPadding, *k.SSLToHSPadding
+	} else if arg != *g.RecordPaddingArg {
+		t.Fatalf("%s (%s, OpenSSL %s): the padding getter decodes to %d, record_padding_arg is at %d",
+			filepath.Base(path), res.Image, version, arg, *g.RecordPaddingArg)
+	}
+	// The data plane places the write record layer's padding callback by
+	// its cbarg, within OSSL_WRL_CBARG_SLACK bytes of the row's place
+	// (ossl_wrl_padding_at): a release without a row of its own may sit
+	// that far from its neighbour's.
+	wrl := off
+	if d := int64(*k.WRLToPaddingCb) - int64(off.WRLToPaddingCb); off.WRLToPaddingCb != 0 && d != 0 {
+		if d%8 != 0 || d < -osslWRLCbargSlack || d > osslWRLCbargSlack {
+			t.Errorf("%s (%s, OpenSSL %s, row %s): the write record layer's padding callback is at %d, %d bytes "+
+				"from the row's: beyond what the data plane looks", filepath.Base(path), res.Image, version, row,
+				*k.WRLToPaddingCb, d)
+		}
+		wrl.WRLToPaddingCb = *k.WRLToPaddingCb
 	}
 	for _, f := range []struct {
 		name       string
@@ -401,6 +516,12 @@ func checkOpenSSLDistroResult(t *testing.T, path string) {
 		{"SSLToWBIO", off.SSLToWBIO, *k.SSLToWBIO},
 		{"AlgctxToGCMKey", off.AlgctxToGCMKey, *k.AlgctxToGCMKey},
 		{"EncCtxToEncrypt", off.EncCtxToEncrypt, *k.EncCtxToEncrypt},
+		{"SSLToPaddingCb", placed.SSLToPaddingCb, *k.SSLToPaddingCb},
+		{"SSLToBlockPadding", placed.SSLToBlockPadding, *k.SSLToBlockPadding},
+		{"SSLToHSPadding", placed.SSLToHSPadding, *k.SSLToHSPadding},
+		{"WRLToPaddingCb", wrl.WRLToPaddingCb, *k.WRLToPaddingCb},
+		{"WRLToBlockPadding", wrl.WRLToBlockPadding, *k.WRLToBlockPadding},
+		{"WRLToHSPadding", wrl.WRLToHSPadding, *k.WRLToHSPadding},
 	} {
 		if f.kloak != f.ref {
 			t.Errorf("%s (%s, OpenSSL %s, row %s): %s is %d in the build, kloak uses %d. A distro build "+

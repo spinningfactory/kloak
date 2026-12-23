@@ -11,10 +11,18 @@
     "libcrypto.so.3": "048deb6d86110c9893421e7b44b1f09911bed9c4",
     "libssl.so.3": "8bb43eeb974f23c0baa8f9ceb534966309a366c3"
   },
+  "debug_matches": {
+    "libcrypto.so.3": true,
+    "libssl.so.3": true
+  },
   "chain": "4-hop",
   "vaes_hkey1_status": "not_applicable",
   "sizes": {
     "PROV_GCM_CTX": 704
+  },
+  "padding_getter": {
+    "code": "c00000b5000080d2c0035fd6000080d2fd7bc1a8c0035fd6020040b90201003422ff3f36fd7bbfa9fd030091cfab0094e0feffb4007846f9f6ffff17007846f9c0035fd6",
+    "record_padding_arg": 3312
   },
   "kloak_config": {
     "SSLToWRL": 3208,
@@ -26,6 +34,12 @@
     "AlgctxToGCMKey": 640,
     "AlgctxToKeySched": 704,
     "AlgctxToVAESHKey1": 0,
-    "EncCtxToEncrypt": 16
+    "EncCtxToEncrypt": 16,
+    "SSLToPaddingCb": 3304,
+    "SSLToBlockPadding": 3320,
+    "SSLToHSPadding": 3328,
+    "WRLToPaddingCb": 4400,
+    "WRLToBlockPadding": 4192,
+    "WRLToHSPadding": 4200
   }
 }

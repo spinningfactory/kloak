@@ -259,13 +259,16 @@ jobs:
 
       - name: List differences from the committed results
         if: always()
+        # The padding getter's code and whether the debug info is the
+        # build's own change with a rebuild, not the layout (the test
+        # decodes the code).
         run: |
           for f in discovered-distro/*.json; do
             c=tools/openssl-offsets/results/distro/$(basename "$f")
             if [ ! -f "$c" ]; then echo "::notice::$(basename "$f"): no committed result"; continue; fi
-            if ! diff <(jq -S 'del(.build_ids, .packages)' "$c") <(jq -S 'del(.build_ids, .packages)' "$f") >/dev/null; then
+            if ! diff <(jq -S 'del(.build_ids, .packages, .debug_matches, .padding_getter.code)' "$c") <(jq -S 'del(.build_ids, .packages, .debug_matches, .padding_getter.code)' "$f") >/dev/null; then
               echo "::warning::$(basename "$f"): layout differs from the committed result"
-              diff <(jq -S 'del(.build_ids, .packages)' "$c") <(jq -S 'del(.build_ids, .packages)' "$f") || true
+              diff <(jq -S 'del(.build_ids, .packages, .debug_matches, .padding_getter.code)' "$c") <(jq -S 'del(.build_ids, .packages, .debug_matches, .padding_getter.code)' "$f") || true
             elif ! diff <(jq -S .packages "$c") <(jq -S .packages "$f") >/dev/null; then
               echo "::notice::$(basename "$f"): new packages $(jq -c .packages "$f"), same layout"
             fi

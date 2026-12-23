@@ -259,6 +259,13 @@ var debugEvents = []dataplaneEvent{
 	{"ledger_poison_no_h", eventUnrewritten},
 	{"ledger_poison_replaced", eventUnrewritten},
 	{"ledger_poison_fail", eventUnrewritten},
+	// An OpenSSL TLS 1.3 connection that pads its records (block padding, a
+	// padding callback, handshake record padding), or whose padding settings
+	// could not be read: its writes go out as written (ossl_write_pads).
+	{"ossl_pad_block", eventUnrewritten},
+	{"ossl_pad_callback", eventUnrewritten},
+	{"ossl_pad_hs", eventUnrewritten},
+	{"ossl_pad_unread", eventUnrewritten},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum

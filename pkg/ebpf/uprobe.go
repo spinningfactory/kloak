@@ -2123,6 +2123,25 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 						"version", version, "row", row, "lib", libPath)
 				}
 			}
+			// The SSL's padding fields where this build keeps them (a
+			// distro may move them: opensslPaddingOffsets), or no padding
+			// check.
+			hostPath := opensslHostPath(pid, libPath)
+			getterPaths := paddingGetterPaths(hostPath, containerLibs, func(l string) string { return opensslHostPath(pid, l) })
+			offsets, getter, perr := opensslPaddingOffsets(offsets, getterPaths)
+			if perr != nil {
+				reason := paddingUncheckedReason(perr)
+				opensslPaddingUnchecked.WithLabelValues(reason).Inc()
+				if _, logged := opensslPaddingLogged.LoadOrStore(version+"\x00"+hostPath, struct{}{}); !logged {
+					m.log.Warnw("OpenSSL build's TLS 1.3 padding settings not found: its writes are not checked "+
+						"for record padding (kloak_openssl_padding_unchecked_total)",
+						"version", version, "lib", libPath, "reason", reason, "error", perr)
+				}
+			} else if getter != "" {
+				m.log.Debugw("OpenSSL padding offsets read from the build", "lib", libPath, "getter", getter,
+					"paddingCb", offsets.SSLToPaddingCb, "blockPadding", offsets.SSLToBlockPadding,
+					"hsPadding", offsets.SSLToHSPadding)
+			}
 			val := bpfTLSOffsets{
 				SSLToWRL:              offsets.SSLToWRL,
 				WRLToEncCtx:           offsets.WRLToEncCtx,
@@ -2138,6 +2157,12 @@ func (m *TLSUprobeManager) pushTLSOffsets(pid int, cgroupID uint64, containerLib
 				OsslSSLToClientRandom: offsets.SSLToClientRandom,
 				OsslBIOToNumWrite:     offsets.BIOToNumWrite,
 				OsslAlgctxToKSAlt:     offsets.AlgctxToKeySchedAlt,
+				OsslSSLToPadCb:        offsets.SSLToPaddingCb,
+				OsslSSLToBlockPad:     offsets.SSLToBlockPadding,
+				OsslSSLToHSPad:        offsets.SSLToHSPadding,
+				OsslWRLToPadCb:        offsets.WRLToPaddingCb,
+				OsslWRLToBlockPad:     offsets.WRLToBlockPadding,
+				OsslWRLToHSPad:        offsets.WRLToHSPadding,
 			}
 			m.pushOffsetVal(&val, cgroupID, exeInode)
 			m.log.Debugw("Pushed TLS offsets for XOR-patch path",
@@ -2233,12 +2258,24 @@ type bpfTLSOffsets struct {
 	OsslAlgctxToKSAlt uint32
 	// BoringSSL: SSL.server's bit offset (see BoringSSLOffsets.SSLToServerBit).
 	BsslSSLToServerBit uint32
+	// OpenSSL TLS 1.3 record padding: the SSL's and the write record layer's
+	// settings (ossl_write_pads; see TLSOffsets.SSLToPaddingCb).
+	OsslSSLToPadCb    uint32
+	OsslSSLToBlockPad uint32
+	OsslSSLToHSPad    uint32
+	OsslWRLToPadCb    uint32
+	OsslWRLToBlockPad uint32
+	OsslWRLToHSPad    uint32
 }
 
 // opensslNearestRowLogged holds the OpenSSL versions already reported as
 // using a nearest release's offsets, so the warning is logged once per
 // version, not at every process attach.
 var opensslNearestRowLogged sync.Map
+
+// opensslPaddingLogged holds the OpenSSL builds (version and path) already
+// reported as having no padding check (opensslPaddingOffsets).
+var opensslPaddingLogged sync.Map
 
 // pushOffsetVal writes the offsets for this binary (keyed by exe inode) plus a
 // per-cgroup fallback entry (ExeInode=0) for short-lived processes spawned into

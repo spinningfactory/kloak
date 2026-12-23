@@ -7,6 +7,10 @@
 # kloak checks each of these builds against the row it would use for its
 # version: TestOpenSSLDistroResults over the committed results, and
 # TestOpenSSLOffsets_DistroDiscovered over a fresh run (the OpenSSL nightly).
+# Each result also carries the build's SSL_get_record_padding_callback_arg
+# (padding_getter), which kloak decodes at attach to place the TLS 1.3
+# padding settings, and whether the debug info read is the library's own
+# build's (debug_matches: a distro's debug archive can lag its updates).
 #
 # Usage: discover.sh <outdir> [<name>=<image>]...
 #   Without images: the images listed in images.txt.

@@ -400,6 +400,10 @@ enum {
   DBG_LEDGER_POISON_NO_H,    // a write with no H cut a placeholder: its rest is not published either
   DBG_LEDGER_POISON_REPLACED, // the rest of a placeholder whose write was replaced before a send took it: dropped at the uprobe
   DBG_LEDGER_POISON_FAIL,    // a dropped write's poison could not be stored (no cookie, inbox update failed): its rest may be patched alone
+  DBG_OSSL_PAD_BLOCK,        // OpenSSL TLS 1.3 write on a connection with block padding: refused (ossl_write_pads)
+  DBG_OSSL_PAD_CALLBACK,     // same, a record padding callback: refused
+  DBG_OSSL_PAD_HS,           // same, handshake record padding (SSL_CTX_set_block_padding_ex): refused
+  DBG_OSSL_PAD_UNREAD,       // same, its padding settings could not be read: refused
   DBG_MAX,
 };
 
@@ -1275,6 +1279,20 @@ struct tls_offsets {
   // least significant. A server SSL gets no record count
   // (membio_count_entry). 0 = unknown: server SSLs are counted too.
   __u32 bssl_ssl_to_server_bit;
+  // OpenSSL TLS 1.3 record padding (ossl_write_pads): the SSL's settings,
+  // SSL* + off → record_padding_cb (a function pointer), block_padding and
+  // hs_padding (size_t; 3.4+): SSL_CONNECTION.rlayer's in 3.2+, ssl_st's in
+  // 3.0/3.1; and the write record layer's (3.2+), OSSL_RECORD_LAYER* (the
+  // chain's wrl) + off → padding (the callback's wrapper), block_padding,
+  // hs_padding. 0 = the release has no such field (hs_padding before 3.4,
+  // the record layer's before 3.2); ossl_ssl_to_block_pad 0 = nothing is
+  // checked, ossl_wrl_to_block_pad 0 = not the record layer's.
+  __u32 ossl_ssl_to_pad_cb;
+  __u32 ossl_ssl_to_block_pad;
+  __u32 ossl_ssl_to_hs_pad;
+  __u32 ossl_wrl_to_pad_cb;
+  __u32 ossl_wrl_to_block_pad;
+  __u32 ossl_wrl_to_hs_pad;
 };
 
 #define TLS_LIB_OPENSSL 0
@@ -2083,6 +2101,116 @@ static __always_inline void membio_read_conn(__u64 ssl_ptr,
   if (cr_off && base &&
       bpf_probe_read_user(pv->client_random, TLS_RANDOM_LEN, (void *)(base + cr_off)) == 0)
     pv->membio_bind |= MEMBIO_BIND_RANDOM;
+}
+
+// ossl_pads_at reads one set of OpenSSL's TLS 1.3 padding settings at base
+// (ossl_write_pads): a DBG_OSSL_PAD_* reason if they pad, else 0. An offset
+// of 0 is a field the release does not have.
+static __always_inline __u32 ossl_pads_at(__u64 base, __u32 cb_off,
+                                          __u32 block_off, __u32 hs_off) {
+  __u64 v = 0;
+  if (cb_off) {
+    if (bpf_probe_read_user(&v, sizeof(v), (void *)(base + cb_off)))
+      return DBG_OSSL_PAD_UNREAD;
+    if (v)
+      return DBG_OSSL_PAD_CALLBACK;
+  }
+  if (bpf_probe_read_user(&v, sizeof(v), (void *)(base + block_off)))
+    return DBG_OSSL_PAD_UNREAD;
+  if (v)
+    return DBG_OSSL_PAD_BLOCK;
+  if (hs_off) {
+    if (bpf_probe_read_user(&v, sizeof(v), (void *)(base + hs_off)))
+      return DBG_OSSL_PAD_UNREAD;
+    if (v)
+      return DBG_OSSL_PAD_HS;
+  }
+  return 0;
+}
+
+// OSSL_RECORD_LAYER.cbarg is the record layer's SSL_CONNECTION, three
+// callbacks before its padding callback (every 3.2+ release:
+// ssl/record/methods/recmethod_local.h).
+#define OSSL_WRL_CBARG_TO_PADDING 32
+// How far from the row's place ossl_wrl_padding_at looks for cbarg: patch
+// releases of 3.4, 3.5, 3.6 and 4.0 dropped 8 bytes of fields before it
+// (3.5.8: processed_rcds, rbuf), and a release without a row of its own
+// takes its neighbour's.
+#define OSSL_WRL_CBARG_SLACK 24
+
+// ossl_wrl_padding_at returns the offset of the write record layer's padding
+// callback in wrl, placed by its cbarg, which holds ssl: at the row's place
+// (pad_cb - OSSL_WRL_CBARG_TO_PADDING), or at most OSSL_WRL_CBARG_SLACK
+// bytes from it. 0 if cbarg is not there: the record layer cannot be read.
+static __always_inline __u32 ossl_wrl_padding_at(__u64 wrl, __u64 ssl,
+                                                 __u32 pad_cb) {
+  if (pad_cb < OSSL_WRL_CBARG_TO_PADDING + OSSL_WRL_CBARG_SLACK)
+    return 0;
+  __u32 at = pad_cb - OSSL_WRL_CBARG_TO_PADDING;
+#pragma unroll
+  for (int i = 0; i <= 2 * OSSL_WRL_CBARG_SLACK / 8; i++) {
+    // 0, -8, +8, -16, +16, ...: the row's place first.
+    int d = (i & 1) ? -8 * ((i + 1) / 2) : 8 * (i / 2);
+    __u64 v = 0;
+    if (bpf_probe_read_user(&v, sizeof(v), (void *)(wrl + at + d)) == 0 && v == ssl)
+      return at + d + OSSL_WRL_CBARG_TO_PADDING;
+  }
+  return 0;
+}
+
+// ossl_write_pads reports, at an OpenSSL SSL_write, why the write may not be
+// rewritten for TLS 1.3 record padding: a DBG_OSSL_PAD_* reason, or 0.
+//
+// tc places a write's bytes by its records' lengths: a TLS 1.3 record
+// carries its length less the content type and tag in plaintext
+// (ledger_parse_rec). A padded one carries fewer, zeros following its
+// content type, and the write's later bytes would be mapped to the wrong
+// record: the patch would land on other bytes than the placeholder's, under
+// a tag tc recomputes for them. OpenSSL pads
+// only when asked to (SSL_CTX_set_block_padding[_ex],
+// SSL_CTX_set_record_padding_callback); BoringSSL and Go have no record
+// padding at all (their sealers add only the content type).
+//
+// The write record layer pads with the settings it was created with, the
+// SSL's when it was (3.2+: at SSL_new and at each new epoch, the
+// application keys and every KeyUpdate); the SSL's are those of the next
+// one, which an SSL_write that completes the handshake or sends a KeyUpdate
+// writes its records with. Either padding refuses the write. hs_padding
+// pads only handshake and alert records, but a KeyUpdate the write sends
+// first is one, under the old key: padded, it is no longer too small to be
+// taken for the write's first record (tls_send_holds_first_record). 3.0/3.1
+// read ssl_st's settings as each record is sealed. TLS 1.2 records are never
+// padded: a connection that negotiated it is not refused (before the
+// handshake, version is the method's, TLS_ANY_VERSION). Offsets that are
+// not calibrated check nothing (the controller could not place the SSL's
+// for the build). The write record layer's padding callback is placed by
+// the record layer's own cbarg (ossl_wrl_padding_at): a record layer that
+// cannot be read is refused, never guessed (a write the record layer pads
+// would leave corrupted under a valid tag).
+static __always_inline __u32 ossl_write_pads(__u64 ssl_ptr) {
+  struct tls_offsets *off = tls_offsets_current();
+  if (!off || off->tls_lib != TLS_LIB_OPENSSL || !ssl_ptr ||
+      !off->ossl_ssl_to_block_pad)
+    return 0;
+  if (off->ssl_to_version != 0xFFFFFFFF) {
+    __u32 ver = 0;
+    if (bpf_probe_read_user(&ver, sizeof(ver),
+                            (void *)(ssl_ptr + off->ssl_to_version)) == 0 &&
+        ver >= 0x0300 && ver <= TLS_VERSION_1_2)
+      return 0;
+  }
+  __u32 r = ossl_pads_at(ssl_ptr, off->ossl_ssl_to_pad_cb,
+                         off->ossl_ssl_to_block_pad, off->ossl_ssl_to_hs_pad);
+  if (r || !off->wrl_to_enc_ctx || !off->ossl_wrl_to_block_pad)
+    return r;
+  __u64 wrl = 0;
+  if (bpf_probe_read_user(&wrl, sizeof(wrl), (void *)(ssl_ptr + off->ssl_to_wrl)) || !wrl)
+    return DBG_OSSL_PAD_UNREAD;
+  __u32 pad_cb = ossl_wrl_padding_at(wrl, ssl_ptr, off->ossl_wrl_to_pad_cb);
+  if (!pad_cb)
+    return DBG_OSSL_PAD_UNREAD;
+  return ossl_pads_at(wrl, pad_cb, off->ossl_wrl_to_block_pad,
+                      off->ossl_wrl_to_hs_pad);
 }
 
 // A memory-BIO connection's record count (struct membio_count, ledger.h),
@@ -3657,6 +3785,17 @@ next:
   // some. The kprobe of a send on another socket does not take them.
   ch = uprobe_chain_get(0);
   if (!ch || ch->pending.ref_count == 0)
+    return 0;
+  // An OpenSSL TLS 1.3 connection that pads its records: not staged.
+  if (ch->chain_type != CHAIN_GO_TLS) {
+    __u32 pad = ossl_write_pads(ch->ssl_ptr);
+    if (pad) {
+      dbg_inc(pad);
+      return 0;
+    }
+  }
+  ch = uprobe_chain_get(0);
+  if (!ch)
     return 0;
   // A BIO_s_mem write whose SSL gave no ClientHello random (an OpenSSL
   // release without offsets) could be a server's: not staged, as before

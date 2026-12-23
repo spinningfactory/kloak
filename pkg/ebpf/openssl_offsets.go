@@ -76,6 +76,28 @@ type TLSOffsets struct {
 	SSLToClientRandom uint32
 	BIOToNumWrite     uint32
 
+	// TLS 1.3 record padding (ossl_write_pads in the data plane): a TLS 1.3
+	// connection that pads its records has its writes refused, since tc
+	// places a write's bytes by its records' lengths. SSLTo* are the SSL's
+	// settings: SSL_CONNECTION.rlayer.{record_padding_cb, block_padding,
+	// hs_padding} (3.2+), ssl_st.{record_padding_cb, block_padding} (3.0/3.1).
+	// WRLTo* are the write record layer's (3.2+, from the SSLToWRL pointer):
+	// OSSL_RECORD_LAYER.{padding, block_padding, hs_padding}, copied from the
+	// SSL's when it is created (each new epoch). 0 = the release has no such
+	// field (hs_padding before 3.4, WRLTo* before 3.2); SSLToBlockPadding 0 =
+	// not calibrated (writes are not checked). The rows hold upstream's; at
+	// attach the controller places SSLTo* for the build from its own
+	// SSL_get_record_padding_callback_arg (opensslPaddingOffsets: Ubuntu's
+	// and Debian's 3.0 keep them 16 bytes further), or zeroes every padding
+	// field when it cannot. The data plane places WRLToPaddingCb by the
+	// record layer's cbarg (ossl_wrl_padding_at: patch releases moved it).
+	SSLToPaddingCb    uint32
+	SSLToBlockPadding uint32
+	SSLToHSPadding    uint32
+	WRLToPaddingCb    uint32
+	WRLToBlockPadding uint32
+	WRLToHSPadding    uint32
+
 	// AlgctxToKeySchedAlt is a second algctx → PROV_AES_GCM_CTX.ks offset the
 	// GCM self-pointer gate accepts, from a distro build of the release (0 =
 	// none). Not in the upstream rows: lookupOpenSSLOffsets merges it in from
@@ -119,34 +141,34 @@ var opensslOffsetTable = map[string]TLSOffsets{
 
 	// EncCtxToEncrypt: see TLSOffsets. 4.0 removed EVP_CIPHER_CTX.engine.
 
-	"4.1.1":  {SSLToWRL: 3728, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8, SSLToClientRandom: 408, BIOToNumWrite: 104},
-	"4.1.0":  {SSLToWRL: 3720, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8, SSLToClientRandom: 400, BIOToNumWrite: 104},
-	"4.0.4":  {SSLToWRL: 3648, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8, SSLToClientRandom: 392, BIOToNumWrite: 104},
-	"4.0.1":  {SSLToWRL: 3648, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8, SSLToClientRandom: 392, BIOToNumWrite: 104},
-	"3.6.5":  {SSLToWRL: 3216, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 392, BIOToNumWrite: 104},
-	"3.6.3":  {SSLToWRL: 3216, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 392, BIOToNumWrite: 104},
-	"3.5.10": {SSLToWRL: 3208, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 392, BIOToNumWrite: 104},
+	"4.1.1":  {SSLToWRL: 3728, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8, SSLToClientRandom: 408, BIOToNumWrite: 104, SSLToPaddingCb: 3824, SSLToBlockPadding: 3840, SSLToHSPadding: 3848, WRLToPaddingCb: 4472, WRLToBlockPadding: 4200, WRLToHSPadding: 4208},
+	"4.1.0":  {SSLToWRL: 3720, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8, SSLToClientRandom: 400, BIOToNumWrite: 104, SSLToPaddingCb: 3816, SSLToBlockPadding: 3832, SSLToHSPadding: 3840, WRLToPaddingCb: 4472, WRLToBlockPadding: 4200, WRLToHSPadding: 4208},
+	"4.0.4":  {SSLToWRL: 3648, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8, SSLToClientRandom: 392, BIOToNumWrite: 104, SSLToPaddingCb: 3744, SSLToBlockPadding: 3760, SSLToHSPadding: 3768, WRLToPaddingCb: 4400, WRLToBlockPadding: 4192, WRLToHSPadding: 4200},
+	"4.0.1":  {SSLToWRL: 3648, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 8, SSLToClientRandom: 392, BIOToNumWrite: 104, SSLToPaddingCb: 3744, SSLToBlockPadding: 3760, SSLToHSPadding: 3768, WRLToPaddingCb: 4408, WRLToBlockPadding: 4192, WRLToHSPadding: 4200},
+	"3.6.5":  {SSLToWRL: 3216, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 392, BIOToNumWrite: 104, SSLToPaddingCb: 3312, SSLToBlockPadding: 3328, SSLToHSPadding: 3336, WRLToPaddingCb: 4400, WRLToBlockPadding: 4192, WRLToHSPadding: 4200},
+	"3.6.3":  {SSLToWRL: 3216, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 392, BIOToNumWrite: 104, SSLToPaddingCb: 3312, SSLToBlockPadding: 3328, SSLToHSPadding: 3336, WRLToPaddingCb: 4408, WRLToBlockPadding: 4192, WRLToHSPadding: 4200},
+	"3.5.10": {SSLToWRL: 3208, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 392, BIOToNumWrite: 104, SSLToPaddingCb: 3304, SSLToBlockPadding: 3320, SSLToHSPadding: 3328, WRLToPaddingCb: 4400, WRLToBlockPadding: 4192, WRLToHSPadding: 4200},
 	// OpenSSL 3.5.x — SSLToWRL grew due to new fields in SSL_CONNECTION.
 	// SSLToVersion=72: ssl_connection_st.version (after 64-byte embedded ssl_st).
-	"3.5.0": {SSLToWRL: 3208, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 392, BIOToNumWrite: 104},
+	"3.5.0": {SSLToWRL: 3208, WRLToEncCtx: 4128, EncCtxToAlgctx: 176, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 392, BIOToNumWrite: 104, SSLToPaddingCb: 3304, SSLToBlockPadding: 3320, SSLToHSPadding: 3328, WRLToPaddingCb: 4408, WRLToBlockPadding: 4192, WRLToHSPadding: 4200},
 
-	"3.4.8": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104},
+	"3.4.8": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104, SSLToPaddingCb: 3152, SSLToBlockPadding: 3168, SSLToHSPadding: 3176, WRLToPaddingCb: 4400, WRLToBlockPadding: 4192, WRLToHSPadding: 4200},
 	// OpenSSL 3.2.x–3.4.x — identical offsets across these versions.
 	// SSLToVersion=72: verified via pahole on aarch64 and x86_64 (openssl-offsets workflow).
-	"3.4.1": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104},
-	"3.3.7": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104},
-	"3.3.3": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104},
-	"3.2.6": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104},
-	"3.2.4": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104},
+	"3.4.1": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104, SSLToPaddingCb: 3152, SSLToBlockPadding: 3168, SSLToHSPadding: 3176, WRLToPaddingCb: 4408, WRLToBlockPadding: 4192, WRLToHSPadding: 4200},
+	"3.3.7": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104, SSLToPaddingCb: 3152, SSLToBlockPadding: 3168, SSLToHSPadding: 0, WRLToPaddingCb: 4392, WRLToBlockPadding: 4184, WRLToHSPadding: 0},
+	"3.3.3": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104, SSLToPaddingCb: 3152, SSLToBlockPadding: 3168, SSLToHSPadding: 0, WRLToPaddingCb: 4392, WRLToBlockPadding: 4184, WRLToHSPadding: 0},
+	"3.2.6": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104, SSLToPaddingCb: 3160, SSLToBlockPadding: 3176, SSLToHSPadding: 0, WRLToPaddingCb: 4408, WRLToBlockPadding: 4184, WRLToHSPadding: 0},
+	"3.2.4": {SSLToWRL: 3056, WRLToEncCtx: 4128, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 72, SSLToWBIO: 88, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 328, BIOToNumWrite: 104, SSLToPaddingCb: 3160, SSLToBlockPadding: 3176, SSLToHSPadding: 0, WRLToPaddingCb: 4408, WRLToBlockPadding: 4184, WRLToHSPadding: 0},
 
-	"3.1.8": {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 352, BIOToNumWrite: 104},
+	"3.1.8": {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 352, BIOToNumWrite: 104, SSLToPaddingCb: 7504, SSLToBlockPadding: 7520, SSLToHSPadding: 0, WRLToPaddingCb: 0, WRLToBlockPadding: 0, WRLToHSPadding: 0},
 	// OpenSSL 3.0.x–3.1.x — 3-hop chain (no record layer indirection).
 	// SSLToWRL stores enc_write_ctx=2168; WRLToEncCtx=0 signals 3-hop to BPF.
 	// SSLToVersion=0: ssl_st.version is at offset 0 (verified via pahole on Debian bookworm).
 	// SSLToWBIO=24: empirically confirmed on Ubuntu 24.04's libssl3 (3.0.13).
-	"3.1.7":  {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 352, BIOToNumWrite: 104},
-	"3.0.22": {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 632, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 0, EncCtxToEncrypt: 16, SSLToClientRandom: 352, BIOToNumWrite: 104},
-	"3.0.16": {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 632, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 0, EncCtxToEncrypt: 16, SSLToClientRandom: 352, BIOToNumWrite: 104},
+	"3.1.7":  {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 640, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 584, EncCtxToEncrypt: 16, SSLToClientRandom: 352, BIOToNumWrite: 104, SSLToPaddingCb: 7504, SSLToBlockPadding: 7520, SSLToHSPadding: 0, WRLToPaddingCb: 0, WRLToBlockPadding: 0, WRLToHSPadding: 0},
+	"3.0.22": {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 632, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 0, EncCtxToEncrypt: 16, SSLToClientRandom: 352, BIOToNumWrite: 104, SSLToPaddingCb: 7504, SSLToBlockPadding: 7520, SSLToHSPadding: 0, WRLToPaddingCb: 0, WRLToBlockPadding: 0, WRLToHSPadding: 0},
+	"3.0.16": {SSLToWRL: 2168, WRLToEncCtx: 0, EncCtxToAlgctx: 168, AlgctxToH: 328, SSLToVersion: 0, SSLToWBIO: 24, AlgctxToGCMKey: 632, AlgctxToKeySched: 704, AlgctxToVAESHKey1: 0, EncCtxToEncrypt: 16, SSLToClientRandom: 352, BIOToNumWrite: 104, SSLToPaddingCb: 7504, SSLToBlockPadding: 7520, SSLToHSPadding: 0, WRLToPaddingCb: 0, WRLToBlockPadding: 0, WRLToHSPadding: 0},
 }
 
 // opensslDistroLayout is what distro builds of an OpenSSL minor change in the
@@ -201,6 +223,12 @@ var opensslDistroLayouts = map[string]opensslDistroLayout{
 // build of a supported minor (Ubuntu 24.04 ships 3.0.13) until the table
 // caught up. A minor with no row is unsupported (ok false). The minor's
 // opensslDistroLayouts entry, if any, is merged into the row.
+//
+// Patch releases of 3.4, 3.5, 3.6 and 4.0 moved OSSL_RECORD_LAYER.padding
+// (4408 to 4400: 3.5.8 dropped fields before it), so a neighbour's
+// WRLToPaddingCb may be 8 bytes off: the data plane places it by the record
+// layer's cbarg (ossl_wrl_padding_at), and refuses a write whose record
+// layer it cannot place.
 func lookupOpenSSLOffsets(version string) (offsets TLSOffsets, row string, ok bool) {
 	maj, minor, patch, valid := parseOpenSSLVersion(version)
 	if o, found := opensslOffsetTable[version]; found {
@@ -284,11 +312,7 @@ func parseOpenSSLVersion(version string) (maj, minor, patch int, ok bool) {
 func DetectOpenSSLVersion(pid int, libPath string) (version, row string, offsets TLSOffsets, err error) {
 	// If libPath is already an absolute host path (e.g., /proc/PID/exe),
 	// use it directly. Otherwise, prefix with /proc/PID/root for container paths.
-	hostPath := libPath
-	if !strings.HasPrefix(libPath, "/proc/") {
-		hostPath = fmt.Sprintf("/proc/%d/root%s", pid, libPath)
-	}
-
+	hostPath := opensslHostPath(pid, libPath)
 	f, err := elf.Open(hostPath)
 	if err != nil {
 		return "", "", TLSOffsets{}, fmt.Errorf("opening ELF %s: %w", hostPath, err)
@@ -310,6 +334,16 @@ func DetectOpenSSLVersion(pid int, libPath string) (version, row string, offsets
 	}
 
 	return version, row, offsets, nil
+}
+
+// opensslHostPath is libPath, a path in process pid's container, as the
+// controller reaches it: through /proc/<pid>/root, unless it is already a
+// host path under /proc (/proc/<pid>/exe).
+func opensslHostPath(pid int, libPath string) string {
+	if strings.HasPrefix(libPath, "/proc/") {
+		return libPath
+	}
+	return fmt.Sprintf("/proc/%d/root%s", pid, libPath)
 }
 
 // readOpenSSLVersion attempts to find the OpenSSL version string in the
