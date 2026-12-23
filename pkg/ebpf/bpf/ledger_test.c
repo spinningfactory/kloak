@@ -913,8 +913,6 @@ static void test_membio_rec_len(void) {
   assert(ledger_membio_rec_len(0, 24600, 16384) == 16384);
 }
 
-// Every chain a library cuts a write into fits (ledger_rec_fits_write); a
-// post-handshake message does not, wherever it falls in the chain.
 static struct xor_ref mkref(const char *key, __u32 gen, __u32 write_off,
                             __u32 delta_off, __u32 len) {
   struct xor_ref r;
@@ -923,92 +921,6 @@ static struct xor_ref mkref(const char *key, __u32 gen, __u32 write_off,
   r.gen = gen;
   xor_ref_plain(&r, write_off, delta_off, len);
   return r;
-}
-
-static int ref_eq(const struct xor_ref *a, const struct xor_ref *b) {
-  return memcmp(a, b, sizeof(*a)) == 0;
-}
-
-// Two consecutive memory-BIO writes become one (xor_refs_prepend): the
-// first's references first, the second's moved up by the first's length; a
-// placeholder the first cut at its end and the second continued is one
-// reference; more than XOR_MAX_REFS refuses the join and leaves refs alone.
-static void test_xor_refs_prepend(void) {
-  struct xor_ref prev[XOR_MAX_REFS], refs[XOR_MAX_REFS], want;
-
-  // Not joined: two placeholders apart.
-  prev[0] = mkref("kl::AAAA", 1, 10, 0, 5);
-  refs[0] = mkref("kl::BBBB", 2, 3, 0, 7);
-  refs[1] = mkref("kl::CCCC", 2, 20, 0, 9);
-  assert(xor_refs_prepend(refs, 2, prev, 1, 100) == 3);
-  want = mkref("kl::AAAA", 1, 10, 0, 5);
-  assert(ref_eq(&refs[0], &want));
-  want = mkref("kl::BBBB", 2, 103, 0, 7);
-  assert(ref_eq(&refs[1], &want));
-  want = mkref("kl::CCCC", 2, 120, 0, 9);
-  assert(ref_eq(&refs[2], &want));
-
-  // Joined: Bun's 16384 + 259 bytes, a placeholder cut at 16384 and
-  // continued; the second write's next reference moves up.
-  prev[0] = mkref("kl::AAAA", 1, 40, 0, 8199);
-  prev[1] = mkref("kl::BBBB", 1, 8270, 0, 8114);
-  refs[0] = mkref("kl::BBBB", 1, 0, 8114, 78);
-  refs[1] = mkref("kl::CCCC", 3, 100, 0, 50);
-  assert(xor_refs_prepend(refs, 2, prev, 2, 16384) == 3);
-  want = mkref("kl::AAAA", 1, 40, 0, 8199);
-  assert(ref_eq(&refs[0], &want));
-  want = mkref("kl::BBBB", 1, 8270, 0, 8192);
-  assert(ref_eq(&refs[1], &want));
-  want = mkref("kl::CCCC", 3, 16484, 0, 50);
-  assert(ref_eq(&refs[2], &want));
-
-  // Not joined when anything differs: key, generation, a gap in the delta,
-  // a gap in the write, or the second's reference not at its first byte.
-  for (int c = 0; c < 5; c++) {
-    prev[0] = mkref("kl::AAAA", 1, 0, 0, 100);
-    refs[0] = mkref("kl::AAAA", 1, 0, 100, 50);
-    if (c == 0) memcpy(refs[0].key.prefix, "kl::ZZZZ", 8);
-    if (c == 1) refs[0].gen = 2;
-    if (c == 2) refs[0].delta_off = 101;
-    if (c == 3) prev[0].len = prev[0].first = 99;
-    if (c == 4) refs[0].write_off = 1;
-    assert(xor_refs_prepend(refs, 1, prev, 1, 100) == 2);
-    assert(refs[0].len == prev[0].len && refs[1].write_off == 100 + (c == 4));
-  }
-
-  // One placeholder over many writes stays one reference.
-  prev[0] = mkref("kl::AAAA", 1, 5, 0, 16379);
-  __u32 n = 1, len = 16384;
-  for (__u32 w = 1; w < 64; w++) {
-    __u32 piece = w < 63 ? 16384 : 1000;
-    refs[0] = mkref("kl::AAAA", 1, 0, prev[0].len, piece);
-    n = xor_refs_prepend(refs, 1, prev, n, len);
-    assert(n == 1);
-    len += piece;
-    prev[0] = refs[0];
-  }
-  want = mkref("kl::AAAA", 1, 5, 0, 16379 + 62 * 16384 + 1000);
-  assert(ref_eq(&prev[0], &want) && len == 5 + want.len);
-
-  // Too many: 3 + 2 unjoined is refused, refs unchanged; 4 + 1 joined fits.
-  for (int i = 0; i < 3; i++)
-    prev[i] = mkref("kl::AAAA", 1, 10 * i, 0, 5);
-  refs[0] = mkref("kl::BBBB", 1, 0, 0, 5);
-  refs[1] = mkref("kl::CCCC", 1, 9, 0, 5);
-  struct xor_ref keep[2] = {refs[0], refs[1]};
-  assert(xor_refs_prepend(refs, 2, prev, 3, 100) == 0);
-  assert(ref_eq(&refs[0], &keep[0]) && ref_eq(&refs[1], &keep[1]));
-  for (int i = 0; i < 4; i++)
-    prev[i] = mkref("kl::AAAA", 1, 10 * i, 0, 5);
-  prev[3].len = prev[3].first = 70; // ends the 100-byte write: cut
-  refs[0] = mkref("kl::AAAA", 1, 0, 70, 30);
-  assert(xor_refs_prepend(refs, 1, prev, 4, 100) == 4);
-  assert(refs[3].len == 100 && refs[3].write_off == 30);
-
-  // The second write without references: the first's, unchanged.
-  prev[0] = mkref("kl::AAAA", 1, 7, 0, 5);
-  assert(xor_refs_prepend(refs, 0, prev, 1, 100) == 1);
-  assert(ref_eq(&refs[0], &prev[0]));
 }
 
 // A memory-BIO connection's record count (membio_count_write): writes placed
@@ -1312,6 +1224,8 @@ static void test_membio_base_layouts(void) {
   }
 }
 
+// Every chain a library cuts a write into fits (ledger_rec_fits_write); a
+// post-handshake message does not, wherever it falls in the chain.
 static void test_rec_fits_write(void) {
   // Exhaustive over small writes, with a small minimum fragment.
   for (__u32 wl = 1; wl <= 40; wl++)
@@ -2302,6 +2216,72 @@ static void test_xor_ref_reaches_end(void) {
   assert(!xor_ref_reaches_end(&r, 148, 64));
 }
 
+// ledger_poison_from / ledger_poison_strip: a write not published poisons
+// the placeholder its last reference cuts; the next write's references that
+// continue it (all its runs, contiguous in the delta) are dropped, the
+// poison carried on while they reach the write's end, cleared by a write
+// that does not continue it, kept by one with no reference.
+static void test_ledger_poison(void) {
+  struct ledger_poison p;
+  struct xor_ref w[XOR_MAX_REFS];
+  // Not cut: no poison.
+  w[0] = mkref("kl::AAAA", 3, 10, 0, 80);
+  ledger_poison_from(&p, w, 1, 100, 0);
+  assert(p.gen == 0);
+  // Cut at the end: the rest from delta 80; a CRLF of slack is allowed.
+  ledger_poison_from(&p, w, 1, 90, 0);
+  assert(p.gen == 3 && p.delta_off == 80 && memcmp(p.key.prefix, "kl::AAAA", 8) == 0);
+  ledger_poison_from(&p, w, 1, 92, 2);
+  assert(p.gen == 3);
+  struct ledger_poison cut = p;
+
+  // The next write: two runs of the placeholder (its framing changed),
+  // then another placeholder. Both runs dropped, the other kept, poison
+  // cleared (it ended in this write).
+  struct xor_ref n[XOR_MAX_REFS];
+  n[0] = mkref("kl::AAAA", 3, 0, 80, 50);
+  n[1] = mkref("kl::AAAA", 3, 60, 130, 20);
+  n[2] = mkref("kl::BBBB", 1, 100, 0, 30);
+  __u32 cnt = 3;
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 200, 2) == 2);
+  assert(cnt == 1 && memcmp(n[0].key.prefix, "kl::BBBB", 8) == 0 && p.gen == 0);
+
+  // A run reaching the end carries the poison on.
+  n[0] = mkref("kl::AAAA", 3, 2, 80, 98);
+  cnt = 1;
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 100, 2) == 1 && cnt == 0);
+  assert(p.gen == 3 && p.delta_off == 178);
+
+  // A later placeholder of the same entry (delta 0) is not its rest.
+  n[0] = mkref("kl::AAAA", 3, 0, 0, 40);
+  cnt = 1;
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 100, 2) == 0 && cnt == 1 && p.gen == 0);
+  // Past the slack, another generation, another offset: not it either.
+  n[0] = mkref("kl::AAAA", 3, 3, 80, 40);
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 100, 2) == 0 && p.gen == 0);
+  n[0] = mkref("kl::AAAA", 4, 0, 80, 40);
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 100, 2) == 0 && p.gen == 0);
+  n[0] = mkref("kl::AAAA", 3, 0, 81, 40);
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 100, 2) == 0 && p.gen == 0);
+  // No reference: kept.
+  cnt = 0;
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 100, 2) == 0 && p.gen == 3 && p.delta_off == 80);
+  // All four runs dropped.
+  for (int i = 0; i < XOR_MAX_REFS; i++)
+    n[i] = mkref("kl::AAAA", 3, 10 * i, 80 + 10 * i, 10);
+  cnt = XOR_MAX_REFS;
+  p = cut;
+  assert(ledger_poison_strip(&p, n, &cnt, 40, 0) == XOR_MAX_REFS && cnt == 0);
+  assert(p.gen == 3 && p.delta_off == 120);
+}
+
 // A pool slot's checksum is keyed by its place: the same slot under another
 // connection, epoch or seq (an element recycled for another connection's
 // write and copied whole) does not pass, and the slot checksum is the
@@ -2372,7 +2352,6 @@ int main(void) {
   RUN_TEST(test_go_record_sizes);
   RUN_TEST(test_rec_fits_write);
   RUN_TEST(test_membio_rec_len);
-  RUN_TEST(test_xor_refs_prepend);
   RUN_TEST(test_xor_ref_pieces);
   RUN_TEST(test_membio_count);
   RUN_TEST(test_membio_counted_recs);
@@ -2389,6 +2368,7 @@ int main(void) {
   RUN_TEST(test_model_lost_track);
   RUN_TEST(test_slot_csum_torn);
   RUN_TEST(test_xor_ref_reaches_end);
+  RUN_TEST(test_ledger_poison);
   RUN_TEST(test_pending_csum_keyed);
   RUN_TEST(test_inbox_csum_torn);
   printf("%d/%d tests passed\n", tests_passed, tests_run);

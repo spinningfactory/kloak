@@ -48,9 +48,9 @@ const (
 // kernel, reserved at load (the maps are preallocated): its ledger_pending
 // entry (the 48-byte element header, the 48-byte key and the 208-byte
 // struct ledger_slot), and its xor_pending entry, sized by the same budget
-// (the 48-byte header, the 24-byte struct xor_pending_key and the 264-byte
+// (the 48-byte header, the 32-byte struct xor_pending_key and the 264-byte
 // struct xor_pending_val).
-const LedgerPendingEntryBytes = 304 + 336
+const LedgerPendingEntryBytes = 304 + 344
 
 // LedgerConfig sizes the tc ledger. The zero value is the defaults.
 type LedgerConfig struct {
