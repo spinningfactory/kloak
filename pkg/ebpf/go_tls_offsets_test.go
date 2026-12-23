@@ -191,7 +191,7 @@ func TestGoTLSOffsets_AgainstFixtureDWARF(t *testing.T) {
 			continue
 		}
 		t.Run(fmt.Sprintf("%s-%s", version, arch), func(t *testing.T) {
-			_, dwarfOffsets, err := detectGoTLSFromDWARF(p)
+			_, dwarfOffsets, _, err := detectGoTLSFromDWARF(p)
 			if err != nil {
 				t.Fatalf("detectGoTLSFromDWARF(%s): %v", base, err)
 			}
