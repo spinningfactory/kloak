@@ -170,6 +170,9 @@ type TLSUprobeManager struct {
 	podTC map[uint64]*podTC
 	// tcProgID is the kernel ID of the tc patch program (tcLinkKey).
 	tcProgID ebpf.ProgramID
+	// tcIcmpProgID is the kernel ID of the inbound ICMP scrub program
+	// (tc_icmp_scrub), attached at egress on the host-side veth.
+	tcIcmpProgID ebpf.ProgramID
 	// cgroupToNetns maps cgroup ID → netns inode, for the pod's release.
 	cgroupToNetns sync.Map // uint64 (cgroup ID) -> uint64 (netns inode)
 	// retryWG tracks the deferred-attach goroutines spawned by PollExecEvents.
@@ -495,6 +498,7 @@ func NewTLSUprobeManager(secretSource secrets.Source, cgroupRoot, egressInterfac
 		egressInterface:  egressInterface,
 		tcMode:           newTCModeResolver(TCAttachAuto),
 		tcProgID:         programID(objs.TcEgressPatch),
+		tcIcmpProgID:     programID(objs.TcIcmpScrub),
 		bindings:         make(map[string]podBinding),
 		bindingLogged:    make(map[bindingLogKey]time.Time),
 		dnsRewrite:       make(map[string]*dnsRewriteAttach),
@@ -1063,15 +1067,15 @@ func (m *TLSUprobeManager) attachTCEgress(pid int, cgroupID uint64) error {
 				}
 			}
 		}
-		// ensure attaches the program on (netns, ifindex, ingress) unless
-		// the netns has it there already.
-		ensure := func(netnsIno uint64, ifindex int, ingress bool, nsFd *os.File) (bool, error) {
-			key := tcLinkKey{netns: netnsIno, ifindex: ifindex, ingress: ingress, prog: m.tcProgID}
+		// ensure attaches prog (kernel ID progID) on (netns, ifindex,
+		// ingress) unless the netns has it there already.
+		ensure := func(netnsIno uint64, ifindex int, ingress bool, nsFd *os.File, prog *ebpf.Program, progID ebpf.ProgramID) (bool, error) {
+			key := tcLinkKey{netns: netnsIno, ifindex: ifindex, ingress: ingress, prog: progID}
 			if l, ok := have[key]; ok {
 				out[key] = l
 				return false, nil
 			}
-			l, err := m.attachTCProgram(m.objs.TcEgressPatch, ifindex, ingress, nsFd)
+			l, err := m.attachTCProgram(prog, ifindex, ingress, nsFd)
 			if err != nil {
 				return false, err
 			}
@@ -1082,7 +1086,7 @@ func (m *TLSUprobeManager) attachTCEgress(pid int, cgroupID uint64) error {
 
 		// Legacy fallback first, while still inside the container netns.
 		for _, iface := range legacy {
-			created, err := ensure(podNetns, iface.Index, false, containerNS)
+			created, err := ensure(podNetns, iface.Index, false, containerNS, m.objs.TcEgressPatch, m.tcProgID)
 			if err != nil {
 				closeOnFail()
 				resultCh <- tcResult{err: fmt.Errorf("attaching tc egress to %s (ifindex %d) in pid %d netns: %w", iface.Name, iface.Index, pid, err)}
@@ -1122,7 +1126,7 @@ func (m *TLSUprobeManager) attachTCEgress(pid int, cgroupID uint64) error {
 				}
 			}
 			for _, p := range peers {
-				created, err := ensure(rootNetns, p.hostIfidx, true, rootNS)
+				created, err := ensure(rootNetns, p.hostIfidx, true, rootNS, m.objs.TcEgressPatch, m.tcProgID)
 				if err != nil {
 					closeOnFail()
 					resultCh <- tcResult{err: fmt.Errorf("attaching tc ingress to host veth ifindex %d (pod %s): %w", p.hostIfidx, p.ifName, err)}
@@ -1130,6 +1134,19 @@ func (m *TLSUprobeManager) attachTCEgress(pid int, cgroupID uint64) error {
 				}
 				if created {
 					m.log.Debugw("Attached tc patch to host-side veth", "pid", pid, "podInterface", p.ifName, "hostIfindex", p.hostIfidx)
+				}
+				// The inbound (host -> pod) direction of the same host-side
+				// veth: drop ICMP errors that would carry patched ciphertext
+				// back into the pod (tc_icmp_scrub). egress on the host side
+				// is toward the pod.
+				createdICMP, err := ensure(rootNetns, p.hostIfidx, false, rootNS, m.objs.TcIcmpScrub, m.tcIcmpProgID)
+				if err != nil {
+					closeOnFail()
+					resultCh <- tcResult{err: fmt.Errorf("attaching tc icmp scrub to host veth ifindex %d (pod %s): %w", p.hostIfidx, p.ifName, err)}
+					return
+				}
+				if createdICMP {
+					m.log.Debugw("Attached tc icmp scrub to host-side veth", "pid", pid, "podInterface", p.ifName, "hostIfindex", p.hostIfidx)
 				}
 			}
 		}
