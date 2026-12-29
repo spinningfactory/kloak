@@ -648,8 +648,11 @@ jobs:
           sleep 1
           ls -la /tmp/bpf-trace.log
 
+      # The suite takes 19-23 minutes per leg; the polling leg's binding
+      # gate (test/e2e/bind_gate_test.go) adds an init container to some
+      # hundred demo pods, a few seconds each.
       - name: Run E2E tests (with eBPF)
-        run: go test -v -timeout 1500s -tags=e2e_ebpf -count=1 ./test/e2e/
+        run: go test -v -timeout 2100s -tags=e2e_ebpf -count=1 ./test/e2e/
         env:
           KUBECONFIG: /home/runner/.kube/k3s-e2e.yaml
           E2E_HELM_SET: controller.ebpf.tcAttachMode=${{ matrix.tc-attach-mode }},controller.nri.enabled=${{ matrix.nri }}
