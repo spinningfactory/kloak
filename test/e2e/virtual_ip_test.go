@@ -166,30 +166,12 @@ func TestVirtualIPPodScope(t *testing.T) {
 
 	// The init container exits once the host resolves to a fake IP, so the
 	// pod only starts if the rewrite was attached before it ran.
-	const waitForFakeIP = `import ipaddress, socket, sys, time
-host, net = sys.argv[1], ipaddress.ip_network(sys.argv[2])
-deadline = time.monotonic() + 90
-while True:
-    try:
-        ip = socket.gethostbyname(host)
-    except OSError as e:
-        ip = "error-%d" % e.errno
-    print("lookup", ip, flush=True)
-    try:
-        if ipaddress.ip_address(ip) in net:
-            sys.exit(0)
-    except ValueError:
-        pass
-    if time.monotonic() > deadline:
-        sys.exit(1)
-    time.sleep(0.2)
-`
 	bound := vipProbePod("vip-scope-bound", "secret-vip-scope")
 	bound.Spec.InitContainers = []corev1.Container{{
 		Name:            "wait-for-fake-ip",
-		Image:           bound.Spec.Containers[0].Image,
+		Image:           waitForFakeIPImage,
 		ImagePullPolicy: corev1.PullNever,
-		Command:         []string{"python", "-c", waitForFakeIP, host, vipRange.String()},
+		Command:         []string{"python", "-c", waitForFakeIPScript, vipRange.String(), host},
 	}}
 	createVIPProbePod(t, bound)
 	createVIPProbePod(t, vipProbePod("vip-scope-unbound"))
