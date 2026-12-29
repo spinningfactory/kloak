@@ -1843,6 +1843,17 @@ HELPER_INLINE int membio_ks_match(const __u8 ks[16], const __u8 ct[16],
 #define KLOAK_IPPROTO_TCP 6
 #endif
 
+// KLOAK_ICMP_SCAN is the size of the bounded prefix tc_icmp_scrub copies and
+// hands to icmp_quote_drop (it sizes icmp_scan_scratch in tls_uprobe.c). It is
+// a power of two so the helper can mask a packet-derived index into it: on a
+// quote with a maximal inner IPv4 header the inner-TCP data-offset byte sits
+// up to 140 bytes in, past this window, and older verifiers (5.x–6.6) do not
+// narrow that index from the hdr_len check alone. The mask only ever applies
+// to indices the hdr_len guard has already excluded, so it changes no result.
+#ifndef KLOAK_ICMP_SCAN
+#define KLOAK_ICMP_SCAN 128
+#endif
+
 // icmp_v4_is_error: ICMPv4 types that quote the invoking datagram
 // (dest-unreachable, source-quench, redirect, time-exceeded, parameter-
 // problem). Echo/other informational types do not.
@@ -1914,10 +1925,14 @@ HELPER_INLINE int icmp_quote_drop(const __u8 *hdr, __u32 hdr_len,
 
   // Need the inner TCP data-offset nibble (byte 12 of the TCP header) to
   // know where its payload starts. If the quote is too short to hold it,
-  // no payload byte is present, so there is nothing to leak.
-  if (hdr_len < inner_tcp_off + 13)
+  // no payload byte is present, so there is nothing to leak. The index is
+  // masked into the scan window (see KLOAK_ICMP_SCAN) so the verifier can
+  // prove it stays in the copied buffer; the hdr_len check just above means
+  // the mask is a no-op here.
+  __u32 doff_idx = inner_tcp_off + 12;
+  if (doff_idx + 1 > hdr_len)
     return 0;
-  __u32 doff = (hdr[inner_tcp_off + 12] >> 4) * 4;
+  __u32 doff = (hdr[doff_idx & (KLOAK_ICMP_SCAN - 1)] >> 4) * 4;
   if (doff < 20)
     return 0;
   __u32 inner_payload_off = inner_tcp_off + doff;

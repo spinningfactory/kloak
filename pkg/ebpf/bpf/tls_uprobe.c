@@ -6660,8 +6660,10 @@ int tc_dns_rewrite(struct __sk_buff *skb) {
 // offset byte. 128 covers the usual option-free headers with room to spare; a
 // quote with enough options that the inner payload offset falls past it is
 // passed through (icmp_quote_drop returns 0 when it cannot read that far),
-// which is safe — it never leaks on the drop side.
-#define ICMP_QUOTE_SCAN 128
+// which is safe — it never leaks on the drop side. Sized by KLOAK_ICMP_SCAN
+// (helpers.h), which must stay a power of two: icmp_quote_drop masks a
+// packet-derived index into this window.
+#define ICMP_QUOTE_SCAN KLOAK_ICMP_SCAN
 
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
