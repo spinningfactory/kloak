@@ -404,6 +404,7 @@ enum {
   DBG_OSSL_PAD_CALLBACK,     // same, a record padding callback: refused
   DBG_OSSL_PAD_HS,           // same, handshake record padding (SSL_CTX_set_block_padding_ex): refused
   DBG_OSSL_PAD_UNREAD,       // same, its padding settings could not be read: refused
+  DBG_ICMP_SCRUBBED,         // tc_icmp_scrub dropped an inbound ICMP error quoting a pod packet's TCP payload (patched ciphertext)
   DBG_MAX,
 };
 
@@ -6650,6 +6651,80 @@ int tc_dns_rewrite(struct __sk_buff *skb) {
   bpf_printk("kloak [vip] dns rewrite host=%s records=%u fake=%pI6", q->qname,
              n, fk.ip);
 #endif
+  return TC_PASS;
+}
+
+// ICMP_QUOTE_SCAN is the bounded prefix of an inbound frame that tc_icmp_scrub
+// copies to locate the inner TCP payload offset: outer IP header (<= 60) +
+// ICMP header (8) + the quoted inner IP header (<= 60) + the inner TCP data-
+// offset byte. 128 covers the usual option-free headers with room to spare; a
+// quote with enough options that the inner payload offset falls past it is
+// passed through (icmp_quote_drop returns 0 when it cannot read that far),
+// which is safe — it never leaks on the drop side.
+#define ICMP_QUOTE_SCAN 128
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, __u8[ICMP_QUOTE_SCAN]);
+} icmp_scan_scratch SEC(".maps");
+
+// tc_icmp_scrub runs at tc EGRESS on the host side of the pod's veth, i.e. on
+// traffic going host -> pod (inbound), the mirror of tc_egress_patch's host-
+// side ingress hook. It drops inbound ICMP / ICMPv6 error messages that quote
+// TCP application-data bytes of a packet the pod sent: on the wire those bytes
+// are the ciphertext kloak already patched to carry the real secret, so an
+// error echoing them back into the pod would hand the real secret to the app
+// that holds the TLS session keys (AES-GCM is a stream cipher, so even a
+// prefix of the quote decrypts). See icmp_quote_drop in helpers.h. Errors that
+// quote only headers are passed, so path-MTU discovery still works. The scope
+// is the pod's own veth, so only this pod's inbound ICMP is affected.
+SEC("tc")
+int tc_icmp_scrub(struct __sk_buff *skb) {
+  __u16 l3_proto = skb->protocol;
+  int v6;
+  if (l3_proto == __bpf_htons(0x0800))
+    v6 = 0;
+  else if (l3_proto == __bpf_htons(0x86DD))
+    v6 = 1;
+  else
+    return TC_PASS;
+
+  // Ethernet header if present (see tc_egress_patch / tc_dns_rewrite).
+  __u32 l3_off = 0;
+  __u16 h_proto = 0;
+  if (bpf_skb_load_bytes(skb, 12, &h_proto, sizeof(h_proto)) == 0 &&
+      h_proto == l3_proto)
+    l3_off = sizeof(struct ethhdr);
+
+  // The full L3 length available (icmp_quote_drop uses it to tell whether a
+  // payload byte exists past the inner headers), and the bounded prefix to
+  // copy. Kept as a __u64 with the bound checks apart, like tc_dns_rewrite's
+  // message copy, so the verifier accepts the variable-length load.
+  __u64 l3_len = skb->len > l3_off ? skb->len - l3_off : 0;
+  if (l3_len < 20)
+    return TC_PASS; // too short for even an IPv4 + inner header
+  __u64 n = l3_len;
+  barrier_var(n);
+  if (n > ICMP_QUOTE_SCAN)
+    n = ICMP_QUOTE_SCAN;
+
+  __u32 zero = 0;
+  __u8 *buf = bpf_map_lookup_elem(&icmp_scan_scratch, &zero);
+  if (!buf)
+    return TC_PASS;
+  if (bpf_skb_load_bytes(skb, l3_off, buf, n))
+    return TC_PASS;
+
+  if (icmp_quote_drop(buf, n, l3_len, v6)) {
+    dbg_inc(DBG_ICMP_SCRUBBED);
+#ifdef KLOAK_DEBUG
+    bpf_printk("kloak [icmp] dropped inbound error quoting tcp payload v6=%d",
+               v6);
+#endif
+    return TC_ACT_SHOT;
+  }
   return TC_PASS;
 }
 

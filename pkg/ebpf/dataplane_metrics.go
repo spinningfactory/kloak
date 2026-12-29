@@ -266,6 +266,10 @@ var debugEvents = []dataplaneEvent{
 	{"ossl_pad_callback", eventUnrewritten},
 	{"ossl_pad_hs", eventUnrewritten},
 	{"ossl_pad_unread", eventUnrewritten},
+	// tc_icmp_scrub dropped an inbound ICMP / ICMPv6 error message whose
+	// quote carried the patched ciphertext of a pod packet's TCP payload
+	// back toward the pod (where it could be decrypted to the real secret).
+	{"icmp_scrubbed", eventDropped},
 }
 
 // ledgerEvents are ledger_counters' indexes, in the order of the LDG_* enum

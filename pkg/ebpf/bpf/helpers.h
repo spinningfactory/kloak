@@ -1810,4 +1810,122 @@ HELPER_INLINE int membio_ks_match(const __u8 ks[16], const __u8 ct[16],
   return 1;
 }
 
+// =============================================================================
+// Inbound ICMP scrub (tc_icmp_scrub): decide whether an inbound ICMP / ICMPv6
+// message is an error that quotes TCP application-data bytes of the packet
+// that triggered it.
+//
+// ICMP error messages (RFC 792 / RFC 4443) echo back a leading slice of the
+// datagram that provoked them. When that datagram was one of the pod's own
+// outbound TLS records, the quoted bytes are the ciphertext as it left the
+// host-side veth — i.e. the version kloak already patched to carry the real
+// secret. Because AES-GCM is a stream cipher, even a prefix of that ciphertext
+// decrypts to the matching prefix of the real secret under the session keys
+// the app holds. An ICMP error carrying those bytes back into the pod would
+// therefore leak the real secret, defeating the host-side patching that keeps
+// patched ciphertext out of in-pod capture.
+//
+// icmp_quote_drop returns 1 when hdr (the L3 frame, i.e. buf[0] is the outer
+// IP header) is such an error AND its quote reaches past the inner TCP header
+// into application data. hdr_len is how many bytes were copied into hdr (a
+// bounded prefix); l3_len is the full L3 length available in the packet, used
+// only to tell whether a payload byte exists beyond the inner headers. Errors
+// that quote only headers return 0 and pass, so path-MTU discovery (which
+// needs the inner IP+TCP headers and the MTU in the ICMP header, never the
+// payload) keeps working. A quote whose inner protocol is not TCP, or that is
+// too short to locate the inner TCP payload offset, also passes.
+//
+// outer_v6 selects the outer family: 0 for IPv4 (expects IPPROTO_ICMP = 1),
+// 1 for IPv6 (expects IPPROTO_ICMPV6 = 58). Inner IPv6 extension headers are
+// not chased (a Linux TCP socket emits none), so an inner packet whose first
+// next-header is not TCP passes, matching tc_egress_patch's assumption.
+#ifndef KLOAK_IPPROTO_TCP
+#define KLOAK_IPPROTO_TCP 6
+#endif
+
+// icmp_v4_is_error: ICMPv4 types that quote the invoking datagram
+// (dest-unreachable, source-quench, redirect, time-exceeded, parameter-
+// problem). Echo/other informational types do not.
+HELPER_INLINE int icmp_v4_is_error(__u8 type) {
+  return type == 3 || type == 4 || type == 5 || type == 11 || type == 12;
+}
+
+// icmp_v6_is_error: ICMPv6 error messages have a type below 128
+// (dest-unreachable, packet-too-big, time-exceeded, parameter-problem);
+// 128 and up are informational (echo, ND, MLD, ...).
+HELPER_INLINE int icmp_v6_is_error(__u8 type) {
+  return type >= 1 && type < 128;
+}
+
+HELPER_INLINE int icmp_quote_drop(const __u8 *hdr, __u32 hdr_len,
+                                  __u32 l3_len, int outer_v6) {
+  // Offset, within the L3 frame, where the ICMP message's quoted datagram
+  // begins: outer IP header + the 8-byte ICMP/ICMPv6 header.
+  __u32 inner_off;
+  if (outer_v6) {
+    // Outer IPv6: fixed 40-byte header, next-header must be ICMPv6 (58).
+    if (hdr_len < 40 + 8)
+      return 0;
+    if ((hdr[0] >> 4) != 6 || hdr[6] != 58)
+      return 0;
+    if (!icmp_v6_is_error(hdr[40]))
+      return 0;
+    inner_off = 40 + 8;
+  } else {
+    // Outer IPv4: IHL words, protocol must be ICMP (1).
+    if (hdr_len < 20)
+      return 0;
+    if ((hdr[0] >> 4) != 4)
+      return 0;
+    __u32 ihl = (hdr[0] & 0x0f) * 4;
+    if (ihl < 20)
+      return 0;
+    if (hdr[9] != 1)
+      return 0;
+    if (hdr_len < ihl + 8)
+      return 0;
+    if (!icmp_v4_is_error(hdr[ihl]))
+      return 0;
+    inner_off = ihl + 8;
+  }
+
+  // Parse the quoted (inner) IP header to find the inner TCP header.
+  __u32 inner_tcp_off;
+  if (outer_v6) {
+    if (hdr_len < inner_off + 40)
+      return 0;
+    const __u8 *in = hdr + inner_off;
+    if ((in[0] >> 4) != 6 || in[6] != KLOAK_IPPROTO_TCP)
+      return 0; // inner is not TCP (or has extension headers): leave it
+    inner_tcp_off = inner_off + 40;
+  } else {
+    if (hdr_len < inner_off + 20)
+      return 0;
+    const __u8 *in = hdr + inner_off;
+    if ((in[0] >> 4) != 4)
+      return 0;
+    __u32 in_ihl = (in[0] & 0x0f) * 4;
+    if (in_ihl < 20)
+      return 0;
+    if (in[9] != KLOAK_IPPROTO_TCP)
+      return 0;
+    inner_tcp_off = inner_off + in_ihl;
+  }
+
+  // Need the inner TCP data-offset nibble (byte 12 of the TCP header) to
+  // know where its payload starts. If the quote is too short to hold it,
+  // no payload byte is present, so there is nothing to leak.
+  if (hdr_len < inner_tcp_off + 13)
+    return 0;
+  __u32 doff = (hdr[inner_tcp_off + 12] >> 4) * 4;
+  if (doff < 20)
+    return 0;
+  __u32 inner_payload_off = inner_tcp_off + doff;
+
+  // Drop only when the ICMP quote actually carries an inner-TCP payload byte
+  // (patched ciphertext). l3_len is the whole L3 frame on the wire, which may
+  // extend past the bounded prefix copied into hdr.
+  return inner_payload_off < l3_len;
+}
+
 #endif // KLOAK_HELPERS_H

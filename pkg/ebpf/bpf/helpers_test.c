@@ -2562,6 +2562,119 @@ static void test_frame_gap_random(void) {
   assert(ok * 4096u < trials); // under 2^-12
 }
 
+// ============================================================================
+// icmp_quote_drop (inbound ICMP scrub)
+// ============================================================================
+
+// Builds an ICMPv4 error frame: outer IPv4 (proto ICMP) + 8-byte ICMP header
+// (type `type`) + a quoted inner IPv4 datagram (proto TCP) whose TCP header is
+// 20 bytes and which carries `inner_payload` bytes of application data.
+// Returns the total L3 length; *hdr_len_out is how much to pretend was copied
+// into the bounded prefix (defaults to the whole frame when 0).
+static __u32 build_icmp4(__u8 *buf, __u8 type, __u32 inner_payload) {
+  memset(buf, 0, 256);
+  buf[0] = 0x45; // IPv4, IHL=5
+  buf[9] = 1;    // proto ICMP
+  buf[20] = type;
+  // inner IPv4 at offset 28 (20 + 8)
+  __u8 *in = buf + 28;
+  in[0] = 0x45; // IPv4, IHL=5
+  in[9] = KLOAK_IPPROTO_TCP;
+  // inner TCP at offset 28 + 20 = 48; data offset nibble = 5 (20 bytes)
+  buf[48 + 12] = 0x50;
+  return 28 + 20 + 20 + inner_payload;
+}
+
+// Builds an ICMPv6 error frame: outer IPv6 (nexthdr ICMPv6) + 8-byte header +
+// quoted inner IPv6 (nexthdr TCP) + 20-byte TCP + inner_payload bytes.
+static __u32 build_icmp6(__u8 *buf, __u8 type, __u32 inner_payload) {
+  memset(buf, 0, 256);
+  buf[0] = 0x60; // IPv6
+  buf[6] = 58;   // nexthdr ICMPv6
+  buf[40] = type;
+  __u8 *in = buf + 48; // 40 + 8
+  in[0] = 0x60;
+  in[6] = KLOAK_IPPROTO_TCP;
+  in[40 + 12] = 0x50; // inner TCP data offset = 5
+  return 48 + 40 + 20 + inner_payload;
+}
+
+static void test_icmp_v4_quotes_payload_drops(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp4(buf, 3, 16); // dest-unreachable, 16 payload bytes
+  assert(icmp_quote_drop(buf, len, len, 0) == 1);
+}
+
+static void test_icmp_v4_header_only_passes(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp4(buf, 3, 0); // quote ends at inner TCP header
+  assert(icmp_quote_drop(buf, len, len, 0) == 0);
+}
+
+static void test_icmp_v4_truncated_quote_passes(void) {
+  __u8 buf[256];
+  // Payload is on the wire, but the copied prefix stops inside the inner TCP
+  // header: the payload offset can't be located, so nothing is dropped.
+  // inner TCP header is at offset 48; its data-offset byte is at 48+12=60.
+  // A prefix that stops at 60 can't read it, so the payload can't be located.
+  __u32 len = build_icmp4(buf, 11, 64);
+  assert(icmp_quote_drop(buf, 60, len, 0) == 0);
+}
+
+static void test_icmp_v4_not_error_type_passes(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp4(buf, 8, 64); // echo request quotes nothing
+  assert(icmp_quote_drop(buf, len, len, 0) == 0);
+}
+
+static void test_icmp_v4_inner_not_tcp_passes(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp4(buf, 3, 64);
+  buf[28 + 9] = 17; // inner proto UDP
+  assert(icmp_quote_drop(buf, len, len, 0) == 0);
+}
+
+static void test_icmp_v4_not_icmp_passes(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp4(buf, 3, 64);
+  buf[9] = KLOAK_IPPROTO_TCP; // outer is plain TCP, not an ICMP error
+  assert(icmp_quote_drop(buf, len, len, 0) == 0);
+}
+
+static void test_icmp_v4_inner_tcp_options_drops(void) {
+  __u8 buf[256];
+  // Inner TCP header with options (data offset 8 = 32 bytes), then payload.
+  __u32 len = build_icmp4(buf, 3, 8);
+  buf[48 + 12] = 0x80;      // doff nibble = 8 -> 32-byte TCP header
+  len = 28 + 20 + 32 + 8;   // 8 payload bytes past the longer header
+  assert(icmp_quote_drop(buf, len, len, 0) == 1);
+}
+
+static void test_icmp_v6_quotes_payload_drops(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp6(buf, 2, 16); // packet-too-big, 16 payload bytes
+  assert(icmp_quote_drop(buf, len, len, 1) == 1);
+}
+
+static void test_icmp_v6_header_only_passes(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp6(buf, 1, 0);
+  assert(icmp_quote_drop(buf, len, len, 1) == 0);
+}
+
+static void test_icmp_v6_informational_passes(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp6(buf, 128, 64); // echo request: informational
+  assert(icmp_quote_drop(buf, len, len, 1) == 0);
+}
+
+static void test_icmp_v6_inner_not_tcp_passes(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp6(buf, 3, 64);
+  buf[48 + 6] = 17; // inner nexthdr UDP (extension headers not chased)
+  assert(icmp_quote_drop(buf, len, len, 1) == 0);
+}
+
 int main(void) {
   printf("parse_http_host:\n");
   RUN_TEST(test_parse_host_basic);
@@ -2693,6 +2806,19 @@ int main(void) {
   RUN_TEST(test_vip_upstream_record);
   RUN_TEST(test_vip_upstream_pick);
   RUN_TEST(test_vip_socket_check);
+
+  printf("icmp_quote_drop (inbound ICMP scrub):\n");
+  RUN_TEST(test_icmp_v4_quotes_payload_drops);
+  RUN_TEST(test_icmp_v4_header_only_passes);
+  RUN_TEST(test_icmp_v4_truncated_quote_passes);
+  RUN_TEST(test_icmp_v4_not_error_type_passes);
+  RUN_TEST(test_icmp_v4_inner_not_tcp_passes);
+  RUN_TEST(test_icmp_v4_not_icmp_passes);
+  RUN_TEST(test_icmp_v4_inner_tcp_options_drops);
+  RUN_TEST(test_icmp_v6_quotes_payload_drops);
+  RUN_TEST(test_icmp_v6_header_only_passes);
+  RUN_TEST(test_icmp_v6_informational_passes);
+  RUN_TEST(test_icmp_v6_inner_not_tcp_passes);
 
   printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
   return 0;
