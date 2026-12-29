@@ -57,6 +57,9 @@ func applyManifestTransformed(t *testing.T, path string, transform func(string) 
 	if transform != nil {
 		manifest = transform(manifest)
 	}
+	if manifest, err = gateOnPodBinding(t, manifest); err != nil {
+		return fmt.Errorf("manifest %s: %w", path, err)
+	}
 
 	if imageRegistry != "" {
 		manifest = strings.ReplaceAll(manifest, "image: kloak-", "image: "+imageRegistry+"/kloak-")
