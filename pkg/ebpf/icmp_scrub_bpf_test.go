@@ -28,6 +28,25 @@ func icmp4Frame(icmpType byte, innerDoff, payload int) []byte {
 	return f
 }
 
+// icmp4OptsFrame is icmp4Frame with outerIHL- and innerIHL-byte IPv4
+// headers (options), a 20-byte inner TCP header and payload bytes after it.
+// A non-zero fragOff makes the quoted packet a non-first fragment.
+func icmp4OptsFrame(icmpType byte, outerIHL, innerIHL, payload int, fragOff uint16) []byte {
+	f := make([]byte, 14+outerIHL+8+innerIHL+20+payload)
+	binary.BigEndian.PutUint16(f[12:], 0x0800)
+	ip := f[14 : 14+outerIHL]
+	ip[0] = 0x40 | byte(outerIHL/4)
+	ip[9] = 1 // ICMP
+	binary.BigEndian.PutUint16(ip[2:], uint16(len(f)-14))
+	f[14+outerIHL] = icmpType
+	in := f[14+outerIHL+8:]
+	in[0] = 0x40 | byte(innerIHL/4)
+	in[9] = 6 // TCP
+	binary.BigEndian.PutUint16(in[6:], fragOff&0x1fff)
+	in[innerIHL+12] = 0x50 // inner TCP data offset 5
+	return f
+}
+
 // icmp6Frame is icmp4Frame for IPv6 (outer and inner), innerDoff-byte inner
 // TCP header. icmpType is the ICMPv6 message type.
 func icmp6Frame(icmpType byte, innerDoff, payload int) []byte {
@@ -84,6 +103,34 @@ func TestICMPScrubDropsPayloadQuotes(t *testing.T) {
 			}
 		})
 	}
+
+	// The pod picks its own IP options, and Linux echoes them into the
+	// error's outer header: 60-byte headers on both sides put the inner TCP
+	// header at byte 128 of the frame's L3, which must still be read.
+	t.Run("v4 max IP options quoting payload", func(t *testing.T) {
+		f := icmp4OptsFrame(11, 60, 60, 8, 0)
+		if got := runICMPScrub(t, prog, f); got != tcShot {
+			t.Fatalf("verdict %d, want drop", int32(got))
+		}
+	})
+	t.Run("v4 max IP options, header-only quote", func(t *testing.T) {
+		f := icmp4OptsFrame(11, 60, 60, 0, 0)
+		if got := runICMPScrub(t, prog, f); got != tcPass {
+			t.Fatalf("verdict %d, want pass", int32(got))
+		}
+	})
+	// A non-first fragment's bytes after its IP header are payload.
+	t.Run("v4 non-first fragment quoting payload", func(t *testing.T) {
+		f := icmp4OptsFrame(3, 20, 20, 8, 185)
+		if got := runICMPScrub(t, prog, f); got != tcShot {
+			t.Fatalf("verdict %d, want drop", int32(got))
+		}
+	})
+	t.Run("v4 unknown error type quoting payload", func(t *testing.T) {
+		if got := runICMPScrub(t, prog, icmp4Frame(40, 20, 16)); got != tcShot {
+			t.Fatalf("verdict %d, want drop", int32(got))
+		}
+	})
 
 	// Inner protocol other than TCP is left alone.
 	t.Run("v4 inner UDP passes", func(t *testing.T) {

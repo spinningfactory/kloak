@@ -2599,6 +2599,74 @@ static __u32 build_icmp6(__u8 *buf, __u8 type, __u32 inner_payload) {
   return 48 + 40 + 20 + inner_payload;
 }
 
+// build_icmp4_opts is build_icmp4 with the outer and inner IPv4 header
+// lengths (options) and the inner TCP data offset chosen. buf holds 256.
+static __u32 build_icmp4_opts(__u8 *buf, __u8 type, __u32 outer_ihl,
+                              __u32 inner_ihl, __u32 doff, __u32 payload) {
+  memset(buf, 0, 256);
+  buf[0] = 0x40 | (outer_ihl / 4);
+  buf[9] = 1; // ICMP
+  buf[outer_ihl] = type;
+  __u8 *in = buf + outer_ihl + 8;
+  in[0] = 0x40 | (inner_ihl / 4);
+  in[9] = KLOAK_IPPROTO_TCP;
+  buf[outer_ihl + 8 + inner_ihl + 12] = (__u8)((doff / 4) << 4);
+  return outer_ihl + 8 + inner_ihl + (doff < 20 ? 20 : doff) + payload;
+}
+
+// The sender chooses its own IP options (IP_OPTIONS) and Linux echoes them
+// into the error's outer header: with both at 60 bytes the inner TCP header
+// is at 128, and its payload must still be found (not passed for being out
+// of view).
+static void test_icmp_v4_max_options_drops(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp4_opts(buf, 11, 60, 60, 20, 8);
+  assert(icmp_quote_drop(buf, len < KLOAK_ICMP_SCAN ? len : KLOAK_ICMP_SCAN, len, 0) == 1);
+}
+
+static void test_icmp_v4_max_options_header_only_passes(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp4_opts(buf, 11, 60, 60, 60, 0);
+  assert(icmp_quote_drop(buf, len < KLOAK_ICMP_SCAN ? len : KLOAK_ICMP_SCAN, len, 0) == 0);
+}
+
+// A data offset below 20 is malformed: taken as 20, so a quote past the
+// minimal header still counts as quoting payload.
+static void test_icmp_v4_malformed_doff_drops(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp4_opts(buf, 3, 20, 20, 0, 16);
+  assert(icmp_quote_drop(buf, len, len, 0) == 1);
+}
+
+// A non-first fragment has no TCP header: what follows its IP header is
+// payload, whatever the byte where a data offset would be says.
+static void test_icmp_v4_fragment_drops(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp4_opts(buf, 3, 20, 20, 0, 8);
+  buf[28 + 6] = 0x00;
+  buf[28 + 7] = 0xb9; // fragment offset 185 (x8 bytes)
+  assert(icmp_quote_drop(buf, len, len, 0) == 1);
+}
+
+static void test_icmp_v4_fragment_header_only_passes(void) {
+  __u8 buf[256];
+  build_icmp4_opts(buf, 3, 20, 20, 20, 0);
+  buf[28 + 6] = 0x00;
+  buf[28 + 7] = 0xb9;
+  __u32 len = 28 + 20; // the quote ends with the inner IP header
+  assert(icmp_quote_drop(buf, len, len, 0) == 0);
+}
+
+// Fail closed on ICMPv4 types: any type not known to be informational is
+// treated as one that may quote the datagram.
+static void test_icmp_v4_unknown_type_drops(void) {
+  __u8 buf[256];
+  __u32 len = build_icmp4(buf, 40, 16); // Photuris quotes the datagram
+  assert(icmp_quote_drop(buf, len, len, 0) == 1);
+  len = build_icmp4(buf, 0, 16); // echo reply: informational
+  assert(icmp_quote_drop(buf, len, len, 0) == 0);
+}
+
 static void test_icmp_v4_quotes_payload_drops(void) {
   __u8 buf[256];
   __u32 len = build_icmp4(buf, 3, 16); // dest-unreachable, 16 payload bytes
@@ -2613,12 +2681,11 @@ static void test_icmp_v4_header_only_passes(void) {
 
 static void test_icmp_v4_truncated_quote_passes(void) {
   __u8 buf[256];
-  // Payload is on the wire, but the copied prefix stops inside the inner TCP
-  // header: the payload offset can't be located, so nothing is dropped.
-  // inner TCP header is at offset 48; its data-offset byte is at 48+12=60.
-  // A prefix that stops at 60 can't read it, so the payload can't be located.
-  __u32 len = build_icmp4(buf, 11, 64);
-  assert(icmp_quote_drop(buf, 60, len, 0) == 0);
+  // The frame (the error's quote) ends inside the inner TCP header, before
+  // its data-offset byte at 48+12=60: no payload is quoted. (tc_icmp_scrub
+  // copies min(frame, window), so hdr_len is the frame length here.)
+  build_icmp4(buf, 11, 64);
+  assert(icmp_quote_drop(buf, 60, 60, 0) == 0);
 }
 
 static void test_icmp_v4_not_error_type_passes(void) {
@@ -2815,6 +2882,12 @@ int main(void) {
   RUN_TEST(test_icmp_v4_inner_not_tcp_passes);
   RUN_TEST(test_icmp_v4_not_icmp_passes);
   RUN_TEST(test_icmp_v4_inner_tcp_options_drops);
+  RUN_TEST(test_icmp_v4_max_options_drops);
+  RUN_TEST(test_icmp_v4_max_options_header_only_passes);
+  RUN_TEST(test_icmp_v4_malformed_doff_drops);
+  RUN_TEST(test_icmp_v4_fragment_drops);
+  RUN_TEST(test_icmp_v4_fragment_header_only_passes);
+  RUN_TEST(test_icmp_v4_unknown_type_drops);
   RUN_TEST(test_icmp_v6_quotes_payload_drops);
   RUN_TEST(test_icmp_v6_header_only_passes);
   RUN_TEST(test_icmp_v6_informational_passes);

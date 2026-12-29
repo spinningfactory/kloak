@@ -1844,28 +1844,40 @@ HELPER_INLINE int membio_ks_match(const __u8 ks[16], const __u8 ct[16],
 #endif
 
 // KLOAK_ICMP_SCAN is the size of the bounded prefix tc_icmp_scrub copies and
-// hands to icmp_quote_drop (it sizes icmp_scan_scratch in tls_uprobe.c). It is
-// a power of two so the helper can mask a packet-derived index into it: on a
-// quote with a maximal inner IPv4 header the inner-TCP data-offset byte sits
-// up to 140 bytes in, past this window, and older verifiers (5.x–6.6) do not
-// narrow that index from the hdr_len check alone. The mask only ever applies
-// to indices the hdr_len guard has already excluded, so it changes no result.
+// hands to icmp_quote_drop (it sizes icmp_scan_scratch in tls_uprobe.c). It
+// covers the deepest byte icmp_quote_drop reads: with a 60-byte outer IPv4
+// header, the 8-byte ICMP header and a 60-byte inner one, the inner TCP
+// data-offset byte is at 140. Both headers' options are the pod's to choose
+// (the outer one echoes them), so a smaller window would let a sender push
+// that byte out of view.
 #ifndef KLOAK_ICMP_SCAN
-#define KLOAK_ICMP_SCAN 128
+#define KLOAK_ICMP_SCAN 192
 #endif
 
-// icmp_v4_is_error: ICMPv4 types that quote the invoking datagram
-// (dest-unreachable, source-quench, redirect, time-exceeded, parameter-
-// problem). Echo/other informational types do not.
-HELPER_INLINE int icmp_v4_is_error(__u8 type) {
-  return type == 3 || type == 4 || type == 5 || type == 11 || type == 12;
+// icmp_v4_may_quote: ICMPv4 messages that may quote the invoking datagram.
+// Fail closed: every type except the informational ones known not to quote
+// it (echo / echo reply, router advertisement / solicitation, timestamp,
+// information, address mask, extended echo) is treated as one that might,
+// so an obscure or future error type (e.g. Photuris, 40) is not a way out.
+HELPER_INLINE int icmp_v4_may_quote(__u8 type) {
+  switch (type) {
+  case 0: case 8:          // echo reply / echo request
+  case 9: case 10:         // router advertisement / solicitation
+  case 13: case 14:        // timestamp / timestamp reply
+  case 15: case 16:        // information request / reply
+  case 17: case 18:        // address mask request / reply
+  case 42: case 43:        // extended echo request / reply (RFC 8335)
+    return 0;
+  default:
+    return 1;
+  }
 }
 
 // icmp_v6_is_error: ICMPv6 error messages have a type below 128
-// (dest-unreachable, packet-too-big, time-exceeded, parameter-problem);
-// 128 and up are informational (echo, ND, MLD, ...).
+// (dest-unreachable, packet-too-big, time-exceeded, parameter-problem, and
+// any future error type, RFC 4443 2.1); 128 and up are informational.
 HELPER_INLINE int icmp_v6_is_error(__u8 type) {
-  return type >= 1 && type < 128;
+  return type < 128;
 }
 
 HELPER_INLINE int icmp_quote_drop(const __u8 *hdr, __u32 hdr_len,
@@ -1883,7 +1895,9 @@ HELPER_INLINE int icmp_quote_drop(const __u8 *hdr, __u32 hdr_len,
       return 0;
     inner_off = 40 + 8;
   } else {
-    // Outer IPv4: IHL words, protocol must be ICMP (1).
+    // Outer IPv4: IHL words, protocol must be ICMP (1). The outer header may
+    // carry options: Linux echoes the offending packet's IP options into
+    // the error (ip_options_echo), and those are the sender's to choose.
     if (hdr_len < 20)
       return 0;
     if ((hdr[0] >> 4) != 4)
@@ -1895,19 +1909,23 @@ HELPER_INLINE int icmp_quote_drop(const __u8 *hdr, __u32 hdr_len,
       return 0;
     if (hdr_len < ihl + 8)
       return 0;
-    if (!icmp_v4_is_error(hdr[ihl]))
+    if (!icmp_v4_may_quote(hdr[ihl]))
       return 0;
     inner_off = ihl + 8;
   }
 
-  // Parse the quoted (inner) IP header to find the inner TCP header.
+  // Parse the quoted (inner) IP header to find the inner TCP header. Only a
+  // packet whose IPv4 protocol, or IPv6 fixed-header next header, is TCP can
+  // hold patched ciphertext: tc_egress_patch patches nothing else (an IPv6
+  // packet with extension headers, or any non-TCP packet, goes out as the
+  // pod wrote it), so any other inner packet passes.
   __u32 inner_tcp_off;
   if (outer_v6) {
     if (hdr_len < inner_off + 40)
       return 0;
     const __u8 *in = hdr + inner_off;
     if ((in[0] >> 4) != 6 || in[6] != KLOAK_IPPROTO_TCP)
-      return 0; // inner is not TCP (or has extension headers): leave it
+      return 0;
     inner_tcp_off = inner_off + 40;
   } else {
     if (hdr_len < inner_off + 20)
@@ -1921,25 +1939,35 @@ HELPER_INLINE int icmp_quote_drop(const __u8 *hdr, __u32 hdr_len,
     if (in[9] != KLOAK_IPPROTO_TCP)
       return 0;
     inner_tcp_off = inner_off + in_ihl;
+    // A non-first fragment (fragment offset != 0) carries no TCP header:
+    // the bytes right after its IP header are segment payload, i.e. the
+    // patched ciphertext itself.
+    if ((((__u32)(in[6] & 0x1f) << 8) | in[7]) != 0)
+      return inner_tcp_off < l3_len;
   }
 
+  // KLOAK_ICMP_SCAN covers the largest inner TCP offset the parse above can
+  // produce (128: two 60-byte IPv4 headers and the ICMP header), so this
+  // never holds; it bounds the read below with a constant for the verifier
+  // and, should it ever hold, assumes a minimal TCP header (fail closed).
+  if (inner_tcp_off > KLOAK_ICMP_SCAN - 16)
+    return inner_tcp_off + 20 < l3_len;
   // Need the inner TCP data-offset nibble (byte 12 of the TCP header) to
-  // know where its payload starts. If the quote is too short to hold it,
-  // no payload byte is present, so there is nothing to leak. The index is
-  // masked into the scan window (see KLOAK_ICMP_SCAN) so the verifier can
-  // prove it stays in the copied buffer; the hdr_len check just above means
-  // the mask is a no-op here.
-  __u32 doff_idx = inner_tcp_off + 12;
-  if (doff_idx + 1 > hdr_len)
+  // know where its payload starts. hdr_len is l3_len, capped at the window,
+  // which holds that byte for any frame longer than the window: a shorter
+  // hdr_len here means the frame ends before it, so no payload is quoted.
+  if (inner_tcp_off + 13 > hdr_len)
     return 0;
-  __u32 doff = (hdr[doff_idx & (KLOAK_ICMP_SCAN - 1)] >> 4) * 4;
+  __u32 doff = (hdr[inner_tcp_off + 12] >> 4) * 4;
+  // A data offset below the 20-byte minimum is malformed (a TCP stack never
+  // sends one): take the minimum, so anything past it counts as payload.
   if (doff < 20)
-    return 0;
+    doff = 20;
   __u32 inner_payload_off = inner_tcp_off + doff;
 
-  // Drop only when the ICMP quote actually carries an inner-TCP payload byte
-  // (patched ciphertext). l3_len is the whole L3 frame on the wire, which may
-  // extend past the bounded prefix copied into hdr.
+  // Drop when the ICMP quote carries an inner-TCP payload byte (patched
+  // ciphertext). l3_len is the whole L3 frame on the wire, which may extend
+  // past the bounded prefix copied into hdr.
   return inner_payload_off < l3_len;
 }
 

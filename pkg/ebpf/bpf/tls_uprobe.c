@@ -6655,14 +6655,9 @@ int tc_dns_rewrite(struct __sk_buff *skb) {
 }
 
 // ICMP_QUOTE_SCAN is the bounded prefix of an inbound frame that tc_icmp_scrub
-// copies to locate the inner TCP payload offset: outer IP header (<= 60) +
-// ICMP header (8) + the quoted inner IP header (<= 60) + the inner TCP data-
-// offset byte. 128 covers the usual option-free headers with room to spare; a
-// quote with enough options that the inner payload offset falls past it is
-// passed through (icmp_quote_drop returns 0 when it cannot read that far),
-// which is safe — it never leaks on the drop side. Sized by KLOAK_ICMP_SCAN
-// (helpers.h), which must stay a power of two: icmp_quote_drop masks a
-// packet-derived index into this window.
+// copies for icmp_quote_drop: the outer IP and ICMP headers, the quoted inner
+// IP header and the inner TCP data-offset byte, options included
+// (KLOAK_ICMP_SCAN in helpers.h).
 #define ICMP_QUOTE_SCAN KLOAK_ICMP_SCAN
 
 struct {
