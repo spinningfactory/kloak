@@ -40,7 +40,7 @@ Kloak transparently intercepts outbound TLS traffic in Kubernetes using eBPF upr
 
 - Kubernetes cluster (1.28+) with Linux kernel 5.17+ (6.6+ attaches the tc patch program via TCX; older kernels fall back to a clsact qdisc + cls_bpf filter, see `controller.ebpf.tcAttachMode`)
 - The virtual IP ranges kloak hands out (default `198.18.0.0/15` and `2001:2::/48`, reserved for benchmarking and never routed) must not be used by the cluster or its nodes. The controller checks this at startup and refuses to start otherwise (`controller.ebpf.virtualIPRange`).
-- containerd 2.0+ or CRI-O 1.30+ is recommended: through their NRI hook, kloak sets up a pod's DNS rewrite before its containers start, and attaches each container's TLS uprobes before it starts, so even its first request gets the secret. On other runtimes the rewrite is set up as soon as the pod's sandbox runs and a container is attached once the pod's status reports it running, which leaves a short window at pod start (see `controller.nri` in the chart values).
+- containerd 2.0+ or CRI-O 1.30+ is recommended: through their NRI hook, kloak sets up a pod's DNS rewrite before its containers start, and attaches each container's TLS uprobes before it starts, so even its first request gets the secret. On other runtimes the rewrite is set up as soon as the pod's sandbox runs and a container is attached once the pod's status reports it running, which leaves a short window at pod start (see `controller.nri` in the chart values). A client that resolves a secret's host in that window gets its real address, and gets no host-restricted secret until it resolves the name again and opens a new connection. Clients that cache DNS answers and keep their connections open (Bun's `fetch`, connection pools) can stay on that connection for minutes, sending placeholders: run them on a runtime with NRI.
 - [Helm](https://helm.sh/docs/intro/install/) 3.12+
 - `kubectl` configured with cluster access
 
@@ -232,7 +232,7 @@ sequenceDiagram
 
 1. **Virtual IPs** -- The controller gives every hostname in a `getkloak.io/hosts` annotation a stable virtual IP from `controller.ebpf.virtualIPRange` (an IPv4 and an IPv6 range). They are kept in BPF maps pinned on the node, so a controller restart keeps them.
 
-2. **DNS rewrite** -- In the network namespace of each pod that references a secret restricted to the host, a tc program replaces the host's A and AAAA records in answers from a trusted resolver (kube-dns, or `controller.dns.trustedServers`) with its virtual IPs, and records the real addresses. Other pods get the real answers. With NRI (containerd 2.0+, CRI-O 1.30+), the container runtime waits for kloak to set this up before it starts the pod's containers.
+2. **DNS rewrite** -- In the network namespace of each pod that references a secret restricted to the host, a tc program replaces the host's A and AAAA records in answers from a trusted resolver (kube-dns, or `controller.dns.trustedServers`) with its virtual IPs, and records the real addresses. Other pods get the real answers. With NRI (containerd 2.0+, CRI-O 1.30+), the container runtime waits for kloak to set this up before it starts the pod's containers. Without NRI, a lookup made before kloak has set it up for the pod gets the real addresses (see Prerequisites).
 
 3. **Connect redirect** -- A connect to a virtual IP goes to one of the host's real addresses, and the socket records the host it is for. A connect to a virtual IP whose host has no known address fails. The application still sees the virtual IP as its peer.
 
