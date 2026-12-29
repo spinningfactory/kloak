@@ -154,8 +154,9 @@ controller:
   # secret until the app resolves the name again and opens a new
   # connection (a client that caches DNS answers and keeps its connections
   # open, such as Bun's fetch or a connection pool, can stay on it for
-  # minutes); a TLS write made in it sends the placeholder unchanged. The controller logs which way each
-  # node runs. The socket's directory is mounted from the host.
+  # minutes); a TLS write made in it sends the placeholder unchanged. The
+  # controller logs which way each node runs. The socket's directory is
+  # mounted from the host.
   nri:
     enabled: true
     socketPath: /var/run/nri/nri.sock
